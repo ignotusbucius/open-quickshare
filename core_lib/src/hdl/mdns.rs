@@ -91,7 +91,7 @@ impl MDnsServer {
                         self.daemon.register(self.service_info.clone())?;
                         interval.reset();
                     }
-                },
+                }
                 _ = ble_receiver.recv() => {
                     if visibility == Visibility::Invisible {
                         continue;

@@ -91,7 +91,7 @@ impl MDnsServer {
                         self.daemon.register(self.service_info.clone())?;
                         interval.reset();
                     }
-                }
+                },
                 _ = ble_receiver.recv() => {
                     if visibility == Visibility::Invisible {
                         continue;
@@ -133,18 +133,20 @@ impl MDnsServer {
         service_port: u16,
         device_type: DeviceType,
     ) -> Result<ServiceInfo, anyhow::Error> {
-        // This `name` is going to be random every time RQS service restarts.
-        // If that is not desired, derive host_name, etc. via some other means
+        // Keep the protocol's instance name intact and use a DNS hostname for its SRV target.
         let name = gen_mdns_name(endpoint_id);
+        let host_name = format!("{}.local.", name.to_ascii_lowercase().replace('_', "-"));
         let device_name = DEVICE_NAME.read().unwrap().clone();
-        info!("Broadcasting with: device_name={device_name}, host_name={name}");
+        info!(
+            "Broadcasting with: device_name={device_name}, instance={name}, host_name={host_name}"
+        );
         let endpoint_info = gen_mdns_endpoint_info(device_type as u8, &device_name);
 
         let properties = [("n", endpoint_info)];
         let si = ServiceInfo::new(
             "_FC9F5ED42C8A._tcp.local.",
             &name,
-            &name, // Needs to be ASCII?
+            &host_name,
             "",
             service_port,
             &properties[..],
@@ -152,5 +154,21 @@ impl MDnsServer {
         .enable_addr_auto(AddrType::V4);
 
         Ok(si)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn receiver_advertises_a_dns_hostname_under_local() {
+        let service = MDnsServer::build_service(*b"HFMo", 4242, DeviceType::Laptop).unwrap();
+
+        assert_eq!(service.get_hostname(), "i0hgtw-8n14aaa.local.");
+        assert_eq!(
+            service.get_fullname(),
+            "I0hGTW_8n14AAA._FC9F5ED42C8A._tcp.local."
+        );
     }
 }

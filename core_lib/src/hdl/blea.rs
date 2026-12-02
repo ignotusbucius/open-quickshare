@@ -183,6 +183,15 @@ pub fn receiver_service_data(
     sd
 }
 
+/// Extracts the 4-byte `endpoint_id` embedded by [`receiver_service_data`].
+pub(crate) fn endpoint_id_from_service_data(sd: &[u8]) -> Option<[u8; 4]> {
+    if sd.len() >= 16 && sd[0] == 0x48 && sd[8] == 0x23 {
+        sd[12..16].try_into().ok()
+    } else {
+        None
+    }
+}
+
 // ----------------------------------------------------------------------------
 // Mediums BLE advertisement *header* (Nearby Connections BLE v2).
 //
@@ -766,5 +775,13 @@ mod tests {
         assert_eq!(&with[with.len() - 3..], &[0x01, 0x00, 0x91]);
         // Same bytes up to the trailer.
         assert_eq!(without[..without.len() - 1], with[..with.len() - 3]);
+    }
+
+    #[test]
+    fn endpoint_id_roundtrips_through_service_data() {
+        let eid = *b"AB12";
+        let sd = receiver_service_data(eid, 2, "Linux PC", Some(128));
+        assert_eq!(endpoint_id_from_service_data(&sd), Some(eid));
+        assert_eq!(endpoint_id_from_service_data(&sd[..10]), None);
     }
 }

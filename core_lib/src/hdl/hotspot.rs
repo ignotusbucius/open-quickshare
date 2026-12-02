@@ -98,48 +98,67 @@ pub async fn join_wifi(ssid: &str, password: &str) -> Result<JoinGuard, anyhow::
 
     let _ = nmcli(&["connection", "delete", JOIN_CON_NAME]).await;
 
-    // The group's beacon can take a moment to appear; retry the join.
+    // Create a profile directly instead of `device wifi connect`: the latter
+    // checks NetworkManager's cached scan list and fails with "No network with
+    // SSID ... found" even with `hidden yes` when a freshly spawned phone AP
+    // hasn't landed in a scan yet (and rapid `rescan` calls get rejected by
+    // wpa_supplicant). Adding a hidden=yes profile hands `scan_ssid=1` straight
+    // to wpa_supplicant so it actively probes and associates immediately.
+    nmcli(&[
+        "connection",
+        "add",
+        "type",
+        "wifi",
+        "con-name",
+        JOIN_CON_NAME,
+        "ifname",
+        &ifname,
+        "ssid",
+        ssid,
+        "wifi-sec.key-mgmt",
+        "wpa-psk",
+        "wifi-sec.psk",
+        password,
+        "802-11-wireless.hidden",
+        "yes",
+        "802-11-wireless.powersave",
+        "2",
+        "connection.autoconnect",
+        "no",
+        "ipv6.method",
+        "disabled",
+    ])
+    .await?;
+
+    let guard = JoinGuard {
+        ssid: ssid.to_string(),
+        prior,
+    };
+
+    // The phone's AP beacon can lag the BLE offer by a fraction of a second;
+    // retry activation once if the first attempt misses it.
     let mut last_err = None;
-    for attempt in 1..=5u8 {
-        let _ = nmcli(&["device", "wifi", "rescan"]).await;
-        tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
-        match nmcli(&[
-            "device",
-            "wifi",
-            "connect",
-            ssid,
-            "password",
-            password,
-            "ifname",
-            &ifname,
-            "name",
-            JOIN_CON_NAME,
-            "hidden",
-            "yes",
-        ])
-        .await
-        {
+    for attempt in 1..=2u8 {
+        match nmcli(&["--wait", "12", "connection", "up", JOIN_CON_NAME]).await {
             Ok(_) => {
                 last_err = None;
                 break;
             }
             Err(e) => {
-                debug!("Join: attempt {attempt} to join '{ssid}' failed: {e}");
-                let _ = nmcli(&["connection", "delete", JOIN_CON_NAME]).await;
+                debug!("Join: attempt {attempt} to activate '{ssid}' failed: {e}");
                 last_err = Some(e);
+                if attempt < 2 {
+                    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                }
             }
         }
     }
-    let guard = JoinGuard {
-        ssid: ssid.to_string(),
-        prior,
-    };
     if let Some(e) = last_err {
-        drop(guard); // restores the prior connection
+        drop(guard); // deletes profile and restores the prior connection
         anyhow::bail!("couldn't join '{ssid}': {e}");
     }
 
-    // Wait for an IPv4 address (DHCP from the phone).
+    // Confirm an IPv4 address (DHCP from the phone) and log the Wi-Fi link rate.
     for _ in 0..25 {
         if let Ok(out) = nmcli(&["-g", "IP4.ADDRESS", "device", "show", &ifname]).await {
             if out
@@ -148,7 +167,29 @@ pub async fn join_wifi(ssid: &str, password: &str) -> Result<JoinGuard, anyhow::
                 .and_then(|s| s.trim().parse::<Ipv4Addr>().ok())
                 .is_some()
             {
-                info!("Join: on '{ssid}'");
+                let link = Command::new("iw")
+                    .args(["dev", &ifname, "link"])
+                    .output()
+                    .await
+                    .ok()
+                    .map(|o| {
+                        String::from_utf8_lossy(&o.stdout)
+                            .lines()
+                            .filter(|l| {
+                                l.contains("freq:")
+                                    || l.contains("signal:")
+                                    || l.contains("bitrate:")
+                            })
+                            .map(str::trim)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .unwrap_or_default();
+                if link.is_empty() {
+                    info!("Join: on '{ssid}'");
+                } else {
+                    info!("Join: on '{ssid}' ({link})");
+                }
                 return Ok(guard);
             }
         }

@@ -145,7 +145,9 @@ const CHUNK_WRITE_TIMEOUT: Duration = Duration::from_secs(20);
 /// over pure Bluetooth as a sequence of small frames, the way the protocol
 /// intends. Over a high-bandwidth (Wi-Fi/TCP) link we use a big buffer instead.
 const BLE_PAYLOAD_CHUNK: usize = 3 * 1024;
-const WIFI_PAYLOAD_CHUNK: usize = 512 * 1024;
+/// 64 KiB matches Google Nearby Connections / Android / Windows over Wi-Fi;
+/// larger 512 KiB chunks force stop-and-wait decryption stalls on Android.
+const WIFI_PAYLOAD_CHUNK: usize = 64 * 1024;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum OutboundPayload {
@@ -191,6 +193,9 @@ pub struct OutboundRequest<S = TcpStream> {
     /// ("ignoring wire CLIENT_INTRODUCTION.supportsDisablingEncryption=false
     /// ... using true"), so we must match or it discards every frame.
     plaintext_channel: bool,
+    /// Last time a file-progress `ChannelMessage` was broadcast, throttling
+    /// UI updates to ~20 Hz instead of broadcasting + sleeping on every chunk.
+    last_progress_emit: Option<tokio::time::Instant>,
 }
 
 #[allow(private_bounds)]
@@ -242,6 +247,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
             join_guard: None,
             bwu_offer_disables_encryption: false,
             plaintext_channel: false,
+            last_progress_emit: None,
         }
     }
 
@@ -381,7 +387,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                 ap_frequency: Some(-1),
                 medium_role: Some(location_nearby_connections::MediumRole {
                     support_wifi_direct_group_owner: Some(true),
+                    support_wifi_direct_group_client: Some(true),
                     support_wifi_hotspot_host: Some(true),
+                    support_wifi_hotspot_client: Some(true),
                     ..Default::default()
                 }),
                 supported_wifi_direct_auth_types: vec![
@@ -1437,6 +1445,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
     ) -> Result<bool, anyhow::Error> {
         use location_nearby_connections::bandwidth_upgrade_negotiation_frame::EventType;
 
+        let _ = tcp.set_nodelay(true);
         // Introduce ourselves on the new channel (plaintext), then read the ack.
         let intro = Self::bwu_frame(
             EventType::ClientIntroduction,
@@ -1784,7 +1793,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                                 None => break,
                             };
 
-                            info!("> Currently sending {:?}", curr_state.file_url);
+                            trace!("> Currently sending {:?}", curr_state.file_url);
                             if curr_state.bytes_transferred == curr_state.total_size {
                                 debug!("File {current} finished");
                                 self.update_state(
@@ -1818,10 +1827,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                             )
                         };
 
-                        let sending_buffer = buffer[..bytes_read].to_vec();
-                        info!(
-                            "> File ready: {bytes_read} bytes && {} && left to send: {} with current offset: {}",
-                            sending_buffer.len(),
+                        trace!(
+                            "> File ready: {bytes_read} bytes, left to send: {} at offset: {}",
                             curr_state.total_size - curr_state.bytes_transferred,
                             curr_state.bytes_transferred
                         );
@@ -1840,6 +1847,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                             ..Default::default()
                         };
 
+                        let mut body = buffer;
+                        body.truncate(bytes_read);
                         let wrapper = location_nearby_connections::OfflineFrame {
 							version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
 							v1: Some(location_nearby_connections::V1Frame {
@@ -1851,7 +1860,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
 									payload_chunk: Some(PayloadChunk {
 										offset: Some(curr_state.bytes_transferred),
 										flags: Some(0),
-										body: Some(buffer[..bytes_read].to_vec()),
+										body: Some(body),
 										// Sequential chunk index — some receivers
 										// (Windows) reassemble by index, not offset.
 										index: Some((curr_state.bytes_transferred
@@ -1868,6 +1877,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                         tokio::time::timeout(CHUNK_WRITE_TIMEOUT, self.encrypt_and_send(&wrapper))
                             .await
                             .map_err(|_| anyhow!("chunk write stalled (peer stopped reading)"))??;
+                        let file_done = curr_state.bytes_transferred + bytes_read as i64
+                            >= curr_state.total_size;
+                        let now = tokio::time::Instant::now();
+                        let should_emit = file_done
+                            || self.last_progress_emit.map_or(true, |t| {
+                                now.duration_since(t) >= Duration::from_millis(50)
+                            });
+                        if should_emit {
+                            self.last_progress_emit = Some(now);
+                        }
                         self.update_state(
                             |e| {
                                 if let Some(mu) = e.transferred_files.get_mut(&current) {
@@ -1878,7 +1897,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                                     tmd.ack_bytes += bytes_read as u64;
                                 }
                             },
-                            true,
+                            should_emit,
                         )
                         .await;
 
@@ -2247,12 +2266,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
             },
         };
 
+        let hb_bytes = hb.encode_to_vec();
         let mut hmac = HmacSha256::new_from_slice(self.state.send_hmac_key.as_ref().unwrap())?;
-        hmac.update(&hb.encode_to_vec());
+        hmac.update(&hb_bytes);
         let result = hmac.finalize();
 
         let smsg = SecureMessage {
-            header_and_body: hb.encode_to_vec(),
+            header_and_body: hb_bytes,
             signature: result.into_bytes().to_vec(),
         };
 

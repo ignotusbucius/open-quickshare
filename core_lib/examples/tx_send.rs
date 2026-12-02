@@ -68,8 +68,8 @@ async fn main() -> Result<(), anyhow::Error> {
         std::process::exit(1);
     };
     info!(
-        "sending to {} ({:?}) over BLE psm {}",
-        target.addr, target.rdi.name, target.psm
+        "sending to {} ({:?}) over Bluetooth (psm={:?}, bt_mac={:?})",
+        target.addr, target.rdi.name, target.psm, target.bt_mac
     );
 
     let stream = dial(&adapter, &target).await?;

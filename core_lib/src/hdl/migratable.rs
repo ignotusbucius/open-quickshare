@@ -14,13 +14,15 @@ pub enum MigratableStream {
     Ble(DuplexStream),
     /// BLE L2CAP connection-oriented channel.
     L2cap(bluer::l2cap::Stream),
+    /// Classic Bluetooth RFCOMM channel (Samsung/Android receivers without L2CAP PSM).
+    Rfcomm(bluer::rfcomm::Stream),
     /// Wi-Fi-LAN TCP socket (after a bandwidth upgrade).
     Tcp(TcpStream),
 }
 
 impl crate::hdl::WifiUpgradable for MigratableStream {
     fn is_low_bandwidth(&self) -> bool {
-        // TCP (Wi-Fi) is fast; the BLE variants are slow.
+        // TCP (Wi-Fi) is fast; the Bluetooth variants are slow.
         !matches!(self, MigratableStream::Tcp(_))
     }
     fn upgrade_to_tcp(&mut self, tcp: TcpStream) -> bool {
@@ -44,6 +46,7 @@ impl AsyncRead for MigratableStream {
         match self.get_mut() {
             MigratableStream::Ble(s) => Pin::new(s).poll_read(cx, buf),
             MigratableStream::L2cap(s) => Pin::new(s).poll_read(cx, buf),
+            MigratableStream::Rfcomm(s) => Pin::new(s).poll_read(cx, buf),
             MigratableStream::Tcp(s) => Pin::new(s).poll_read(cx, buf),
         }
     }
@@ -58,6 +61,7 @@ impl AsyncWrite for MigratableStream {
         match self.get_mut() {
             MigratableStream::Ble(s) => Pin::new(s).poll_write(cx, buf),
             MigratableStream::L2cap(s) => Pin::new(s).poll_write(cx, buf),
+            MigratableStream::Rfcomm(s) => Pin::new(s).poll_write(cx, buf),
             MigratableStream::Tcp(s) => Pin::new(s).poll_write(cx, buf),
         }
     }
@@ -66,6 +70,7 @@ impl AsyncWrite for MigratableStream {
         match self.get_mut() {
             MigratableStream::Ble(s) => Pin::new(s).poll_flush(cx),
             MigratableStream::L2cap(s) => Pin::new(s).poll_flush(cx),
+            MigratableStream::Rfcomm(s) => Pin::new(s).poll_flush(cx),
             MigratableStream::Tcp(s) => Pin::new(s).poll_flush(cx),
         }
     }
@@ -74,6 +79,7 @@ impl AsyncWrite for MigratableStream {
         match self.get_mut() {
             MigratableStream::Ble(s) => Pin::new(s).poll_shutdown(cx),
             MigratableStream::L2cap(s) => Pin::new(s).poll_shutdown(cx),
+            MigratableStream::Rfcomm(s) => Pin::new(s).poll_shutdown(cx),
             MigratableStream::Tcp(s) => Pin::new(s).poll_shutdown(cx),
         }
     }

@@ -167,6 +167,7 @@ impl TcpServer {
                 si.addr
             )
         })??;
+        let _ = socket.set_nodelay(true);
 
         // Wrap in the migratable stream so a bandwidth upgrade can swap the
         // transport even on a direct TCP send (Windows receivers demand the
@@ -281,6 +282,7 @@ impl TcpServer {
         // id) -- a Disconnected report under any other id renders as a
         // detached "Unknown" card.
         let report_id = si.id.clone();
+        let is_rfcomm = matches!(stream, crate::hdl::MigratableStream::Rfcomm(_));
         let mut or = OutboundRequest::new(
             self.endpoint_id,
             stream,
@@ -290,10 +292,15 @@ impl TcpServer {
             rdi,
         );
         if total_bytes <= SMALL_SEND_BYTES {
-            // BLE_L2CAP (10) only: the phone (advertiser) has no Wi-Fi medium
-            // in common with us, so it never offers an upgrade.
-            info!("{INNER_NAME}: {total_bytes}-byte payload; BLE only, no Wi-Fi upgrade");
-            or.set_mediums(vec![10]);
+            // Bluetooth/BLE_L2CAP only: the phone (advertiser) has no Wi-Fi
+            // medium in common with us, so it never offers an upgrade.
+            info!("{INNER_NAME}: {total_bytes}-byte payload; Bluetooth only, no Wi-Fi upgrade");
+            or.set_mediums(if is_rfcomm { vec![2] } else { vec![10] });
+        } else if is_rfcomm {
+            // Connected over Classic Bluetooth RFCOMM (2): advertise WIFI_LAN (5),
+            // WIFI_DIRECT (8), WIFI_HOTSPOT (3), and BLUETOOTH (2) so the phone
+            // upgrades to 5 GHz Wi-Fi Hotspot / Direct or shared LAN.
+            or.set_mediums(vec![5, 8, 3, 2]);
         } else {
             // Advertise WIFI_LAN (5) + WIFI_DIRECT (8) + WIFI_HOTSPOT (3) +
             // BLE_L2CAP (10). The phone (advertiser) picks the best and offers it:

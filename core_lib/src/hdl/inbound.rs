@@ -171,13 +171,32 @@ pub struct InboundRequest<S = TcpStream> {
     /// The sender's advertised LAN address (from its ConnectionRequest's
     /// medium_metadata); decides the bandwidth-upgrade path.
     remote_ip: Option<[u8; 4]>,
+    /// Whether the sender's ConnectionRequest listed WIFI_LAN in `mediums`.
+    peer_supports_wifi_lan: bool,
+    /// Whether the sender's ConnectionRequest advertised Wi-Fi Direct GO or
+    /// Wi-Fi Hotspot host support in `medium_metadata.medium_role`.
+    peer_can_host_wifi: bool,
     /// Host our own hotspot for the next upgrade attempt (no shared LAN with
     /// the sender, or the LAN offer already failed once).
     bwu_try_hotspot: bool,
+    /// Our own 4-byte Nearby Connections endpoint ID (for CLIENT_INTRODUCTION
+    /// when joining a peer-hosted Wi-Fi Direct / hotspot upgrade).
+    local_endpoint_id: Option<[u8; 4]>,
+    /// True once an upgraded WPA2 channel negotiated unencrypted framing
+    /// (`UpgradePathInfo.supports_disabling_encryption`).
+    plaintext_channel: bool,
+    /// Last time a file-progress `ChannelMessage` was broadcast, used to
+    /// throttle UI updates (~20 Hz) instead of broadcasting + sleeping on
+    /// every 64 KiB chunk.
+    last_progress_emit: Option<tokio::time::Instant>,
     /// Keeps a hotspot we host for the upgrade alive for the length of the
     /// transfer; torn down (and Wi-Fi restored) on drop.
     #[cfg(all(feature = "experimental", target_os = "linux"))]
     hotspot_guard: Option<crate::hdl::HotspotGuard>,
+    /// Keeps our membership of a phone-hosted Wi-Fi Direct / hotspot alive for
+    /// the length of the transfer; leaves it (and restores Wi-Fi) on drop.
+    #[cfg(all(feature = "experimental", target_os = "linux"))]
+    join_guard: Option<crate::hdl::JoinGuard>,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
@@ -202,15 +221,28 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
             post_accept_lan_tries: 0,
             bwu_retry_at: None,
             remote_ip: None,
+            peer_supports_wifi_lan: true,
+            peer_can_host_wifi: false,
             bwu_try_hotspot: false,
+            local_endpoint_id: None,
+            plaintext_channel: false,
+            last_progress_emit: None,
             #[cfg(all(feature = "experimental", target_os = "linux"))]
             hotspot_guard: None,
+            #[cfg(all(feature = "experimental", target_os = "linux"))]
+            join_guard: None,
         }
     }
 
     /// Enable Wi-Fi bandwidth upgrade for this (BLE) session.
     pub fn set_bwu_tcp_port(&mut self, port: u16) {
         self.bwu_tcp_port = Some(port);
+    }
+
+    /// Record our advertised 4-byte endpoint ID so a role-switched BWU can
+    /// introduce itself on the phone's Wi-Fi Direct / hotspot socket.
+    pub fn set_local_endpoint_id(&mut self, id: [u8; 4]) {
+        self.local_endpoint_id = Some(id);
     }
 
     /// Consume the "run the bandwidth upgrade now" flag.
@@ -371,6 +403,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
         }
         let mut data = vec![0u8; msg_len];
         stream_read_exact(&mut self.socket, &mut data).await?;
+        if self.plaintext_channel {
+            return Ok(OfflineFrame::decode(&*data)?);
+        }
 
         let smsg = SecureMessage::decode(&*data)?;
         let mut hmac = HmacSha256::new_from_slice(self.state.recv_hmac_key.as_ref().unwrap())?;
@@ -534,9 +569,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
                 }
             }
             _ => {
-                debug!("Handling SecureMessage frame");
-                let smsg = SecureMessage::decode(&*frame_data)?;
-                self.decrypt_and_process_secure_message(&smsg).await?;
+                if self.plaintext_channel {
+                    let offline = OfflineFrame::decode(&*frame_data)?;
+                    self.process_offline_frame(offline).await?;
+                } else {
+                    debug!("Handling SecureMessage frame");
+                    let smsg = SecureMessage::decode(&*frame_data)?;
+                    self.decrypt_and_process_secure_message(&smsg).await?;
+                }
             }
         }
 
@@ -565,8 +605,29 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
             .as_ref()
             .ok_or_else(|| anyhow!("Missing required fields"))?;
 
-        // The sender's advertised LAN address picks the upgrade path later:
-        // same subnet → offer our LAN socket; different/absent → host a hotspot.
+        debug!(
+            "ConnectionRequest: endpoint_id={:?} device_type={:?} mediums={:?} medium_metadata={:?}",
+            connection_request.endpoint_id,
+            connection_request.device_type,
+            connection_request.mediums,
+            connection_request.medium_metadata
+        );
+        // The sender's advertised mediums and LAN address pick the upgrade path:
+        // same subnet → offer our LAN socket; no WIFI_LAN or different subnet →
+        // go straight to the hotspot / role-switch path without wasting rounds.
+        self.peer_supports_wifi_lan = connection_request.mediums.is_empty()
+            || connection_request.mediums.contains(
+                &(location_nearby_connections::connection_request_frame::Medium::WifiLan as i32),
+            );
+        self.peer_can_host_wifi = connection_request
+            .medium_metadata
+            .as_ref()
+            .and_then(|m| m.medium_role.as_ref())
+            .map(|r| {
+                r.support_wifi_direct_group_owner == Some(true)
+                    || r.support_wifi_hotspot_host == Some(true)
+            })
+            .unwrap_or(false);
         self.remote_ip = connection_request
             .medium_metadata
             .as_ref()
@@ -763,6 +824,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
             )));
         }
 
+        // Present as WINDOWS (matching outbound.rs): Android GmsCore has no
+        // dynamic-role-switch rule for LINUX (`g3 test environment`), so
+        // UPGRADE_PATH_REQUEST is silently ignored unless we advertise a
+        // supported consumer OS.
         let response = location_nearby_connections::OfflineFrame {
 			version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
 			v1: Some(location_nearby_connections::V1Frame {
@@ -770,7 +835,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
 				connection_response: Some(location_nearby_connections::ConnectionResponseFrame {
 					response: Some(location_nearby_connections::connection_response_frame::ResponseStatus::Accept.into()),
 					os_info: Some(location_nearby_connections::OsInfo {
-						r#type: Some(location_nearby_connections::os_info::OsType::Linux.into())
+						r#type: Some(location_nearby_connections::os_info::OsType::Windows.into())
 					}),
 					..Default::default()
 				}),
@@ -1037,7 +1102,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
                         }
                     }
                     payload_header::PayloadType::File => {
-                        info!("Processing PayloadType::File");
+                        trace!("Processing PayloadType::File");
                         let payload_id = header.id();
 
                         let file_internal = self
@@ -1073,6 +1138,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
                                 .unwrap()
                                 .write_all_at(chunk.body(), current_offset as u64)?;
                             file_internal.bytes_transferred += chunk_size as i64;
+                            let file_done =
+                                file_internal.bytes_transferred >= file_internal.total_size;
+
+                            let now = tokio::time::Instant::now();
+                            let should_emit = file_done
+                                || self.last_progress_emit.is_none_or(|t| {
+                                    now.duration_since(t) >= Duration::from_millis(50)
+                                });
+                            if should_emit {
+                                self.last_progress_emit = Some(now);
+                            }
 
                             self.update_state(
                                 |e| {
@@ -1080,7 +1156,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
                                         tmd.ack_bytes += chunk_size as u64;
                                     }
                                 },
-                                true,
+                                should_emit,
                             )
                             .await;
                         } else if (chunk.flags() & 1) == 1 {
@@ -1553,6 +1629,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
         )
         .await;
 
+        if self.bwu_try_hotspot {
+            self.bwu_pending = true;
+            self.bwu_retry_at = None;
+        }
+
         Ok(())
     }
 
@@ -1726,6 +1807,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
     }
 
     async fn encrypt_and_send(&mut self, frame: &OfflineFrame) -> Result<(), anyhow::Error> {
+        if self.plaintext_channel {
+            return self.send_frame(frame.encode_to_vec()).await;
+        }
         let d2d_msg = DeviceToDeviceMessage {
             sequence_number: Some(self.get_server_seq_inc().await),
             message: Some(frame.encode_to_vec()),
@@ -1940,6 +2024,27 @@ impl InboundRequest<crate::hdl::MigratableStream> {
         Ok(())
     }
 
+    /// Close out the prior (BLE) channel after `drain_prior_channel`: send the
+    /// unencrypted `DISCONNECTION` frame and give it a brief moment to flush
+    /// through the weave bridge before dropping the BLE side.
+    async fn close_prior_channel(&mut self) {
+        let disc = OfflineFrame {
+            version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
+            v1: Some(location_nearby_connections::V1Frame {
+                r#type: Some(
+                    location_nearby_connections::v1_frame::FrameType::Disconnection.into(),
+                ),
+                disconnection: Some(location_nearby_connections::DisconnectionFrame {
+                    request_safe_to_disconnect: Some(false),
+                    ack_safe_to_disconnect: Some(false),
+                }),
+                ..Default::default()
+            }),
+        };
+        let _ = self.send_frame(disc.encode_to_vec()).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
     /// Run the Wi-Fi bandwidth upgrade: offer a TCP path over the (encrypted) BLE
     /// channel, accept the phone, exchange the plaintext CLIENT_INTRODUCTION/ACK,
     /// drain the BLE channel, then swap the socket to TCP so the (large) payload
@@ -1959,7 +2064,7 @@ impl InboundRequest<crate::hdl::MigratableStream> {
         if self.bwu_attempts == 0 {
             self.bwu_try_hotspot = match self.remote_ip {
                 Some(ip) => !crate::utils::same_subnet(ip),
-                None => crate::utils::listen_ipv4().is_none(),
+                None => !self.peer_supports_wifi_lan || crate::utils::listen_ipv4().is_none(),
             };
         }
         if self.bwu_try_hotspot {
@@ -2050,28 +2155,10 @@ impl InboundRequest<crate::hdl::MigratableStream> {
         }
         send_frame_on(&mut tcp, &Self::bwu_ack_frame().encode_to_vec()).await?;
 
-        // Drain the BLE channel completely, then swap (see drain_prior_channel).
+        let _ = tcp.set_nodelay(true);
+        // Drain the BLE channel completely, then close & swap.
         self.drain_prior_channel().await?;
-
-        // Tell the phone the prior (BLE) channel is closing so it stops pausing the
-        // new channel and resumes immediately (avoids a ~10s phone-side timeout).
-        // Sent plaintext (unencrypted) per the protocol, and given a moment to flush
-        // through the weave bridge before we drop the BLE side.
-        let disc = OfflineFrame {
-            version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
-            v1: Some(location_nearby_connections::V1Frame {
-                r#type: Some(
-                    location_nearby_connections::v1_frame::FrameType::Disconnection.into(),
-                ),
-                disconnection: Some(location_nearby_connections::DisconnectionFrame {
-                    request_safe_to_disconnect: Some(false),
-                    ack_safe_to_disconnect: Some(false),
-                }),
-                ..Default::default()
-            }),
-        };
-        let _ = self.send_frame(disc.encode_to_vec()).await;
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        self.close_prior_channel().await;
 
         // Swap to the TCP channel; the payload loop resumes over Wi-Fi.
         self.socket = crate::hdl::MigratableStream::Tcp(tcp);
@@ -2083,15 +2170,239 @@ impl InboundRequest<crate::hdl::MigratableStream> {
         Ok(())
     }
 
-    /// Host a hotspot and offer it to the sender (no shared LAN): the phone
-    /// joins our network, connects to the gateway, and the payload continues
-    /// over Wi-Fi. Mirror of the phone-hosted group we join when sending.
+    /// Ask the sending phone to host a Wi-Fi Direct / hotspot group via
+    /// Nearby Connections' dynamic role switch (`UPGRADE_PATH_REQUEST`), then
+    /// join it as a Wi-Fi client (`join_wifi`).
+    ///
+    /// Letting the phone host avoids Linux client-card SoftAP limits (Intel LAR
+    /// `no IR`, EU channel restrictions, 2.4 GHz ceiling) and needs zero
+    /// incoming firewall rules on Linux because the TCP connection is outbound.
+    /// Returns `Ok(true)` if upgraded, `Ok(false)` to fall back to a local AP.
+    async fn try_role_switch_join(&mut self) -> Result<bool, anyhow::Error> {
+        use location_nearby_connections::bandwidth_upgrade_negotiation_frame::upgrade_path_info::{
+            Medium as UpMedium, UpgradePathRequest,
+        };
+        use location_nearby_connections::bandwidth_upgrade_negotiation_frame::{
+            ClientIntroduction, EventType, UpgradePathInfo,
+        };
+        use location_nearby_connections::medium_metadata::WifiDirectAuthType;
+        use location_nearby_connections::v1_frame::FrameType;
+        use location_nearby_connections::{MediumMetadata, MediumRole};
+
+        let Some(local_eid) = self.local_endpoint_id else {
+            return Ok(false);
+        };
+        if !self.peer_can_host_wifi {
+            info!("BWU: sender didn't advertise Wi-Fi host role; skipping role switch");
+            return Ok(false);
+        }
+
+        // Request WIFI_HOTSPOT specifically: when the receiver presents as
+        // WINDOWS, Android's WIFI_DIRECT handler switches to WinRT device-name
+        // / WPS-PIN auth and leaves `ssid`/`password` empty, whereas
+        // WIFI_HOTSPOT always spawns a 5 GHz WPA2 hotspot with explicit
+        // SSID + password + gateway + port.
+        let req_info = UpgradePathInfo {
+            medium: Some(UpMedium::WifiHotspot.into()),
+            upgrade_path_request: Some(UpgradePathRequest {
+                mediums: vec![UpMedium::WifiHotspot.into()],
+                medium_meta_data: Some(MediumMetadata {
+                    supports_5_ghz: Some(true),
+                    supports_6_ghz: Some(true),
+                    ap_frequency: Some(-1),
+                    medium_role: Some(MediumRole {
+                        support_wifi_direct_group_client: Some(true),
+                        support_wifi_hotspot_client: Some(true),
+                        support_wifi_direct_group_owner: Some(false),
+                        support_wifi_hotspot_host: Some(false),
+                        ..Default::default()
+                    }),
+                    supported_wifi_direct_auth_types: vec![
+                        WifiDirectAuthType::WifiDirectWithPassword.into(),
+                    ],
+                    ..Default::default()
+                }),
+            }),
+            ..Default::default()
+        };
+
+        info!(
+            "BWU: requesting role switch (UPGRADE_PATH_REQUEST) so phone hosts 5 GHz Wi-Fi Hotspot"
+        );
+        self.encrypt_and_send(&Self::bwu_frame(
+            EventType::UpgradePathRequest,
+            Some(req_info),
+            None,
+        ))
+        .await?;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+        let offer = loop {
+            let offline = match tokio::time::timeout_at(
+                deadline,
+                self.read_encrypted_offline_frame(),
+            )
+            .await
+            {
+                Ok(Ok(f)) => f,
+                Ok(Err(e)) => return Err(e),
+                Err(_) => {
+                    info!(
+                        "BWU: phone didn't answer UPGRADE_PATH_REQUEST within 6s; falling back to local hotspot"
+                    );
+                    return Ok(false);
+                }
+            };
+            let frame_type = offline.v1.as_ref().map(|v| v.r#type());
+            if frame_type == Some(FrameType::BandwidthUpgradeNegotiation) {
+                if let Some(bwu) = offline
+                    .v1
+                    .as_ref()
+                    .and_then(|v| v.bandwidth_upgrade_negotiation.as_ref())
+                {
+                    match bwu.event_type() {
+                        EventType::UpgradePathAvailable => {
+                            if let Some(upi) = bwu.upgrade_path_info.clone() {
+                                break upi;
+                            }
+                            info!("BWU: role-switch offer had no UpgradePathInfo; falling back");
+                            return Ok(false);
+                        }
+                        EventType::UpgradeFailure => {
+                            info!(
+                                "BWU: phone declined UPGRADE_PATH_REQUEST (UPGRADE_FAILURE); falling back to local hotspot"
+                            );
+                            return Ok(false);
+                        }
+                        other => {
+                            debug!("BWU: role-switch wait: ignoring BWU event {other:?}");
+                            continue;
+                        }
+                    }
+                }
+            }
+            if let Err(e) = self.process_offline_frame(offline).await {
+                debug!("BWU: role-switch wait: error processing frame: {e}");
+            }
+        };
+
+        let medium = offer.medium();
+        let offer_disables_enc = offer.supports_disabling_encryption == Some(true);
+        let wants_ack = offer.supports_client_introduction_ack == Some(true);
+        let creds = offer
+            .wifi_direct_credentials
+            .as_ref()
+            .map(|c| {
+                (
+                    c.ssid().to_owned(),
+                    c.password().to_owned(),
+                    c.gateway().to_owned(),
+                    c.port(),
+                    c.frequency(),
+                )
+            })
+            .or_else(|| {
+                offer.wifi_hotspot_credentials.as_ref().map(|c| {
+                    (
+                        c.ssid().to_owned(),
+                        c.password().to_owned(),
+                        c.gateway().to_owned(),
+                        c.port(),
+                        c.frequency(),
+                    )
+                })
+            });
+        let Some((ssid, password, gateway, port, freq)) = creds else {
+            info!("BWU: role-switch {medium:?} offer had no Wi-Fi credentials; falling back");
+            return Ok(false);
+        };
+        if ssid.is_empty() || password.is_empty() {
+            info!("BWU: role-switch {medium:?} offer had empty SSID/password; falling back");
+            return Ok(false);
+        }
+
+        info!(
+            "BWU: phone hosts {medium:?} '{ssid}' (gateway {gateway}:{port}, freq {freq} MHz, unencrypted={offer_disables_enc}); joining"
+        );
+        let guard = match crate::hdl::join_wifi(&ssid, &password).await {
+            Ok(g) => g,
+            Err(e) => {
+                warn!("BWU: couldn't join phone's '{ssid}' ({e}); falling back to local hotspot");
+                return Ok(false);
+            }
+        };
+        let gw: std::net::Ipv4Addr = match gateway.parse() {
+            Ok(ip) => ip,
+            Err(_) => {
+                warn!("BWU: unusable phone gateway '{gateway}'; falling back to local hotspot");
+                return Ok(false);
+            }
+        };
+
+        let conn_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        let mut tcp = loop {
+            match tokio::time::timeout(
+                Duration::from_secs(5),
+                tokio::net::TcpStream::connect((gw, port as u16)),
+            )
+            .await
+            {
+                Ok(Ok(s)) => break s,
+                _ if tokio::time::Instant::now() < conn_deadline => {
+                    tokio::time::sleep(Duration::from_millis(700)).await;
+                }
+                _ => {
+                    warn!("BWU: couldn't reach phone at {gw}:{port} on '{ssid}'; falling back");
+                    return Ok(false);
+                }
+            }
+        };
+        let _ = tcp.set_nodelay(true);
+        info!("BWU: connected outbound to phone at {gw}:{port} over '{ssid}'");
+
+        let intro = Self::bwu_frame(
+            EventType::ClientIntroduction,
+            None,
+            Some(ClientIntroduction {
+                endpoint_id: Some(String::from_utf8_lossy(&local_eid).to_string()),
+                supports_disabling_encryption: Some(offer_disables_enc),
+            }),
+        );
+        send_frame_on(&mut tcp, &intro.encode_to_vec()).await?;
+        if wants_ack {
+            let _ = tokio::time::timeout(Duration::from_secs(3), read_frame_from(&mut tcp)).await;
+        }
+
+        // Drain the BLE channel while it's still encrypted, then close & swap.
+        self.drain_prior_channel().await?;
+        self.close_prior_channel().await;
+
+        self.join_guard = Some(guard);
+        self.socket = crate::hdl::MigratableStream::Tcp(tcp);
+        if offer_disables_enc {
+            self.plaintext_channel = true;
+            info!("BWU: new channel is unencrypted (phone's choice; the link is WPA2)");
+        }
+        info!("BWU: upgraded via phone-hosted {medium:?} ({freq} MHz); payload continues over TCP");
+        let _ = self.send_keepalive(false).await;
+        Ok(true)
+    }
+
+    /// Host a hotspot and offer it to the sender (no shared LAN): tries
+    /// dynamic role switch first so the phone hosts 5 GHz Wi-Fi Direct, and
+    /// falls back to hosting our own 2.4 GHz hotspot if declined.
     async fn do_bwu_hotspot(&mut self) -> Result<(), anyhow::Error> {
         use location_nearby_connections::bandwidth_upgrade_negotiation_frame::EventType;
         use location_nearby_connections::bandwidth_upgrade_negotiation_frame::UpgradePathInfo;
         use location_nearby_connections::bandwidth_upgrade_negotiation_frame::upgrade_path_info::{
             Medium as UpMedium, WifiHotspotCredentials,
         };
+
+        match self.try_role_switch_join().await {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(e) => warn!("BWU: role switch error ({e}); falling back to local hotspot"),
+        }
 
         let guard = match crate::hdl::start_hotspot().await {
             Ok(g) => g,
@@ -2188,25 +2499,10 @@ impl InboundRequest<crate::hdl::MigratableStream> {
         }
         send_frame_on(&mut tcp, &Self::bwu_ack_frame().encode_to_vec()).await?;
 
-        // Drain the BLE channel completely, then swap (see drain_prior_channel).
+        let _ = tcp.set_nodelay(true);
+        // Drain the BLE channel completely, then close & swap.
         self.drain_prior_channel().await?;
-
-        // Tell the phone the prior (BLE) channel is closing, then swap.
-        let disc = OfflineFrame {
-            version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
-            v1: Some(location_nearby_connections::V1Frame {
-                r#type: Some(
-                    location_nearby_connections::v1_frame::FrameType::Disconnection.into(),
-                ),
-                disconnection: Some(location_nearby_connections::DisconnectionFrame {
-                    request_safe_to_disconnect: Some(false),
-                    ack_safe_to_disconnect: Some(false),
-                }),
-                ..Default::default()
-            }),
-        };
-        let _ = self.send_frame(disc.encode_to_vec()).await;
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        self.close_prior_channel().await;
 
         self.hotspot_guard = Some(guard);
         self.socket = crate::hdl::MigratableStream::Tcp(tcp);

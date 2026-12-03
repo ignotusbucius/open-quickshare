@@ -19,6 +19,7 @@
 //! `03`->`17` handshake is symmetric with what the phone sent us as a client.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bluer::l2cap::{Security, SecurityLevel, Socket, SocketAddr, Stream};
@@ -26,7 +27,9 @@ use bluer::{
     Adapter, AdapterEvent, Address, AddressType, DiscoveryFilter, DiscoveryTransport, Uuid, UuidExt,
 };
 use futures::StreamExt;
+use once_cell::sync::Lazy;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::Notify;
 use tokio::time::Instant;
 
 use tokio::sync::broadcast::Sender;
@@ -54,12 +57,16 @@ const GHOST_WAIT: Duration = Duration::from_secs(6);
 /// How long to wait for the phone's `DataConnectionReady` after we ask.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// A phone discovered over BLE that we can send to.
+/// A phone discovered over BLE that we can send to (either via BLE L2CAP CoC
+/// when `psm` is present, or via Classic Bluetooth RFCOMM when `bt_mac` is
+/// advertised — Samsung phones advertise BR/EDR MAC without an L2CAP PSM).
 #[derive(Debug, Clone)]
 pub struct BleTarget {
     pub addr: Address,
     pub addr_type: AddressType,
-    pub psm: u16,
+    pub psm: Option<u16>,
+    /// Classic Bluetooth (BR/EDR) MAC carried inside full `0xFEF3` adverts.
+    pub bt_mac: Option<Address>,
     /// The 4-byte Nearby endpoint id from the advertisement.
     pub endpoint_id: [u8; 4],
     /// Device name + type parsed from the advertisement's endpoint_info.
@@ -73,6 +80,7 @@ pub struct ReceiverAdvert {
     pub device_type: DeviceType,
     pub name: Option<String>,
     pub psm: Option<u16>,
+    pub bt_mac: Option<Address>,
     /// endpoint_info visibility bit clear == visible to "Everyone".
     pub visible: bool,
 }
@@ -123,6 +131,19 @@ pub fn decode_receiver_advert(sd: &[u8]) -> Option<ReceiverAdvert> {
             .map(|n| String::from_utf8_lossy(n).into_owned())
     });
 
+    // Classic Bluetooth (BR/EDR) MAC follows endpoint_info in full adverts:
+    // `[0x23][svc hash 3][eid 4][elen][einfo][bt_mac 6][extra 2]?`.
+    // Nearby writes all-zeros when Bluetooth Classic is unavailable.
+    let bt_mac = if !fast {
+        let mac_at = eid_at + 5 + elen;
+        data.get(mac_at..mac_at + 6)
+            .and_then(|b| <[u8; 6]>::try_from(b).ok())
+            .filter(|b| b.iter().any(|&x| x != 0))
+            .map(Address::new)
+    } else {
+        None
+    };
+
     // PSM lives in the mediums trailer: [token 2][mask][fields...], mask bit 0.
     let psm = if !fast && trailer.len() >= 5 && trailer[2] & 0x01 != 0 {
         Some(u16::from_be_bytes([trailer[3], trailer[4]])).filter(|p| *p != 0)
@@ -135,16 +156,21 @@ pub fn decode_receiver_advert(sd: &[u8]) -> Option<ReceiverAdvert> {
         device_type,
         name,
         psm,
+        bt_mac,
         visible,
     })
 }
 
 impl ReceiverAdvert {
     fn into_target(self, addr: Address, addr_type: AddressType) -> Option<BleTarget> {
+        if self.psm.is_none() && self.bt_mac.is_none() {
+            return None;
+        }
         Some(BleTarget {
             addr,
             addr_type,
-            psm: self.psm?,
+            psm: self.psm,
+            bt_mac: self.bt_mac,
             endpoint_id: self.endpoint_id,
             rdi: RemoteDeviceInfo {
                 name: self.name.unwrap_or_else(|| addr.to_string()),
@@ -227,10 +253,11 @@ pub async fn scan_once(
             let live = dev.rssi().await.ok().flatten().is_some();
             if logged.insert(addr) {
                 info!(
-                    "{INNER_NAME}: receiver {} ({}) psm {} name {:?}{}",
+                    "{INNER_NAME}: receiver {} ({}) psm={:?} bt_mac={:?} name {:?}{}",
                     addr,
                     addr_type,
                     t.psm,
+                    t.bt_mac,
                     t.rdi.name,
                     if live { "" } else { " (cached)" }
                 );
@@ -257,9 +284,52 @@ pub async fn scan_once(
     Ok(targets.into_values().collect())
 }
 
-/// Collects every visible receiver seen during a full `window` (unlike
+/// Number of active transfers pausing outbound BLE recipient discovery.
+/// Unlike [`BleScanSuppressor`] (which `BleAdvertiser` itself holds during the
+/// send-discovery phase), this guard specifically pauses [`ble_discovery`]
+/// once a transfer actually begins so active BLE scanning does not contend with
+/// `dial()` or trigger Wi-Fi/BT coexistence stalls on combo Wi-Fi+BT adapters.
+static DISCOVERY_SUPPRESSORS: AtomicUsize = AtomicUsize::new(0);
+static DISCOVERY_NOTIFY: Lazy<Notify> = Lazy::new(Notify::new);
+
+/// Pauses [`ble_discovery`] for as long as it is held.
+#[derive(Debug)]
+pub struct BleDiscoverySuppressor(());
+
+impl BleDiscoverySuppressor {
+    pub fn new() -> Self {
+        DISCOVERY_SUPPRESSORS.fetch_add(1, Ordering::SeqCst);
+        DISCOVERY_NOTIFY.notify_waiters();
+        Self(())
+    }
+}
+
+impl Default for BleDiscoverySuppressor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for BleDiscoverySuppressor {
+    fn drop(&mut self) {
+        if DISCOVERY_SUPPRESSORS.fetch_sub(1, Ordering::SeqCst) == 1 {
+            DISCOVERY_NOTIFY.notify_waiters();
+        }
+    }
+}
+
+fn discovery_suppressed() -> bool {
+    DISCOVERY_SUPPRESSORS.load(Ordering::SeqCst) > 0
+}
+
+/// Collects every live visible receiver seen during a full `window` (unlike
 /// [`scan_once`], which stops at the first). Used by the discovery loop.
+/// Stops early if [`BleDiscoverySuppressor`] becomes active so an outgoing
+/// transfer gets clean radio airtime immediately.
 async fn scan_all(adapter: &Adapter, window: Duration) -> Result<Vec<BleTarget>, anyhow::Error> {
+    if discovery_suppressed() {
+        return Ok(Vec::new());
+    }
     if let Err(e) = adapter
         .set_discovery_filter(DiscoveryFilter {
             transport: DiscoveryTransport::Le,
@@ -273,11 +343,24 @@ async fn scan_all(adapter: &Adapter, window: Duration) -> Result<Vec<BleTarget>,
     let mut events = adapter.discover_devices_with_changes().await?;
     let uuid = Uuid::from_u16(QS_SERVICE_UUID);
     let deadline = Instant::now() + window;
-    let mut targets: HashMap<Address, BleTarget> = HashMap::new();
+    // Keyed by device name so a phone rotating its random LE address doesn't
+    // produce duplicate entries in one scan window.
+    let mut targets: HashMap<String, BleTarget> = HashMap::new();
 
     loop {
+        let notified = DISCOVERY_NOTIFY.notified();
+        tokio::pin!(notified);
+        if discovery_suppressed() {
+            break;
+        }
         let ev = tokio::select! {
             _ = tokio::time::sleep_until(deadline) => break,
+            _ = &mut notified => {
+                if discovery_suppressed() {
+                    break;
+                }
+                continue;
+            }
             ev = events.next() => match ev { Some(e) => e, None => break },
         };
         let AdapterEvent::DeviceAdded(addr) = ev else {
@@ -286,6 +369,12 @@ async fn scan_all(adapter: &Adapter, window: Duration) -> Result<Vec<BleTarget>,
         let Ok(dev) = adapter.device(addr) else {
             continue;
         };
+        // Skip BlueZ cache ghosts (no live RSSI): otherwise a phone that left
+        // its "Everyone" receive screen keeps reappearing indefinitely, and
+        // rotated random addresses produce duplicate cards.
+        if dev.rssi().await.ok().flatten().is_none() {
+            continue;
+        }
         let Ok(Some(sd)) = dev.service_data().await else {
             continue;
         };
@@ -298,7 +387,7 @@ async fn scan_all(adapter: &Adapter, window: Duration) -> Result<Vec<BleTarget>,
         }
         let addr_type = dev.address_type().await.unwrap_or(AddressType::LeRandom);
         if let Some(t) = advert.into_target(addr, addr_type) {
-            targets.insert(addr, t);
+            targets.insert(t.rdi.name.clone(), t);
         }
     }
     Ok(targets.into_values().collect())
@@ -334,6 +423,18 @@ pub async fn ble_discovery(sender: Sender<EndpointInfo>, ctk: CancellationToken)
         if ctk.is_cancelled() {
             break;
         }
+        if discovery_suppressed() {
+            let notified = DISCOVERY_NOTIFY.notified();
+            tokio::pin!(notified);
+            if !discovery_suppressed() {
+                continue;
+            }
+            tokio::select! {
+                _ = ctk.cancelled() => break,
+                _ = &mut notified => continue,
+                _ = tokio::time::sleep(Duration::from_secs(1)) => continue,
+            }
+        }
         match scan_all(&adapter, DISCOVERY_WINDOW).await {
             Ok(found) => {
                 for t in found {
@@ -342,8 +443,8 @@ pub async fn ble_discovery(sender: Sender<EndpointInfo>, ctk: CancellationToken)
                         name: Some(t.rdi.name.clone()),
                         rtype: Some(t.rdi.device_type),
                         present: Some(true),
-                        ble_addr: Some(t.addr.to_string()),
-                        ble_psm: Some(t.psm),
+                        ble_addr: Some(t.bt_mac.unwrap_or(t.addr).to_string()),
+                        ble_psm: t.psm,
                         ..Default::default()
                     });
                 }
@@ -370,6 +471,16 @@ pub async fn dial(
     adapter: &Adapter,
     target: &BleTarget,
 ) -> Result<MigratableStream, anyhow::Error> {
+    let Some(psm) = target.psm else {
+        if let Some(bt_mac) = target.bt_mac {
+            return dial_rfcomm(bt_mac).await;
+        }
+        anyhow::bail!(
+            "target {} has neither an L2CAP PSM nor a Classic BT MAC",
+            target.addr
+        );
+    };
+
     let local = adapter.address().await?;
 
     // Drop any ACL link BlueZ still holds to the phone from discovery: while one
@@ -401,7 +512,7 @@ pub async fn dial(
         let t0 = Instant::now();
         let mut s = match tokio::time::timeout(
             CONNECT_TIMEOUT,
-            socket.connect(SocketAddr::new(target.addr, target.addr_type, target.psm)),
+            socket.connect(SocketAddr::new(target.addr, target.addr_type, psm)),
         )
         .await
         {
@@ -452,7 +563,7 @@ pub async fn dial(
             info!(
                 "{INNER_NAME}: connected to {} (psm {}) in {:?} (attempt {attempt})",
                 target.addr,
-                target.psm,
+                psm,
                 t0.elapsed()
             );
             stream = Some(s);
@@ -566,4 +677,121 @@ async fn bridge(mut stream: Stream, local: tokio::io::DuplexStream, mut leftover
         }
     }
     info!("{INNER_NAME}: BLE send session ended");
+}
+
+// Type-3 (MD5) UUID of "NearbySharing" = a82efa21-ae5c-3dde-9bbc-f16da7b16c5a.
+const NEARBY_SHARING_RFCOMM_UUID: [u8; 16] = [
+    0xa8, 0x2e, 0xfa, 0x21, 0xae, 0x5c, 0x3d, 0xde, 0x9b, 0xbc, 0xf1, 0x6d, 0xa7, 0xb1, 0x6c, 0x5a,
+];
+
+/// Queries a peer's BR/EDR SDP server (L2CAP PSM 1) for the NearbySharing
+/// RFCOMM channel without pairing or external tools.
+async fn sdp_lookup_rfcomm_channel(bt_mac: Address) -> Result<u8, anyhow::Error> {
+    // SDP ServiceSearchAttributeRequest (PDU 0x06):
+    //   ServiceSearchPattern: Sequence(UUID128 NearbySharing) = 0x35 0x11 0x1c <16B>
+    //   MaxAttributeByteCount: 512 (0x0200)
+    //   AttributeIDList: Sequence(UINT16 0x0004 ProtocolDescriptorList) = 0x35 0x03 0x09 0x00 0x04
+    //   ContinuationState: 0x00
+    let mut pdu = Vec::with_capacity(32);
+    pdu.extend_from_slice(&[0x06, 0x00, 0x01, 0x00, 0x1b]);
+    pdu.extend_from_slice(&[0x35, 0x11, 0x1c]);
+    pdu.extend_from_slice(&NEARBY_SHARING_RFCOMM_UUID);
+    pdu.extend_from_slice(&[0x02, 0x00, 0x35, 0x03, 0x09, 0x00, 0x04, 0x00]);
+
+    let sock = Socket::<bluer::l2cap::SeqPacket>::new_seq_packet()?;
+    sock.bind(SocketAddr::new(Address::any(), AddressType::BrEdr, 0))?;
+    let sdp = tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        sock.connect(SocketAddr::new(bt_mac, AddressType::BrEdr, 1)),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("SDP connect to {bt_mac} timed out"))??;
+
+    sdp.send(&pdu).await?;
+    let mut resp = [0u8; 1024];
+    let n = tokio::time::timeout(Duration::from_secs(5), sdp.recv(&mut resp))
+        .await
+        .map_err(|_| anyhow::anyhow!("SDP response from {bt_mac} timed out"))??;
+
+    parse_sdp_rfcomm_channel(&resp[..n]).ok_or_else(|| {
+        anyhow::anyhow!("NearbySharing RFCOMM service not advertised on {bt_mac} (is Everyone receive mode open?)")
+    })
+}
+
+/// Extracts the RFCOMM channel from an SDP `ProtocolDescriptorList` response:
+/// looks for UUID16 `0x0003` (RFCOMM: `0x19 0x00 0x03`) followed by UINT8 (`0x08 <ch>`).
+fn parse_sdp_rfcomm_channel(resp: &[u8]) -> Option<u8> {
+    resp.windows(5)
+        .find(|w| w[0..4] == [0x19, 0x00, 0x03, 0x08])
+        .map(|w| w[4])
+        .filter(|&ch| (1..=30).contains(&ch))
+}
+
+/// Connects to a receiver's Classic Bluetooth RFCOMM channel (used by Samsung
+/// and other Android devices whose `0xFEF3` advert carries `bt_mac` without an
+/// L2CAP PSM). Nearby Connections over RFCOMM uses the exact same raw
+/// `[u32 BE len][OfflineFrame]` stream as TCP.
+async fn dial_rfcomm(bt_mac: Address) -> Result<MigratableStream, anyhow::Error> {
+    let channel = sdp_lookup_rfcomm_channel(bt_mac).await?;
+    // Brief pause so the SDP L2CAP channel finishes tearing down cleanly.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let t0 = Instant::now();
+    let sock = bluer::rfcomm::Socket::new()?;
+    sock.set_security(bluer::rfcomm::Security {
+        level: bluer::rfcomm::SecurityLevel::Low,
+        key_size: 0,
+    })?;
+    sock.bind(bluer::rfcomm::SocketAddr::new(Address::any(), 0))?;
+    let stream = tokio::time::timeout(
+        Duration::from_secs(10),
+        sock.connect(bluer::rfcomm::SocketAddr::new(bt_mac, channel)),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("RFCOMM connect to {bt_mac} ch {channel} timed out"))??;
+
+    info!(
+        "{INNER_NAME}: connected RFCOMM to {bt_mac} (ch {channel}) in {:?}",
+        t0.elapsed()
+    );
+    Ok(MigratableStream::Rfcomm(stream))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_samsung_bt_mac_without_psm() {
+        // Real 130-byte 0xFEF3 beacon from a Samsung S24 Ultra in Everyone mode:
+        // extra_mask=0x02 (RxInstantConnection), no L2CAP PSM, BR/EDR MAC present.
+        let bytes = hex::decode(
+            "48fc9f5e0000003723fc9f5e44534d4526227d2303dcb6a28548a064682187d1\
+             ba93115175616e6727732053323420556c7472610201018007941efba200001b\
+             20023fa017d1a5aed158b3ff5a90e3b07cd420717043648cdd8d4154c34450a3\
+             d4e0f95262841505730000841506610000841504730000841507610000831501ffff",
+        )
+        .unwrap();
+        let adv = decode_receiver_advert(&bytes).expect("should decode Samsung advert");
+        assert!(adv.visible);
+        assert_eq!(adv.name.as_deref(), Some("Quang's S24 Ultra"));
+        assert_eq!(adv.endpoint_id, *b"DSME");
+        assert_eq!(adv.psm, None);
+        assert_eq!(
+            adv.bt_mac,
+            Some(Address::new([0x80, 0x07, 0x94, 0x1e, 0xfb, 0xa2]))
+        );
+        let target = adv
+            .into_target(Address::new([1, 2, 3, 4, 5, 6]), AddressType::LeRandom)
+            .expect("bt_mac without PSM should still yield a connectable target");
+        assert_eq!(target.psm, None);
+        assert!(target.bt_mac.is_some());
+    }
+
+    #[test]
+    fn parses_sdp_rfcomm_channel() {
+        let resp =
+            hex::decode("070001001900163514360011090004350c35031901003505190003080900").unwrap();
+        assert_eq!(parse_sdp_rfcomm_channel(&resp), Some(9));
+    }
 }

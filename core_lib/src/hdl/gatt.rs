@@ -121,6 +121,7 @@ impl ReceiverGattServer {
         let weave_write: Uuid = QS_WEAVE_TO_PERIPHERAL.parse()?;
         let weave_notify: Uuid = QS_WEAVE_FROM_PERIPHERAL.parse()?;
         let advert = self.advertisement.clone();
+        let local_eid = crate::hdl::blea::endpoint_id_from_service_data(&advert);
 
         // Weave packets written by the phone to 0101 are forwarded to the notify
         // task (which owns the notifier needed to reply on 0102).
@@ -210,7 +211,10 @@ impl ReceiverGattServer {
                                 let sender = sender.clone();
                                 let adapter = adapter.clone();
                                 Box::pin(async move {
-                                    weave_session(notifier, chan, sender, tcp_port, adapter).await;
+                                    weave_session(
+                                        notifier, chan, sender, tcp_port, adapter, local_eid,
+                                    )
+                                    .await;
                                 })
                             })),
                             ..Default::default()
@@ -245,6 +249,7 @@ async fn weave_session(
     sender: Sender<ChannelMessage>,
     tcp_port: u16,
     adapter: Arc<Adapter>,
+    local_eid: Option<[u8; 4]>,
 ) {
     // Claim the packet stream for this session. A notification session starting
     // while another still holds it means the phone reconnected, so evict the
@@ -280,7 +285,7 @@ async fn weave_session(
     // pauses our advertisement outright.
     let _suppressor = BleScanSuppressor::new();
 
-    let peer = weave_session_inner(notifier, &mut rx, ctk, sender, tcp_port).await;
+    let peer = weave_session_inner(notifier, &mut rx, ctk, sender, tcp_port, local_eid).await;
 
     // Hand a fresh channel back, dropping anything this connection left queued
     // along with the old one.
@@ -338,6 +343,7 @@ async fn weave_session_inner(
     ctk: CancellationToken,
     sender: Sender<ChannelMessage>,
     tcp_port: u16,
+    local_eid: Option<[u8; 4]>,
 ) -> Option<Address> {
     info!("{INNER_NAME}: weave: notify session open");
 
@@ -421,6 +427,9 @@ async fn weave_session_inner(
             isender,
         );
         ir.set_bwu_tcp_port(tcp_port);
+        if let Some(eid) = local_eid {
+            ir.set_local_endpoint_id(eid);
+        }
         loop {
             if let Err(e) = ir.handle().await {
                 if !matches!(e.downcast_ref(), Some(AppError::NotAnError)) {

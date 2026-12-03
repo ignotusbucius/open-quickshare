@@ -269,7 +269,9 @@ async fn serve_ble_socket(
 
         // Weave-style messages: [00 00 00|service_hash][data].
         if msg.len() >= 3 && (msg[..3] == [0, 0, 0] || msg[..3] == SVC_HASH) {
-            return serve_weave_messages(stream, leftover, Some(msg), sender, tcp_port).await;
+            let local_eid = crate::hdl::blea::endpoint_id_from_service_data(advert);
+            return serve_weave_messages(stream, leftover, Some(msg), sender, tcp_port, local_eid)
+                .await;
         }
 
         // Otherwise: a u32-framed BleL2capPacket command.
@@ -304,7 +306,9 @@ async fn serve_ble_socket(
                 // weave-style messages (INTRODUCTION control frame first, then
                 // service-hash-tagged entries) -- not the bare endpoint
                 // channel.
-                return serve_weave_messages(stream, leftover, None, sender, tcp_port).await;
+                let local_eid = crate::hdl::blea::endpoint_id_from_service_data(advert);
+                return serve_weave_messages(stream, leftover, None, sender, tcp_port, local_eid)
+                    .await;
             }
             other => anyhow::bail!("unsupported framed command {other:?}"),
         }
@@ -328,6 +332,7 @@ async fn serve_weave_messages(
     first_msg: Option<Vec<u8>>,
     sender: Sender<ChannelMessage>,
     tcp_port: u16,
+    local_eid: Option<[u8; 4]>,
 ) -> Result<(), anyhow::Error> {
     let (inbound_side, local) = tokio::io::duplex(64 * 1024);
     let (mut local_rd, mut local_wr) = tokio::io::split(local);
@@ -335,6 +340,7 @@ async fn serve_weave_messages(
         crate::hdl::MigratableStream::Ble(inbound_side),
         sender,
         tcp_port,
+        local_eid,
     ));
 
     // Introduce ourselves right away; the phone waits ~4s for this.
@@ -525,10 +531,12 @@ async fn serve_commands(
                         leftover.len()
                     );
                 }
+                let local_eid = crate::hdl::blea::endpoint_id_from_service_data(advert);
                 run_inbound(
                     crate::hdl::MigratableStream::L2cap(stream),
                     sender,
                     tcp_port,
+                    local_eid,
                 )
                 .await;
                 return Ok(());
@@ -560,9 +568,13 @@ async fn run_inbound(
     socket: crate::hdl::MigratableStream,
     sender: Sender<ChannelMessage>,
     tcp_port: u16,
+    local_eid: Option<[u8; 4]>,
 ) {
     let mut ir = InboundRequest::new(socket, "ble-l2cap".to_string(), sender);
     ir.set_bwu_tcp_port(tcp_port);
+    if let Some(eid) = local_eid {
+        ir.set_local_endpoint_id(eid);
+    }
     loop {
         if let Err(e) = ir.handle().await {
             if !matches!(e.downcast_ref(), Some(AppError::NotAnError)) {

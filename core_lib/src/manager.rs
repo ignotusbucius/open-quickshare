@@ -149,6 +149,14 @@ impl TcpServer {
             return self.connect_ble(ctk, si).await;
         }
 
+        // Pause BLE recipient scanning while transferring over Wi-Fi so combo
+        // Wi-Fi+BT adapters (e.g. Intel BE200/AX210) don't suffer BT/Wi-Fi
+        // coexistence TX stalls every scan cycle.
+        #[cfg(all(feature = "experimental", target_os = "linux"))]
+        let _disc_suppressor = crate::hdl::BleDiscoverySuppressor::new();
+        #[cfg(feature = "experimental")]
+        let _scan_suppressor = crate::hdl::BleScanSuppressor::new();
+
         debug!("{INNER_NAME}: Connecting to: {}", si.addr);
         // A stale mDNS endpoint (device left the network) otherwise spins for
         // the OS's full connect timeout (~40s) with the UI stuck on it.
@@ -163,6 +171,7 @@ impl TcpServer {
                 si.addr
             )
         })??;
+        let _ = socket.set_nodelay(true);
 
         // Wrap in the migratable stream so a bandwidth upgrade can swap the
         // transport even on a direct TCP send (Windows receivers demand the
@@ -204,7 +213,9 @@ impl TcpServer {
         let adapter = session.default_adapter().await?;
         adapter.set_powered(true).await?;
 
-        // Airtime for the scan/connect; also stops our own receiver scanner.
+        // Airtime for the scan/connect/transfer; stops both the receiver
+        // scanner and the outbound BLE recipient discovery loop.
+        let _disc_suppressor = crate::hdl::BleDiscoverySuppressor::new();
         let _suppressor = crate::hdl::BleScanSuppressor::new();
 
         // The phone rotates its LE address (and PSM) every few minutes, and a
@@ -277,6 +288,7 @@ impl TcpServer {
         // id) -- a Disconnected report under any other id renders as a
         // detached "Unknown" card.
         let report_id = si.id.clone();
+        let is_rfcomm = matches!(stream, crate::hdl::MigratableStream::Rfcomm(_));
         let mut or = OutboundRequest::new(
             self.endpoint_id,
             stream,
@@ -286,10 +298,15 @@ impl TcpServer {
             rdi,
         );
         if total_bytes <= SMALL_SEND_BYTES {
-            // BLE_L2CAP (10) only: the phone (advertiser) has no Wi-Fi medium
-            // in common with us, so it never offers an upgrade.
-            info!("{INNER_NAME}: {total_bytes}-byte payload; BLE only, no Wi-Fi upgrade");
-            or.set_mediums(vec![10]);
+            // Bluetooth/BLE_L2CAP only: the phone (advertiser) has no Wi-Fi
+            // medium in common with us, so it never offers an upgrade.
+            info!("{INNER_NAME}: {total_bytes}-byte payload; Bluetooth only, no Wi-Fi upgrade");
+            or.set_mediums(if is_rfcomm { vec![2] } else { vec![10] });
+        } else if is_rfcomm {
+            // Connected over Classic Bluetooth RFCOMM (2): advertise WIFI_LAN (5),
+            // WIFI_DIRECT (8), WIFI_HOTSPOT (3), and BLUETOOTH (2) so the phone
+            // upgrades to 5 GHz Wi-Fi Hotspot / Direct or shared LAN.
+            or.set_mediums(vec![5, 8, 3, 2]);
         } else {
             // Advertise WIFI_LAN (5) + WIFI_DIRECT (8) + WIFI_HOTSPOT (3) +
             // BLE_L2CAP (10). The phone (advertiser) picks the best and offers it:

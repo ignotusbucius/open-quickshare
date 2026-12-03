@@ -54,6 +54,19 @@ async fn main() -> Result<(), anyhow::Error> {
     adapter.set_powered(true).await?;
     info!("scanning for a receiver on {} ...", adapter.name());
 
+    // Emit the 0xFE2C FastInit nudge while scanning so phones in "Everyone"
+    // mode wake up and broadcast their full 0xFEF3 receiver advert, then stop
+    // advertising before dialing/transferring.
+    let nudge_ctk = tokio_util::sync::CancellationToken::new();
+    let nudge_task = if let Ok(adv) = rqs_lib::hdl::BleAdvertiser::new().await {
+        let c = nudge_ctk.clone();
+        Some(tokio::spawn(async move {
+            let _ = adv.run(c).await;
+        }))
+    } else {
+        None
+    };
+
     let mut target = None;
     for attempt in 1..=6 {
         let found = scan_once(&adapter, Duration::from_secs(20), target_name.as_deref()).await?;
@@ -62,6 +75,10 @@ async fn main() -> Result<(), anyhow::Error> {
             break;
         }
         info!("no receiver yet (attempt {attempt}/6); put the phone on Quick Share 'Everyone'");
+    }
+    nudge_ctk.cancel();
+    if let Some(t) = nudge_task {
+        let _ = t.await;
     }
     let Some(target) = target else {
         eprintln!("no receiver found - is the phone on its Quick Share receive screen?");

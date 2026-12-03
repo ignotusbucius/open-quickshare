@@ -1141,7 +1141,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
 
                             let now = tokio::time::Instant::now();
                             let should_emit = file_done
-                                || self.last_progress_emit.map_or(true, |t| {
+                                || self.last_progress_emit.is_none_or(|t| {
                                     now.duration_since(t) >= Duration::from_millis(50)
                                 });
                             if should_emit {

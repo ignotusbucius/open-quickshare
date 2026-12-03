@@ -19,6 +19,7 @@
 //! `03`->`17` handshake is symmetric with what the phone sent us as a client.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bluer::l2cap::{Security, SecurityLevel, Socket, SocketAddr, Stream};
@@ -26,7 +27,9 @@ use bluer::{
     Adapter, AdapterEvent, Address, AddressType, DiscoveryFilter, DiscoveryTransport, Uuid, UuidExt,
 };
 use futures::StreamExt;
+use once_cell::sync::Lazy;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::Notify;
 use tokio::time::Instant;
 
 use tokio::sync::broadcast::Sender;
@@ -281,9 +284,52 @@ pub async fn scan_once(
     Ok(targets.into_values().collect())
 }
 
-/// Collects every visible receiver seen during a full `window` (unlike
+/// Number of active transfers pausing outbound BLE recipient discovery.
+/// Unlike [`BleScanSuppressor`] (which `BleAdvertiser` itself holds during the
+/// send-discovery phase), this guard specifically pauses [`ble_discovery`]
+/// once a transfer actually begins so active BLE scanning does not contend with
+/// `dial()` or trigger Wi-Fi/BT coexistence stalls on combo Wi-Fi+BT adapters.
+static DISCOVERY_SUPPRESSORS: AtomicUsize = AtomicUsize::new(0);
+static DISCOVERY_NOTIFY: Lazy<Notify> = Lazy::new(Notify::new);
+
+/// Pauses [`ble_discovery`] for as long as it is held.
+#[derive(Debug)]
+pub struct BleDiscoverySuppressor(());
+
+impl BleDiscoverySuppressor {
+    pub fn new() -> Self {
+        DISCOVERY_SUPPRESSORS.fetch_add(1, Ordering::SeqCst);
+        DISCOVERY_NOTIFY.notify_waiters();
+        Self(())
+    }
+}
+
+impl Default for BleDiscoverySuppressor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for BleDiscoverySuppressor {
+    fn drop(&mut self) {
+        if DISCOVERY_SUPPRESSORS.fetch_sub(1, Ordering::SeqCst) == 1 {
+            DISCOVERY_NOTIFY.notify_waiters();
+        }
+    }
+}
+
+fn discovery_suppressed() -> bool {
+    DISCOVERY_SUPPRESSORS.load(Ordering::SeqCst) > 0
+}
+
+/// Collects every live visible receiver seen during a full `window` (unlike
 /// [`scan_once`], which stops at the first). Used by the discovery loop.
+/// Stops early if [`BleDiscoverySuppressor`] becomes active so an outgoing
+/// transfer gets clean radio airtime immediately.
 async fn scan_all(adapter: &Adapter, window: Duration) -> Result<Vec<BleTarget>, anyhow::Error> {
+    if discovery_suppressed() {
+        return Ok(Vec::new());
+    }
     if let Err(e) = adapter
         .set_discovery_filter(DiscoveryFilter {
             transport: DiscoveryTransport::Le,
@@ -297,11 +343,24 @@ async fn scan_all(adapter: &Adapter, window: Duration) -> Result<Vec<BleTarget>,
     let mut events = adapter.discover_devices_with_changes().await?;
     let uuid = Uuid::from_u16(QS_SERVICE_UUID);
     let deadline = Instant::now() + window;
-    let mut targets: HashMap<Address, BleTarget> = HashMap::new();
+    // Keyed by device name so a phone rotating its random LE address doesn't
+    // produce duplicate entries in one scan window.
+    let mut targets: HashMap<String, BleTarget> = HashMap::new();
 
     loop {
+        let notified = DISCOVERY_NOTIFY.notified();
+        tokio::pin!(notified);
+        if discovery_suppressed() {
+            break;
+        }
         let ev = tokio::select! {
             _ = tokio::time::sleep_until(deadline) => break,
+            _ = &mut notified => {
+                if discovery_suppressed() {
+                    break;
+                }
+                continue;
+            }
             ev = events.next() => match ev { Some(e) => e, None => break },
         };
         let AdapterEvent::DeviceAdded(addr) = ev else {
@@ -310,6 +369,12 @@ async fn scan_all(adapter: &Adapter, window: Duration) -> Result<Vec<BleTarget>,
         let Ok(dev) = adapter.device(addr) else {
             continue;
         };
+        // Skip BlueZ cache ghosts (no live RSSI): otherwise a phone that left
+        // its "Everyone" receive screen keeps reappearing indefinitely, and
+        // rotated random addresses produce duplicate cards.
+        if dev.rssi().await.ok().flatten().is_none() {
+            continue;
+        }
         let Ok(Some(sd)) = dev.service_data().await else {
             continue;
         };
@@ -322,7 +387,7 @@ async fn scan_all(adapter: &Adapter, window: Duration) -> Result<Vec<BleTarget>,
         }
         let addr_type = dev.address_type().await.unwrap_or(AddressType::LeRandom);
         if let Some(t) = advert.into_target(addr, addr_type) {
-            targets.insert(addr, t);
+            targets.insert(t.rdi.name.clone(), t);
         }
     }
     Ok(targets.into_values().collect())
@@ -357,6 +422,18 @@ pub async fn ble_discovery(sender: Sender<EndpointInfo>, ctk: CancellationToken)
     loop {
         if ctk.is_cancelled() {
             break;
+        }
+        if discovery_suppressed() {
+            let notified = DISCOVERY_NOTIFY.notified();
+            tokio::pin!(notified);
+            if !discovery_suppressed() {
+                continue;
+            }
+            tokio::select! {
+                _ = ctk.cancelled() => break,
+                _ = &mut notified => continue,
+                _ = tokio::time::sleep(Duration::from_secs(1)) => continue,
+            }
         }
         match scan_all(&adapter, DISCOVERY_WINDOW).await {
             Ok(found) => {

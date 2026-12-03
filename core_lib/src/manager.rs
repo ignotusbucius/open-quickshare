@@ -153,6 +153,14 @@ impl TcpServer {
             return self.connect_ble(ctk, si).await;
         }
 
+        // Pause BLE recipient scanning while transferring over Wi-Fi so combo
+        // Wi-Fi+BT adapters (e.g. Intel BE200/AX210) don't suffer BT/Wi-Fi
+        // coexistence TX stalls every scan cycle.
+        #[cfg(all(feature = "experimental", target_os = "linux"))]
+        let _disc_suppressor = crate::hdl::BleDiscoverySuppressor::new();
+        #[cfg(feature = "experimental")]
+        let _scan_suppressor = crate::hdl::BleScanSuppressor::new();
+
         debug!("{INNER_NAME}: Connecting to: {}", si.addr);
         // A stale mDNS endpoint (device left the network) otherwise spins for
         // the OS's full connect timeout (~40s) with the UI stuck on it.
@@ -209,7 +217,9 @@ impl TcpServer {
         let adapter = session.default_adapter().await?;
         adapter.set_powered(true).await?;
 
-        // Airtime for the scan/connect; also stops our own receiver scanner.
+        // Airtime for the scan/connect/transfer; stops both the receiver
+        // scanner and the outbound BLE recipient discovery loop.
+        let _disc_suppressor = crate::hdl::BleDiscoverySuppressor::new();
         let _suppressor = crate::hdl::BleScanSuppressor::new();
 
         // The phone rotates its LE address (and PSM) every few minutes, and a

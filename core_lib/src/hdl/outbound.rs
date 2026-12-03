@@ -355,9 +355,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                 .await;
             }
             _ => {
-                debug!("Handling SecureMessage frame");
-                let smsg = SecureMessage::decode(&*frame_data)?;
-                self.decrypt_and_process_secure_message(&smsg).await?;
+                if self.plaintext_channel {
+                    debug!("Handling plaintext OfflineFrame");
+                    let offline = OfflineFrame::decode(&*frame_data)?;
+                    self.process_offline_frame(&offline).await?;
+                } else {
+                    debug!("Handling SecureMessage frame");
+                    let smsg = SecureMessage::decode(&*frame_data)?;
+                    self.decrypt_and_process_secure_message(&smsg).await?;
+                }
             }
         }
 
@@ -659,6 +665,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
         }
 
         let offline = location_nearby_connections::OfflineFrame::decode(d2d_msg.message())?;
+        self.process_offline_frame(&offline).await
+    }
+
+    async fn process_offline_frame(&mut self, offline: &OfflineFrame) -> Result<(), anyhow::Error> {
         let v1_frame = offline
             .v1
             .as_ref()
@@ -1686,7 +1696,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                 };
 
                 // Loop through all files
-                'send_all_files: loop {
+                loop {
                     let current = match ids_iter.next() {
                         Some(i) => i,
                         None => {
@@ -1769,7 +1779,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                                                 )
                                                 .await;
                                                 self.disconnection().await?;
-                                                break 'send_all_files;
+                                                return Err(anyhow!(
+                                                    crate::errors::AppError::NotAnError
+                                                ));
                                             }
                                             _ => {}
                                         }
@@ -1881,9 +1893,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                             >= curr_state.total_size;
                         let now = tokio::time::Instant::now();
                         let should_emit = file_done
-                            || self.last_progress_emit.map_or(true, |t| {
-                                now.duration_since(t) >= Duration::from_millis(50)
-                            });
+                            || self
+                                .last_progress_emit
+                                .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(50));
                         if should_emit {
                             self.last_progress_emit = Some(now);
                         }

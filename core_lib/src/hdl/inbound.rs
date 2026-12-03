@@ -12,7 +12,7 @@ use p256::elliptic_curve::sec1::ToSec1Point;
 use prost::Message;
 use rand::RngExt;
 use sha2::{Digest, Sha256, Sha512};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::broadcast::{Receiver, Sender};
 
@@ -148,9 +148,52 @@ async fn send_frame_on<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
+/// Read one `[u32 BE len][frame]` off `socket`, accumulating in `rx_buf`.
+///
+/// Cancel-safe: a partly received frame stays in `rx_buf`, so dropping this
+/// future (a `select!` branch losing, a timeout firing) and calling it again
+/// later resumes the same frame. The bandwidth-upgrade waits rely on that --
+/// they time out and then carry on over the same channel.
+async fn read_frame_resumable<S: AsyncRead + Unpin>(
+    socket: &mut S,
+    rx_buf: &mut Vec<u8>,
+) -> Result<Vec<u8>, anyhow::Error> {
+    loop {
+        let have = rx_buf.len();
+        let want = if have < 4 {
+            4
+        } else {
+            let len = u32::from_be_bytes(rx_buf[..4].try_into()?) as usize;
+            // Not unreasonably big, to avoid allocation attacks.
+            if len > SANE_FRAME_LENGTH as usize {
+                error!("Message length too big");
+                return Err(anyhow!("bad frame length {len}"));
+            }
+            if have == 4 + len {
+                let mut frame = std::mem::take(rx_buf);
+                frame.drain(..4);
+                return Ok(frame);
+            }
+            4 + len
+        };
+
+        // Never read past the current frame: nothing of the next one may be
+        // left behind in `rx_buf` when the socket is swapped.
+        let n = (&mut *socket)
+            .take((want - have) as u64)
+            .read_buf(rx_buf)
+            .await?;
+        if n == 0 {
+            return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct InboundRequest<S = TcpStream> {
     socket: S,
+    /// The frame currently being read off `socket` (see `read_frame`).
+    rx_buf: Vec<u8>,
     pub state: InnerState,
     sender: Sender<ChannelMessage>,
     receiver: Receiver<ChannelMessage>,
@@ -214,6 +257,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
                 ..Default::default()
             },
             sender,
+            rx_buf: Vec::new(),
             receiver,
             bwu_tcp_port: None,
             bwu_pending: false,
@@ -391,18 +435,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
         }
     }
 
+    async fn read_frame(&mut self) -> Result<Vec<u8>, anyhow::Error> {
+        read_frame_resumable(&mut self.socket, &mut self.rx_buf).await
+    }
+
     /// Read one encrypted frame from the current channel and return the decrypted
     /// OfflineFrame (advancing client_seq). Used to drain the BLE channel during a
     /// bandwidth upgrade without dispatching to the payload state machine.
     async fn read_encrypted_offline_frame(&mut self) -> Result<OfflineFrame, anyhow::Error> {
-        let mut len_buf = [0u8; 4];
-        stream_read_exact(&mut self.socket, &mut len_buf).await?;
-        let msg_len = u32::from_be_bytes(len_buf) as usize;
-        if msg_len == 0 || msg_len > SANE_FRAME_LENGTH as usize {
-            return Err(anyhow!("bad frame length {msg_len}"));
+        let data = self.read_frame().await?;
+        if data.is_empty() {
+            return Err(anyhow!("bad frame length 0"));
         }
-        let mut data = vec![0u8; msg_len];
-        stream_read_exact(&mut self.socket, &mut data).await?;
         if self.plaintext_channel {
             return Ok(OfflineFrame::decode(&*data)?);
         }
@@ -432,9 +476,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
     }
 
     pub async fn handle(&mut self) -> Result<(), anyhow::Error> {
-        // Buffer for the 4-byte length
-        let mut length_buf = [0u8; 4];
-
         tokio::select! {
             i = self.receiver.recv() => {
                 match i {
@@ -481,28 +522,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
                     }
                 }
             },
-            h = stream_read_exact(&mut self.socket, &mut length_buf) => {
-                h?;
-
-                self._handle(length_buf).await?
+            frame = read_frame_resumable(&mut self.socket, &mut self.rx_buf) => {
+                self._handle(frame?).await?
             }
         }
 
         Ok(())
     }
 
-    pub async fn _handle(&mut self, length_buf: [u8; 4]) -> Result<(), anyhow::Error> {
-        let msg_length = u32::from_be_bytes(length_buf) as usize;
-        // Ensure the message length is not unreasonably big to avoid allocation attacks
-        if msg_length > SANE_FRAME_LENGTH as usize {
-            error!("Message length too big");
-            return Err(anyhow!("value"));
-        }
-
-        // Allocate buffer for the actual message and read it
-        let mut frame_data = vec![0u8; msg_length];
-        stream_read_exact(&mut self.socket, &mut frame_data).await?;
-
+    pub async fn _handle(&mut self, frame_data: Vec<u8>) -> Result<(), anyhow::Error> {
         let current_state = &self.state;
         // Now determine what will be the request type based on current state
         match current_state.state {
@@ -2161,6 +2189,7 @@ impl InboundRequest<crate::hdl::MigratableStream> {
         self.close_prior_channel().await;
 
         // Swap to the TCP channel; the payload loop resumes over Wi-Fi.
+        self.rx_buf.clear();
         self.socket = crate::hdl::MigratableStream::Tcp(tcp);
         info!("BWU: upgraded to Wi-Fi-LAN; payload continues over TCP");
         // Announce ourselves on the new channel (both sides restart keep-alives
@@ -2378,6 +2407,7 @@ impl InboundRequest<crate::hdl::MigratableStream> {
         self.close_prior_channel().await;
 
         self.join_guard = Some(guard);
+        self.rx_buf.clear();
         self.socket = crate::hdl::MigratableStream::Tcp(tcp);
         if offer_disables_enc {
             self.plaintext_channel = true;
@@ -2505,6 +2535,7 @@ impl InboundRequest<crate::hdl::MigratableStream> {
         self.close_prior_channel().await;
 
         self.hotspot_guard = Some(guard);
+        self.rx_buf.clear();
         self.socket = crate::hdl::MigratableStream::Tcp(tcp);
         info!("BWU: upgraded to our hosted hotspot; payload continues over TCP");
         // Announce ourselves on the new channel (both sides restart keep-alives
@@ -2512,5 +2543,52 @@ impl InboundRequest<crate::hdl::MigratableStream> {
         // receiver's traffic before resuming the payload.
         let _ = self.send_keepalive(false).await;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod read_frame_tests {
+    use tokio::io::AsyncWriteExt;
+
+    use super::read_frame_resumable;
+
+    #[tokio::test]
+    async fn a_cancelled_read_resumes_the_same_frame() {
+        let (mut tx, mut rx) = tokio::io::duplex(64);
+        let mut buf = Vec::new();
+
+        // Half a header, then give up waiting.
+        tx.write_all(&[0, 0]).await.unwrap();
+        let timed_out = tokio::time::timeout(
+            std::time::Duration::from_millis(20),
+            read_frame_resumable(&mut rx, &mut buf),
+        )
+        .await;
+        assert!(timed_out.is_err());
+
+        // Rest of the header and half the body, give up again.
+        tx.write_all(&[0, 5, b'h', b'e']).await.unwrap();
+        let timed_out = tokio::time::timeout(
+            std::time::Duration::from_millis(20),
+            read_frame_resumable(&mut rx, &mut buf),
+        )
+        .await;
+        assert!(timed_out.is_err());
+
+        // The rest, with the next frame right behind it.
+        tx.write_all(b"llo\x00\x00\x00\x02ok").await.unwrap();
+        assert_eq!(
+            read_frame_resumable(&mut rx, &mut buf).await.unwrap(),
+            b"hello"
+        );
+        // Nothing of the next frame was swallowed.
+        assert!(buf.is_empty());
+        assert_eq!(
+            read_frame_resumable(&mut rx, &mut buf).await.unwrap(),
+            b"ok"
+        );
+
+        drop(tx);
+        assert!(read_frame_resumable(&mut rx, &mut buf).await.is_err());
     }
 }

@@ -148,6 +148,13 @@ async fn send_frame_on<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
+/// Payloads at or below this finish over Bluetooth without a hotspot upgrade
+/// (the receive-side twin of the send path's pure-Bluetooth size guard).
+const SMALL_RECEIVE_BYTES: u64 = 1024 * 1024;
+
+/// How long the sender gets to answer a role-switch request with its hotspot.
+const ROLE_SWITCH_OFFER_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// Read one `[u32 BE len][frame]` off `socket`, accumulating in `rx_buf`.
 ///
 /// Cancel-safe: a partly received frame stays in `rx_buf`, so dropping this
@@ -214,8 +221,6 @@ pub struct InboundRequest<S = TcpStream> {
     /// The sender's advertised LAN address (from its ConnectionRequest's
     /// medium_metadata); decides the bandwidth-upgrade path.
     remote_ip: Option<[u8; 4]>,
-    /// Whether the sender's ConnectionRequest listed WIFI_LAN in `mediums`.
-    peer_supports_wifi_lan: bool,
     /// Whether the sender's ConnectionRequest advertised Wi-Fi Direct GO or
     /// Wi-Fi Hotspot host support in `medium_metadata.medium_role`.
     peer_can_host_wifi: bool,
@@ -265,7 +270,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
             post_accept_lan_tries: 0,
             bwu_retry_at: None,
             remote_ip: None,
-            peer_supports_wifi_lan: true,
             peer_can_host_wifi: false,
             bwu_try_hotspot: false,
             local_endpoint_id: None,
@@ -640,13 +644,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
             connection_request.mediums,
             connection_request.medium_metadata
         );
-        // The sender's advertised mediums and LAN address pick the upgrade path:
-        // same subnet → offer our LAN socket; no WIFI_LAN or different subnet →
-        // go straight to the hotspot / role-switch path without wasting rounds.
-        self.peer_supports_wifi_lan = connection_request.mediums.is_empty()
-            || connection_request.mediums.contains(
-                &(location_nearby_connections::connection_request_frame::Medium::WifiLan as i32),
-            );
+        // The sender's advertised LAN address picks the upgrade path later:
+        // same subnet → offer our LAN socket; different/absent → host a hotspot.
+        // `mediums` is no guide: a Pixel on our own network omits WIFI_LAN
+        // here and still takes the LAN offer a few seconds in.
         self.peer_can_host_wifi = connection_request
             .medium_metadata
             .as_ref()
@@ -2099,7 +2100,7 @@ impl InboundRequest<crate::hdl::MigratableStream> {
         if self.bwu_attempts == 0 {
             self.bwu_try_hotspot = match self.remote_ip {
                 Some(ip) => !crate::utils::same_subnet(ip),
-                None => !self.peer_supports_wifi_lan || crate::utils::listen_ipv4().is_none(),
+                None => crate::utils::listen_ipv4().is_none(),
             };
         }
         if self.bwu_try_hotspot {
@@ -2111,6 +2112,19 @@ impl InboundRequest<crate::hdl::MigratableStream> {
             if self.state.state != TransferState::ReceivingFiles {
                 debug!("BWU: hotspot path deferred until the transfer is accepted");
                 self.bwu_retry_at = Some(tokio::time::Instant::now() + Duration::from_secs(2));
+                return Ok(());
+            }
+            // A small payload is over Bluetooth sooner than a hotspot comes
+            // up, and bringing one up drops the Wi-Fi this machine is on --
+            // which cut exactly those transfers short. Stay on Bluetooth.
+            let total_bytes = self
+                .state
+                .transfer_metadata
+                .as_ref()
+                .map(|m| m.total_bytes)
+                .unwrap_or(0);
+            if total_bytes <= SMALL_RECEIVE_BYTES {
+                info!("BWU: {total_bytes}-byte payload; staying on Bluetooth, no hotspot");
                 return Ok(());
             }
             return self.do_bwu_hotspot().await;
@@ -2272,7 +2286,11 @@ impl InboundRequest<crate::hdl::MigratableStream> {
         ))
         .await?;
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+        // A phone that declines says so at once (UPGRADE_FAILURE); one that
+        // agrees first has to bring its hotspot up, which takes a Pixel
+        // anywhere from one to several seconds. Giving up early and hosting
+        // our own while the phone's is still starting loses the transfer.
+        let deadline = tokio::time::Instant::now() + ROLE_SWITCH_OFFER_TIMEOUT;
         let offer = loop {
             let offline = match tokio::time::timeout_at(
                 deadline,
@@ -2284,7 +2302,7 @@ impl InboundRequest<crate::hdl::MigratableStream> {
                 Ok(Err(e)) => return Err(e),
                 Err(_) => {
                     info!(
-                        "BWU: phone didn't answer UPGRADE_PATH_REQUEST within 6s; falling back to local hotspot"
+                        "BWU: phone didn't answer UPGRADE_PATH_REQUEST in time; falling back to local hotspot"
                     );
                     return Ok(false);
                 }

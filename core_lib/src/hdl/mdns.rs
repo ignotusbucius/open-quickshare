@@ -1,13 +1,14 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use mdns_sd::{AddrType, ServiceDaemon, ServiceInfo};
+use mdns_sd::{AddrType, IfKind, ServiceDaemon, ServiceInfo};
 use tokio::sync::broadcast::Receiver;
 use tokio::sync::watch;
 use tokio::time::{Instant, interval_at};
 use tokio_util::sync::CancellationToken;
 
 use crate::DEVICE_NAME;
+use crate::listen::{BindTarget, bind_targets};
 use crate::utils::{DeviceType, gen_mdns_endpoint_info, gen_mdns_name};
 
 const INNER_NAME: &str = "MDnsServer";
@@ -50,8 +51,25 @@ impl MDnsServer {
     ) -> Result<Self, anyhow::Error> {
         let service_info = Self::build_service(endpoint_id, service_port, DeviceType::Laptop)?;
 
+        let daemon = ServiceDaemon::new()?;
+        // Advertise only the addresses the TCP listener is bound to; the
+        // daemon tracks interface changes itself.
+        if let Some(targets) = bind_targets() {
+            daemon.disable_interface(IfKind::All)?;
+            let kinds: Vec<IfKind> = targets
+                .into_iter()
+                .map(|t| match t {
+                    BindTarget::Addr(ip) => IfKind::Addr(ip.into()),
+                    BindTarget::Iface(name) => IfKind::Name(name),
+                })
+                .collect();
+            if !kinds.is_empty() {
+                daemon.enable_interface(kinds)?;
+            }
+        }
+
         Ok(Self {
-            daemon: ServiceDaemon::new()?,
+            daemon,
             service_info,
             ble_receiver,
             visibility_sender,

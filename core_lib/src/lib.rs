@@ -12,7 +12,6 @@ use hdl::MDnsDiscovery;
 use once_cell::sync::Lazy;
 use rand::RngExt;
 use rand::distr::Alphanumeric;
-use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -20,11 +19,13 @@ use tokio_util::task::TaskTracker;
 #[cfg(feature = "experimental")]
 use crate::hdl::BleListener;
 use crate::hdl::MDnsServer;
+use crate::listen::Listeners;
 use crate::manager::TcpServer;
 
 pub mod channel;
 pub mod errors;
 pub mod hdl;
+pub mod listen;
 pub mod manager;
 pub mod utils;
 
@@ -120,6 +121,13 @@ impl RQS {
         }
     }
 
+    /// Restrict the Wi-Fi-LAN receiver to the given interface names and/or
+    /// IPv4 addresses instead of every interface. An empty list (or one
+    /// containing `0.0.0.0`) keeps the default. Call before `run()`.
+    pub fn set_bind<S: AsRef<str>>(&mut self, bind: &[S]) {
+        listen::set_bind_spec(bind);
+    }
+
     pub async fn run(
         &mut self,
     ) -> Result<(mpsc::Sender<SendInfo>, broadcast::Receiver<()>), anyhow::Error> {
@@ -133,22 +141,20 @@ impl RQS {
             .take(4)
             .map(u8::from)
             .collect();
-        let tcp_listener =
-            TcpListener::bind(format!("0.0.0.0:{}", self.port_number.unwrap_or(0))).await?;
-        let binded_addr = tcp_listener.local_addr()?;
-        info!("TcpListener on: {}", binded_addr);
+        let listeners = Listeners::bind(self.port_number.unwrap_or(0) as u16).await?;
+        let binded_port = listeners.port();
 
         // So the random port can be accessed from the user if needed.
         // This does have a difference in behaviour however when port_number is Some.
         // .stop() and .run() will reuse the port number instead of generating a new one.
-        self.port_number = Some(binded_addr.port() as u32);
+        self.port_number = Some(binded_port as u32);
 
         // MPSC for the TcpServer
         let send_channel = mpsc::channel(10);
         // Start TcpServer in own "task"
         let mut server = TcpServer::new(
             endpoint_id[..4].try_into()?,
-            tcp_listener,
+            listeners,
             self.message_sender.clone(),
             send_channel.1,
         )?;
@@ -169,7 +175,7 @@ impl RQS {
         // Start MDnsServer in own "task"
         let mut mdns = MDnsServer::new(
             endpoint_id[..4].try_into()?,
-            binded_addr.port(),
+            binded_port,
             self.ble_sender.subscribe(),
             self.visibility_sender.clone(),
             self.visibility_receiver.clone(),
@@ -227,7 +233,7 @@ impl RQS {
                 if let Some((server, _)) = l2cap {
                     let l2cap_advert = advert.clone();
                     let l2cap_sender = self.message_sender.clone();
-                    let l2cap_tcp_port = binded_addr.port();
+                    let l2cap_tcp_port = binded_port;
                     let lctk = ctoken.clone();
                     tracker.spawn(async move {
                         server
@@ -241,7 +247,7 @@ impl RQS {
                 // socket which we bridge to the inbound handshake.
                 let gatt_advert = advert.clone();
                 let gatt_sender = self.message_sender.clone();
-                let gatt_tcp_port = binded_addr.port();
+                let gatt_tcp_port = binded_port;
                 let gctk = ctoken.clone();
                 tracker.spawn(async move {
                     match crate::hdl::ReceiverGattServer::new(

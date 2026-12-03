@@ -246,7 +246,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
         // Guard the one-time initial path pick in do_bwu.
         self.bwu_attempts = self.bwu_attempts.saturating_add(1);
         let accepted = self.state.state == TransferState::ReceivingFiles;
-        let lan_plausible = crate::utils::local_ipv4().is_some();
+        let lan_plausible = crate::utils::listen_ipv4().is_some();
         if lan_plausible && !accepted {
             self.bwu_try_hotspot = false;
             self.bwu_retry_at = Some(tokio::time::Instant::now() + Duration::from_secs(4));
@@ -305,14 +305,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
 
     /// Offer a Wi-Fi-LAN bandwidth upgrade: send an encrypted UPGRADE_PATH_AVAILABLE
     /// over the current (BLE) channel advertising our TCP ip:port.
-    async fn send_upgrade_path_available(&mut self, port: u16) -> Result<(), anyhow::Error> {
+    async fn send_upgrade_path_available(
+        &mut self,
+        ip: [u8; 4],
+        port: u16,
+    ) -> Result<(), anyhow::Error> {
         use location_nearby_connections::bandwidth_upgrade_negotiation_frame::{
             EventType, UpgradePathInfo,
             upgrade_path_info::{Medium, WifiLanSocket},
         };
 
-        let ip = crate::utils::local_ipv4()
-            .ok_or_else(|| anyhow!("no local IPv4 address for bandwidth upgrade"))?;
         info!(
             "BWU: offering WIFI_LAN upgrade at {}.{}.{}.{}:{port}",
             ip[0], ip[1], ip[2], ip[3]
@@ -1957,7 +1959,7 @@ impl InboundRequest<crate::hdl::MigratableStream> {
         if self.bwu_attempts == 0 {
             self.bwu_try_hotspot = match self.remote_ip {
                 Some(ip) => !crate::utils::same_subnet(ip),
-                None => crate::utils::local_ipv4().is_none(),
+                None => crate::utils::listen_ipv4().is_none(),
             };
         }
         if self.bwu_try_hotspot {
@@ -1974,11 +1976,19 @@ impl InboundRequest<crate::hdl::MigratableStream> {
             return self.do_bwu_hotspot().await;
         }
 
-        let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await?;
+        // The offer names one address; with a bind list in force, listen on
+        // just that one rather than the wildcard.
+        let ip = crate::utils::listen_ipv4()
+            .ok_or_else(|| anyhow!("no local IPv4 address for bandwidth upgrade"))?;
+        let bind_ip = match crate::listen::bind_targets() {
+            Some(_) => std::net::Ipv4Addr::from(ip),
+            None => std::net::Ipv4Addr::UNSPECIFIED,
+        };
+        let listener = tokio::net::TcpListener::bind((bind_ip, 0)).await?;
         let port = listener.local_addr()?.port();
 
         // Offer WIFI_LAN over the encrypted BLE channel.
-        self.send_upgrade_path_available(port).await?;
+        self.send_upgrade_path_available(ip, port).await?;
 
         // Wait for the phone to connect over TCP -- while KEEPING the BLE
         // channel read: a phone whose Wi-Fi is still down reports
@@ -2088,7 +2098,7 @@ impl InboundRequest<crate::hdl::MigratableStream> {
             Err(e) => {
                 warn!("BWU: couldn't host a hotspot ({e}); staying on BLE");
                 // Only fall back to the LAN offer if we actually have a LAN.
-                self.bwu_try_hotspot = crate::utils::local_ipv4().is_none();
+                self.bwu_try_hotspot = crate::utils::listen_ipv4().is_none();
                 self.schedule_bwu_retry();
                 return Ok(());
             }
@@ -2132,7 +2142,7 @@ impl InboundRequest<crate::hdl::MigratableStream> {
                     }
                     Err(e) => {
                         warn!("BWU: accept on the hotspot failed ({e}); staying on BLE");
-                        self.bwu_try_hotspot = crate::utils::local_ipv4().is_none();
+                        self.bwu_try_hotspot = crate::utils::listen_ipv4().is_none();
                         self.schedule_bwu_retry();
                         return Ok(());
                     }
@@ -2151,7 +2161,7 @@ impl InboundRequest<crate::hdl::MigratableStream> {
                         .unwrap_or(false);
                     if is_upgrade_failure {
                         warn!("BWU: sender couldn't join our hotspot (UPGRADE_FAILURE); staying on BLE");
-                        self.bwu_try_hotspot = crate::utils::local_ipv4().is_none();
+                        self.bwu_try_hotspot = crate::utils::listen_ipv4().is_none();
                         self.schedule_bwu_retry();
                         return Ok(());
                     }
@@ -2161,7 +2171,7 @@ impl InboundRequest<crate::hdl::MigratableStream> {
                 }
                 _ = tokio::time::sleep_until(deadline) => {
                     warn!("BWU: sender never joined our hotspot; staying on BLE");
-                    self.bwu_try_hotspot = crate::utils::local_ipv4().is_none();
+                    self.bwu_try_hotspot = crate::utils::listen_ipv4().is_none();
                     self.schedule_bwu_retry();
                     return Ok(());
                 }

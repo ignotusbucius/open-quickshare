@@ -270,6 +270,20 @@ For same‑network transfers you can pin the app's port in
 `~/.local/share/com.github.ignotusbucius.openquickshare/.settings.json` (`"port": 12345`)
 and allow it. For hosted‑hotspot receiving, see the firewalld rule under Requirements.
 
+### Can I keep it off my VPN / VM / container interfaces?
+
+Yes. By default the receiver listens on every interface. Add a `"bind"` list to the same
+`.settings.json` to restrict it to chosen interfaces and/or IPv4 addresses, then restart
+the app:
+
+```json
+{ "port": 12345, "bind": ["wlp3s0", "192.168.1.5"] }
+```
+
+Only those addresses are listened on and advertised over mDNS. Interface names are
+followed live, so an interface that comes up later (or changes address) is picked up
+without a restart. Leave `"bind"` out — or set it to `"0.0.0.0"` — for the default.
+
 Credits
 --------------------------
 

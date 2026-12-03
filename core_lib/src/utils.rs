@@ -239,11 +239,24 @@ pub fn get_download_dir() -> PathBuf {
 /// First non-loopback IPv4 address of this host (used to advertise our Wi-Fi-LAN
 /// endpoint in a bandwidth-upgrade). Prefers private LAN ranges when several exist.
 pub fn local_ipv4() -> Option<[u8; 4]> {
+    pick_ipv4(None)
+}
+
+/// Like `local_ipv4`, but only among the addresses the receiver listens on
+/// (see `listen`): the one to hand a peer that should connect *to us*.
+pub fn listen_ipv4() -> Option<[u8; 4]> {
+    pick_ipv4(crate::listen::listen_addrs().as_deref())
+}
+
+fn pick_ipv4(scope: Option<&[Ipv4Addr]>) -> Option<[u8; 4]> {
     let addrs = get_if_addrs().ok()?;
     let mut fallback: Option<[u8; 4]> = None;
     for ia in addrs {
         if let std::net::IpAddr::V4(v4) = ia.ip() {
             if v4.is_loopback() || v4.is_link_local() {
+                continue;
+            }
+            if scope.is_some_and(|s| !s.contains(&v4)) {
                 continue;
             }
             if v4.is_private() {
@@ -256,16 +269,21 @@ pub fn local_ipv4() -> Option<[u8; 4]> {
 }
 
 /// Whether `remote` falls inside the subnet of any of our non-loopback IPv4
-/// interfaces — i.e. whether a peer at that address is reachable over the
-/// local network (used to pick the bandwidth-upgrade path).
+/// interfaces that the receiver listens on — i.e. whether a peer at that
+/// address can reach us over the local network (used to pick the
+/// bandwidth-upgrade path).
 pub fn same_subnet(remote: [u8; 4]) -> bool {
     let Ok(addrs) = get_if_addrs() else {
         return false;
     };
+    let scope = crate::listen::listen_addrs();
     let r = u32::from(Ipv4Addr::from(remote));
     for ia in addrs {
         if let IfAddr::V4(v4) = &ia.addr {
             if v4.ip.is_loopback() || v4.ip.is_link_local() {
+                continue;
+            }
+            if scope.as_ref().is_some_and(|s| !s.contains(&v4.ip)) {
                 continue;
             }
             let ip = u32::from(v4.ip);

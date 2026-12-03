@@ -64,6 +64,21 @@ pub fn get_port(app_handle: &AppHandle) -> Option<u32> {
         .and_then(|json| json.as_u64().map(|v| v as u32))
 }
 
+/// Interface names and/or IPv4 addresses the receiver should listen on
+/// (`"bind": ["wlan0"]` or `"bind": "192.168.1.5"`). Empty = every interface.
+pub fn get_bind(app_handle: &AppHandle) -> Vec<String> {
+    let store = _get_store(app_handle);
+
+    match store.get("bind") {
+        Some(serde_json::Value::String(s)) => vec![s],
+        Some(serde_json::Value::Array(a)) => a
+            .iter()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 pub fn get_visibility(app_handle: &AppHandle) -> Visibility {
     let store = _get_store(app_handle);
 

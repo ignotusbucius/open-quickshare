@@ -1,4 +1,4 @@
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
 use tokio::sync::broadcast::Sender;
 use tokio::sync::mpsc::Receiver;
 use tokio_util::sync::CancellationToken;
@@ -6,6 +6,7 @@ use tokio_util::sync::CancellationToken;
 use crate::channel::{self, ChannelMessage, MessageClient, TransferKind};
 use crate::errors::AppError;
 use crate::hdl::{InboundRequest, OutboundPayload, OutboundRequest, TransferState};
+use crate::listen::{Listeners, REFRESH_INTERVAL};
 use crate::utils::RemoteDeviceInfo;
 
 const INNER_NAME: &str = "TcpServer";
@@ -31,7 +32,7 @@ pub struct SendInfo {
 
 pub struct TcpServer {
     endpoint_id: [u8; 4],
-    tcp_listener: TcpListener,
+    listeners: Listeners,
     sender: Sender<ChannelMessage>,
     connect_receiver: Receiver<SendInfo>,
 }
@@ -39,13 +40,13 @@ pub struct TcpServer {
 impl TcpServer {
     pub fn new(
         endpoint_id: [u8; 4],
-        tcp_listener: TcpListener,
+        listeners: Listeners,
         sender: Sender<ChannelMessage>,
         connect_receiver: Receiver<SendInfo>,
     ) -> Result<Self, anyhow::Error> {
         Ok(Self {
             endpoint_id,
-            tcp_listener,
+            listeners,
             sender,
             connect_receiver,
         })
@@ -53,6 +54,8 @@ impl TcpServer {
 
     pub async fn run(&mut self, ctk: CancellationToken) -> Result<(), anyhow::Error> {
         info!("{INNER_NAME}: service starting");
+        let mut refresh = tokio::time::interval(REFRESH_INTERVAL);
+        refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         loop {
             let cctk = ctk.clone();
@@ -79,66 +82,59 @@ impl TcpServer {
                         });
                     }
                 }
-                r = self.tcp_listener.accept() => {
-                    match r {
-                        Ok((socket, remote_addr)) => {
-                            trace!("{INNER_NAME}: new client: {remote_addr}");
-                            let esender = self.sender.clone();
-                            let csender = self.sender.clone();
+                _ = refresh.tick() => self.listeners.refresh().await,
+                (socket, remote_addr) = self.listeners.accept() => {
+                    trace!("{INNER_NAME}: new client: {remote_addr}");
+                    let esender = self.sender.clone();
+                    let csender = self.sender.clone();
 
-                            tokio::spawn(async move {
-                                // Detect a Wi-Fi bandwidth-upgrade CLIENT_INTRODUCTION so it can be
-                                // routed to its in-flight BLE session (Milestone A: observe only).
-                                #[cfg(all(feature = "experimental", target_os = "linux"))]
-                                {
-                                    let mut pbuf = [0u8; 512];
-                                    if let Ok(n) = socket.peek(&mut pbuf).await {
-                                        if let Some(eid) = crate::hdl::peek_client_introduction(&pbuf[..n]) {
-                                            info!("{INNER_NAME}: BWU CLIENT_INTRODUCTION from {remote_addr} (endpoint_id={eid}) — routing TODO");
-                                            return;
-                                        }
-                                    }
+                    tokio::spawn(async move {
+                        // Detect a Wi-Fi bandwidth-upgrade CLIENT_INTRODUCTION so it can be
+                        // routed to its in-flight BLE session (Milestone A: observe only).
+                        #[cfg(all(feature = "experimental", target_os = "linux"))]
+                        {
+                            let mut pbuf = [0u8; 512];
+                            if let Ok(n) = socket.peek(&mut pbuf).await {
+                                if let Some(eid) = crate::hdl::peek_client_introduction(&pbuf[..n]) {
+                                    info!("{INNER_NAME}: BWU CLIENT_INTRODUCTION from {remote_addr} (endpoint_id={eid}) — routing TODO");
+                                    return;
                                 }
-                                let mut ir = InboundRequest::new(socket, remote_addr.to_string(), csender);
-
-                                loop {
-                                    match ir.handle().await {
-                                        Ok(_) => {},
-                                        Err(e) => match e.downcast_ref() {
-                                            Some(AppError::NotAnError) => break,
-                                            None => {
-                                                if ir.state.state == TransferState::Initial {
-                                                    break;
-                                                }
-
-                                                if ir.state.state != TransferState::Finished {
-                                                    let _ = esender.send(ChannelMessage {
-                                                        id: remote_addr.to_string(),
-                                                        msg: channel::Message::Client(MessageClient {
-                                                            kind: TransferKind::Inbound,
-                                                            state: Some(TransferState::Disconnected),
-                                                            metadata: Default::default()
-                                                        }),
-                                                    });
-                                                }
-                                                if ir.state.state == TransferState::Finished {
-                                                    // The peer closing after a completed transfer is normal.
-                                                    debug!("{INNER_NAME}: connection closed after transfer: {e}");
-                                                } else {
-                                                    error!("{INNER_NAME}: error while handling client: {e} ({:?})", ir.state.state);
-                                                }
-                                                break;
-                                            }
-                                        },
-                                    }
-                                }
-                            });
-                        },
-                        Err(err) => {
-                            error!("{INNER_NAME}: error accepting: {}", err);
-                            break;
+                            }
                         }
-                    }
+                        let mut ir = InboundRequest::new(socket, remote_addr.to_string(), csender);
+
+                        loop {
+                            match ir.handle().await {
+                                Ok(_) => {},
+                                Err(e) => match e.downcast_ref() {
+                                    Some(AppError::NotAnError) => break,
+                                    None => {
+                                        if ir.state.state == TransferState::Initial {
+                                            break;
+                                        }
+
+                                        if ir.state.state != TransferState::Finished {
+                                            let _ = esender.send(ChannelMessage {
+                                                id: remote_addr.to_string(),
+                                                msg: channel::Message::Client(MessageClient {
+                                                    kind: TransferKind::Inbound,
+                                                    state: Some(TransferState::Disconnected),
+                                                    metadata: Default::default()
+                                                }),
+                                            });
+                                        }
+                                        if ir.state.state == TransferState::Finished {
+                                            // The peer closing after a completed transfer is normal.
+                                            debug!("{INNER_NAME}: connection closed after transfer: {e}");
+                                        } else {
+                                            error!("{INNER_NAME}: error while handling client: {e} ({:?})", ir.state.state);
+                                        }
+                                        break;
+                                    }
+                                },
+                            }
+                        }
+                    });
                 }
             }
         }

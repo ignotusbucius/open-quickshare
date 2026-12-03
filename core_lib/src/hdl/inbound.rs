@@ -852,10 +852,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
             )));
         }
 
-        // Present as WINDOWS (matching outbound.rs): Android GmsCore has no
+        // Over Bluetooth, present as WINDOWS: Android GmsCore has no
         // dynamic-role-switch rule for LINUX (`g3 test environment`), so
         // UPGRADE_PATH_REQUEST is silently ignored unless we advertise a
-        // supported consumer OS.
+        // supported consumer OS. A LAN connection needs no upgrade, and another
+        // Open QuickShare sending to us would wait for the offer a real
+        // Windows receiver makes -- stay LINUX there.
+        let os_type = if self.bwu_tcp_port.is_some() {
+            location_nearby_connections::os_info::OsType::Windows
+        } else {
+            location_nearby_connections::os_info::OsType::Linux
+        };
         let response = location_nearby_connections::OfflineFrame {
 			version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
 			v1: Some(location_nearby_connections::V1Frame {
@@ -863,7 +870,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
 				connection_response: Some(location_nearby_connections::ConnectionResponseFrame {
 					response: Some(location_nearby_connections::connection_response_frame::ResponseStatus::Accept.into()),
 					os_info: Some(location_nearby_connections::OsInfo {
-						r#type: Some(location_nearby_connections::os_info::OsType::Windows.into())
+						r#type: Some(os_type.into())
 					}),
 					..Default::default()
 				}),

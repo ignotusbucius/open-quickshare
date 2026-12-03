@@ -124,18 +124,24 @@ Requirements
   macOS remains as upstream (Wi‑Fi LAN).
 - **NetworkManager** — used to host/join Wi‑Fi Direct groups and hotspots for the
   no‑shared‑network paths (`nmcli`).
-- If **firewalld** is active, receiving large files with no shared network needs one
-  permanent rule so the sender can reach the hosted hotspot:
+- If **firewalld** is active, add one permanent rule for receiving large files with no
+  shared network. The phone normally hosts the hotspot and the PC joins it, which needs no
+  rule; when the phone declines, the PC hosts instead and the sender must be able to reach it:
   `sudo firewall-cmd --zone=nm-shared --add-port=61812/tcp --permanent && sudo firewall-cmd --reload`
   (Quick Share for Windows registers the equivalent firewall exception in its installer.)
 
 Limitations
 --------------------------
 
-- **Tested against Pixel phones** (Pixel 9 Pro, GmsCore as of Aug 2026) **and Quick Share
+- **Tested against Pixel phones** (Pixel 9 Pro, GmsCore as of Dec 2026) **and Quick Share
   for Windows** (send and receive, Windows 11). Other Android devices speak the same
-  protocol and should work, but are unverified. Samsung devices ship a modified Quick Share
-  and may behave differently.
+  protocol and should work, but are unverified. Samsung devices ship a modified Quick Share:
+  sending to one with no shared network goes over Classic Bluetooth (RFCOMM), contributed
+  and tested on a Galaxy S24 Ultra — not yet verified by the maintainer.
+- **Sending a large file to a phone that is on a *different* Wi‑Fi network fails.** The
+  phone offers its own network's address, which the PC can't reach, and the transfer is
+  refused. Put both on the same network, or disconnect the phone from its Wi‑Fi (leave the
+  radio on) so a hotspot is used instead. Receiving from such a phone works.
 - **Large no‑network transfers need the phone's Wi‑Fi radio on** (it does *not* need to be
   connected to anything). Android normally turns the radio on by itself when the Quick Share
   receive screen opens, so this takes care of itself — but in cases where it doesn't (older
@@ -143,9 +149,10 @@ Limitations
   and only small payloads (≈1 MB) go through over pure BLE.
 - **"Everyone" visibility only.** Contacts / Your‑devices modes require Google‑account
   certificate exchange that a third‑party client cannot perform.
-- **Hosting a hotspot can briefly take the PC's Wi‑Fi off its network** (single‑channel
-  radios); NetworkManager restores the previous connection when the transfer ends. Wired
-  machines are unaffected throughout.
+- **A no‑shared‑network transfer takes the PC's Wi‑Fi off its network for its duration**
+  (the PC joins the phone's hotspot, or hosts one); NetworkManager restores the previous
+  connection when the transfer ends. Payloads of 1 MB or less stay on Bluetooth and leave
+  Wi‑Fi alone. Wired machines are unaffected throughout.
 - Environment toggles: `PACKET_BLE_SEND=off` disables BLE sending, `PACKET_PREFER_BLE=on`
   forces BLE‑only discovery (testing), `PACKET_BLE_L2CAP=off` disables the L2CAP listener.
 - Diagnostic tools live in `core_lib/examples/`: `app_send` (drives the full app engine —
@@ -255,7 +262,8 @@ the PC is unaffected — the phone drives that direction and it works even mid�
 No Wi‑Fi upgrade was possible (typically the phone's Wi‑Fi radio is off — see Limitations),
 and payloads above ~1 MB aren't attempted over pure Bluetooth: the transfer is refused up
 front rather than left to stall. Enable Wi‑Fi on the phone — it does *not* need to join any
-network — and retry.
+network — and retry. The same happens when the phone is connected to a different Wi‑Fi
+network than the PC: join the PC's network, or disconnect the phone from its own.
 
 ### Sending to a Windows PC
 

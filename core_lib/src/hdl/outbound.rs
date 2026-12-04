@@ -129,10 +129,21 @@ const BLE_SEND_MAX_BYTES: i64 = 1024 * 1024;
 /// upgrade path before falling back to sending over BLE. When it comes, the
 /// offer arrives within a few hundred ms, so this only bounds the give-up time.
 const BWU_OFFER_TIMEOUT: Duration = Duration::from_secs(6);
-/// How long to wait for the phone's retry offer after declining its first
-/// Wi-Fi Direct/hotspot offer in favour of a possible WIFI_LAN one (Nearby's
-/// BWU manager retries a failed upgrade after a short backoff).
+/// How long to wait for the phone's retry offer after declining an unusable or
+/// unreachable offer (Nearby's BWU manager steps immediately to the next medium
+/// on `UPGRADE_FAILURE`, or retries after a short backoff).
 const BWU_RETRY_WAIT: Duration = Duration::from_secs(15);
+/// Connect timeout for a `WIFI_LAN` upgrade offer on a matching local subnet:
+/// real LAN connects in <100 ms, while 3 s covers ARP + phone Wi-Fi wakeup
+/// without stalling 8 s when two separate routers reuse e.g. `192.168.1.0/24`.
+const BWU_LAN_SAME_SUBNET_TIMEOUT: Duration = Duration::from_secs(3);
+/// Shorter connect timeout when a `WIFI_LAN` offer's IP is outside our local
+/// subnets: still allows routed VLANs (<50 ms) while failing fast when the
+/// phone is on a completely different Wi-Fi network.
+const BWU_LAN_OFF_SUBNET_TIMEOUT: Duration = Duration::from_millis(1500);
+/// Cap `UPGRADE_FAILURE` fallback rounds in one negotiation so a looping peer
+/// cannot keep us spinning indefinitely.
+const BWU_MAX_FALLBACKS: u8 = 4;
 /// A single chunk write that blocks this long means the peer stopped reading;
 /// abort cleanly instead of hanging the transfer (and the UI).
 const CHUNK_WRITE_TIMEOUT: Duration = Duration::from_secs(20);
@@ -1112,6 +1123,26 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
         Ok(OfflineFrame::decode(d2d_msg.message())?)
     }
 
+    /// Tell the peer its offered upgrade medium failed so its BWU manager
+    /// immediately steps to the next available medium (e.g. `WIFI_LAN` →
+    /// `WIFI_DIRECT` / `WIFI_HOTSPOT`).
+    async fn send_bwu_failure(&mut self, medium: Option<i32>) {
+        use location_nearby_connections::bandwidth_upgrade_negotiation_frame::{
+            EventType, UpgradePathInfo,
+        };
+        let failure = UpgradePathInfo {
+            medium,
+            ..Default::default()
+        };
+        let _ = self
+            .encrypt_and_send(&Self::bwu_frame(
+                EventType::UpgradeFailure,
+                Some(failure),
+                None,
+            ))
+            .await;
+    }
+
     /// As the SENDER (the *discoverer*), take the Wi-Fi upgrade the phone (the
     /// *advertiser*) offers: the phone hosts and sends UPGRADE_PATH_AVAILABLE
     /// with its own ip:port; we connect out to it, introduce ourselves, drain the
@@ -1135,10 +1166,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
         }
 
         // Wait for the phone's move: an UPGRADE_PATH_AVAILABLE (WIFI_LAN — same
-        // LAN, we connect to it) or an UPGRADE_PATH_REQUEST (no shared LAN —
-        // the phone asks US to host; the Quick Share for Windows path).
+        // LAN, we connect to it; if unreachable on another Wi-Fi network, send
+        // UPGRADE_FAILURE so the phone falls back to WIFI_HOTSPOT/WIFI_DIRECT)
+        // or an UPGRADE_PATH_REQUEST (no shared LAN — the phone asks US to host).
         let mut deadline = tokio::time::Instant::now() + BWU_OFFER_TIMEOUT;
-        let (ip, port) = loop {
+        let mut fallbacks: u8 = 0;
+        let mut failed_lan: Option<(std::net::Ipv4Addr, u16)> = None;
+        loop {
             let offline = if let Some(stashed) = self.pending_bwu.take() {
                 stashed
             } else {
@@ -1177,16 +1211,98 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                     let medium = upi.map(|u| u.medium());
                     match medium {
                         Some(UpMedium::WifiLan) => {
-                            if let Some(w) = upi.and_then(|u| u.wifi_lan_socket.as_ref()) {
-                                let ipb = w.ip_address();
-                                if ipb.len() == 4 {
-                                    let ip =
-                                        std::net::Ipv4Addr::new(ipb[0], ipb[1], ipb[2], ipb[3]);
-                                    break (ip, w.wifi_port() as u16);
+                            let lan_target =
+                                upi.and_then(|u| u.wifi_lan_socket.as_ref()).and_then(|w| {
+                                    let ipb = w.ip_address();
+                                    let port = w.wifi_port();
+                                    if ipb.len() == 4 && port > 0 && port <= u16::MAX as i32 {
+                                        Some((
+                                            std::net::Ipv4Addr::new(ipb[0], ipb[1], ipb[2], ipb[3]),
+                                            port as u16,
+                                        ))
+                                    } else {
+                                        None
+                                    }
+                                });
+                            let Some((ip, port)) = lan_target else {
+                                if self.socket.is_low_bandwidth() && fallbacks < BWU_MAX_FALLBACKS {
+                                    fallbacks += 1;
+                                    self.bwu_declined_direct = true;
+                                    info!(
+                                        "BWU(send): WIFI_LAN offer had no usable socket; reporting UPGRADE_FAILURE for fallback"
+                                    );
+                                    self.send_bwu_failure(upi.and_then(|u| u.medium)).await;
+                                    deadline = tokio::time::Instant::now() + BWU_RETRY_WAIT;
+                                    continue;
+                                }
+                                info!(
+                                    "BWU(send): WIFI_LAN offer had no usable socket; staying on BLE"
+                                );
+                                return Ok(false);
+                            };
+
+                            let skip_reason = if failed_lan == Some((ip, port)) {
+                                Some("already tried this endpoint")
+                            } else if self.socket.is_low_bandwidth()
+                                && crate::utils::local_ipv4().is_none()
+                            {
+                                Some("no local IPv4 network")
+                            } else if self.socket.is_low_bandwidth()
+                                && !crate::utils::is_not_self_ip(&ip)
+                            {
+                                Some("address matches our own local IP")
+                            } else {
+                                None
+                            };
+
+                            let connect_res = if let Some(reason) = skip_reason {
+                                Err(reason.to_string())
+                            } else {
+                                let same_net = crate::utils::same_subnet_any(ip.octets());
+                                let timeout =
+                                    lan_connect_timeout(self.socket.is_low_bandwidth(), same_net);
+                                info!(
+                                    "BWU(send): phone offered WIFI_LAN at {ip}:{port} (same_subnet={same_net}, timeout={}ms); connecting",
+                                    timeout.as_millis()
+                                );
+                                match tokio::time::timeout(
+                                    timeout,
+                                    tokio::net::TcpStream::connect((ip, port)),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(s)) => Ok(s),
+                                    Ok(Err(e)) => Err(e.to_string()),
+                                    Err(_) => {
+                                        Err(format!("timed out after {}ms", timeout.as_millis()))
+                                    }
+                                }
+                            };
+
+                            match connect_res {
+                                Ok(tcp) => return self.finish_upgrade_over(tcp).await,
+                                Err(reason) => {
+                                    failed_lan = Some((ip, port));
+                                    if self.socket.is_low_bandwidth()
+                                        && fallbacks < BWU_MAX_FALLBACKS
+                                    {
+                                        fallbacks += 1;
+                                        // LAN already failed, so don't decline the phone's
+                                        // follow-up hotspot/direct offer for the LAN-pref dance.
+                                        self.bwu_declined_direct = true;
+                                        info!(
+                                            "BWU(send): WIFI_LAN {ip}:{port} unreachable ({reason}); sending UPGRADE_FAILURE so phone can try hotspot/direct"
+                                        );
+                                        self.send_bwu_failure(upi.and_then(|u| u.medium)).await;
+                                        deadline = tokio::time::Instant::now() + BWU_RETRY_WAIT;
+                                        continue;
+                                    }
+                                    warn!(
+                                        "BWU(send): couldn't reach {ip}:{port} ({reason}); staying on BLE"
+                                    );
+                                    return Ok(false);
                                 }
                             }
-                            info!("BWU(send): WIFI_LAN offer had no usable socket; staying on BLE");
-                            return Ok(false);
                         }
                         Some(UpMedium::WifiDirect) | Some(UpMedium::WifiHotspot) => {
                             // LAN-preference dance: a phone sitting on its
@@ -1210,47 +1326,26 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                                 info!(
                                     "BWU(send): declining the first {medium:?} offer in case the phone re-offers WIFI_LAN now that its Wi-Fi is back"
                                 );
-                                let failure = location_nearby_connections::bandwidth_upgrade_negotiation_frame::UpgradePathInfo {
-                                    medium: upi.and_then(|u| u.medium),
-                                    ..Default::default()
-                                };
-                                let _ = self
-                                    .encrypt_and_send(&Self::bwu_frame(
-                                        EventType::UpgradeFailure,
-                                        Some(failure),
-                                        None,
-                                    ))
-                                    .await;
+                                self.send_bwu_failure(upi.and_then(|u| u.medium)).await;
                                 deadline = tokio::time::Instant::now() + BWU_RETRY_WAIT;
                                 continue;
                             }
                             // The phone hosts its own Wi-Fi Direct group /
                             // hotspot (the no-shared-LAN path): join it and
                             // connect to its gateway.
-                            let creds = upi
-                                .and_then(|u| u.wifi_direct_credentials.as_ref())
-                                .map(|c| {
-                                    (
-                                        c.ssid().to_owned(),
-                                        c.password().to_owned(),
-                                        c.gateway().to_owned(),
-                                        c.port(),
-                                        c.frequency(),
-                                    )
-                                })
-                                .or_else(|| {
-                                    upi.and_then(|u| u.wifi_hotspot_credentials.as_ref())
-                                        .map(|c| {
-                                            (
-                                                c.ssid().to_owned(),
-                                                c.password().to_owned(),
-                                                c.gateway().to_owned(),
-                                                c.port(),
-                                                c.frequency(),
-                                            )
-                                        })
-                                });
-                            let Some((ssid, password, gateway, port, freq)) = creds else {
+                            let Some((ssid, password, gateway, port, freq)) =
+                                upi.and_then(extract_ap_credentials)
+                            else {
+                                if self.socket.is_low_bandwidth() && fallbacks < BWU_MAX_FALLBACKS {
+                                    fallbacks += 1;
+                                    self.bwu_declined_direct = true;
+                                    info!(
+                                        "BWU(send): {medium:?} offer carried no usable Wi-Fi credentials; sending UPGRADE_FAILURE to try next medium"
+                                    );
+                                    self.send_bwu_failure(upi.and_then(|u| u.medium)).await;
+                                    deadline = tokio::time::Instant::now() + BWU_RETRY_WAIT;
+                                    continue;
+                                }
                                 info!(
                                     "BWU(send): {medium:?} offer carried no credentials; staying on BLE"
                                 );
@@ -1261,7 +1356,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                             );
                             #[cfg(all(feature = "experimental", target_os = "linux"))]
                             return self
-                                .join_and_upgrade(&ssid, &password, &gateway, port as u16)
+                                .join_and_upgrade(&ssid, &password, &gateway, port)
                                 .await;
                             #[cfg(not(all(feature = "experimental", target_os = "linux")))]
                             return Ok(false);
@@ -1303,23 +1398,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                     debug!("BWU(send): awaiting offer, got event {other:?}");
                 }
             }
-        };
-
-        info!("BWU(send): phone offered WIFI_LAN at {ip}:{port}; connecting");
-        let tcp = match tokio::time::timeout(
-            Duration::from_secs(8),
-            tokio::net::TcpStream::connect((ip, port)),
-        )
-        .await
-        {
-            Ok(Ok(s)) => s,
-            _ => {
-                warn!("BWU(send): couldn't reach the phone's Wi-Fi socket; staying on BLE");
-                return Ok(false);
-            }
-        };
-
-        self.finish_upgrade_over(tcp).await
+        }
     }
 
     /// Join the phone-hosted Wi-Fi network, connect to its gateway and run the
@@ -2377,5 +2456,109 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
         // some spare time to process channel's message. Otherwise it
         // get spammed by new requests. Currently set to 10 micro secs.
         tokio::time::sleep(SANITY_DURATION).await;
+    }
+}
+
+/// Choose the TCP connect timeout for a `WIFI_LAN` bandwidth-upgrade offer:
+/// - Already-TCP links (Windows receivers): keep the generous 8 s window.
+/// - Bluetooth links on a matching local subnet: 3 s (covers ARP + phone Wi-Fi
+///   wakeup while failing fast if two routers reuse the same private subnet).
+/// - Bluetooth links on an off-subnet IP: 1.5 s (still allows routed VLANs
+///   while avoiding a long stall when the phone is on a different Wi-Fi).
+fn lan_connect_timeout(is_low_bandwidth: bool, same_subnet: bool) -> Duration {
+    if !is_low_bandwidth {
+        Duration::from_secs(8)
+    } else if same_subnet {
+        BWU_LAN_SAME_SUBNET_TIMEOUT
+    } else {
+        BWU_LAN_OFF_SUBNET_TIMEOUT
+    }
+}
+
+/// Extract usable AP credentials `(ssid, password, gateway, port, frequency)`
+/// from a `WIFI_DIRECT` or `WIFI_HOTSPOT` `UpgradePathInfo`. Rejects empty
+/// fields (e.g. Windows-targeted `WIFI_DIRECT` offers that omit SSID/password)
+/// so the caller can report `UPGRADE_FAILURE` and let the phone step to the
+/// next medium.
+fn extract_ap_credentials(
+    upi: &location_nearby_connections::bandwidth_upgrade_negotiation_frame::UpgradePathInfo,
+) -> Option<(String, String, String, u16, i32)> {
+    let raw = upi
+        .wifi_direct_credentials
+        .as_ref()
+        .map(|c| (c.ssid(), c.password(), c.gateway(), c.port(), c.frequency()))
+        .or_else(|| {
+            upi.wifi_hotspot_credentials
+                .as_ref()
+                .map(|c| (c.ssid(), c.password(), c.gateway(), c.port(), c.frequency()))
+        })?;
+    let (ssid, password, gateway, port, freq) = raw;
+    if ssid.is_empty()
+        || password.is_empty()
+        || gateway.is_empty()
+        || port <= 0
+        || port > u16::MAX as i32
+    {
+        return None;
+    }
+    Some((
+        ssid.to_owned(),
+        password.to_owned(),
+        gateway.to_owned(),
+        port as u16,
+        freq,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::location_nearby_connections::bandwidth_upgrade_negotiation_frame::UpgradePathInfo;
+    use crate::location_nearby_connections::bandwidth_upgrade_negotiation_frame::upgrade_path_info::{
+        WifiDirectCredentials, WifiHotspotCredentials,
+    };
+
+    #[test]
+    fn lan_timeout_tiers() {
+        assert_eq!(lan_connect_timeout(false, false), Duration::from_secs(8));
+        assert_eq!(lan_connect_timeout(false, true), Duration::from_secs(8));
+        assert_eq!(lan_connect_timeout(true, true), BWU_LAN_SAME_SUBNET_TIMEOUT);
+        assert_eq!(lan_connect_timeout(true, false), BWU_LAN_OFF_SUBNET_TIMEOUT);
+    }
+
+    #[test]
+    fn rejects_empty_wifi_direct_credentials_and_accepts_hotspot() {
+        let empty_direct = UpgradePathInfo {
+            wifi_direct_credentials: Some(WifiDirectCredentials {
+                ssid: Some(String::new()),
+                password: Some(String::new()),
+                gateway: Some("192.168.49.1".into()),
+                port: Some(39409),
+                frequency: Some(5745),
+            }),
+            ..Default::default()
+        };
+        assert!(extract_ap_credentials(&empty_direct).is_none());
+
+        let valid_hotspot = UpgradePathInfo {
+            wifi_hotspot_credentials: Some(WifiHotspotCredentials {
+                ssid: Some("DIRECT-6F-6530F5".into()),
+                password: Some("secret123".into()),
+                gateway: Some("192.168.49.1".into()),
+                port: Some(39409),
+                frequency: Some(5745),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            extract_ap_credentials(&valid_hotspot),
+            Some((
+                "DIRECT-6F-6530F5".into(),
+                "secret123".into(),
+                "192.168.49.1".into(),
+                39409,
+                5745,
+            ))
+        );
     }
 }

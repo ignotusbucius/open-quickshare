@@ -273,17 +273,27 @@ fn pick_ipv4(scope: Option<&[Ipv4Addr]>) -> Option<[u8; 4]> {
 /// address can reach us over the local network (used to pick the
 /// bandwidth-upgrade path).
 pub fn same_subnet(remote: [u8; 4]) -> bool {
+    same_subnet_in(remote, crate::listen::listen_addrs().as_deref())
+}
+
+/// Like [`same_subnet`], but checks all non-loopback, non-link-local IPv4
+/// interfaces regardless of the receiver's `--bind` filter (for outbound TCP
+/// connections, which aren't bound to the listener's address set).
+pub fn same_subnet_any(remote: [u8; 4]) -> bool {
+    same_subnet_in(remote, None)
+}
+
+fn same_subnet_in(remote: [u8; 4], scope: Option<&[Ipv4Addr]>) -> bool {
     let Ok(addrs) = get_if_addrs() else {
         return false;
     };
-    let scope = crate::listen::listen_addrs();
     let r = u32::from(Ipv4Addr::from(remote));
     for ia in addrs {
         if let IfAddr::V4(v4) = &ia.addr {
             if v4.ip.is_loopback() || v4.ip.is_link_local() {
                 continue;
             }
-            if scope.as_ref().is_some_and(|s| !s.contains(&v4.ip)) {
+            if scope.is_some_and(|s| !s.contains(&v4.ip)) {
                 continue;
             }
             let ip = u32::from(v4.ip);

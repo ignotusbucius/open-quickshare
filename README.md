@@ -138,10 +138,6 @@ Limitations
   protocol and should work, but are unverified. Samsung devices ship a modified Quick Share:
   sending to one with no shared network goes over Classic Bluetooth (RFCOMM), contributed
   and tested on a Galaxy S24 Ultra — not yet verified by the maintainer.
-- **Sending a large file to a phone that is on a *different* Wi‑Fi network fails.** The
-  phone offers its own network's address, which the PC can't reach, and the transfer is
-  refused. Put both on the same network, or disconnect the phone from its Wi‑Fi (leave the
-  radio on) so a hotspot is used instead. Receiving from such a phone works.
 - **Large no‑network transfers need the phone's Wi‑Fi radio on** (it does *not* need to be
   connected to anything). Android normally turns the radio on by itself when the Quick Share
   receive screen opens, so this takes care of itself — but in cases where it doesn't (older
@@ -262,8 +258,7 @@ the PC is unaffected — the phone drives that direction and it works even mid�
 No Wi‑Fi upgrade was possible (typically the phone's Wi‑Fi radio is off — see Limitations),
 and payloads above ~1 MB aren't attempted over pure Bluetooth: the transfer is refused up
 front rather than left to stall. Enable Wi‑Fi on the phone — it does *not* need to join any
-network — and retry. The same happens when the phone is connected to a different Wi‑Fi
-network than the PC: join the PC's network, or disconnect the phone from its own.
+network — and retry.
 
 ### Sending to a Windows PC
 

@@ -698,24 +698,74 @@ async fn sdp_lookup_rfcomm_channel(bt_mac: Address) -> Result<u8, anyhow::Error>
     pdu.extend_from_slice(&NEARBY_SHARING_RFCOMM_UUID);
     pdu.extend_from_slice(&[0x02, 0x00, 0x35, 0x03, 0x09, 0x00, 0x04, 0x00]);
 
-    let sock = Socket::<bluer::l2cap::SeqPacket>::new_seq_packet()?;
-    sock.bind(SocketAddr::new(Address::any(), AddressType::BrEdr, 0))?;
-    let sdp = tokio::time::timeout(
-        CONNECT_TIMEOUT,
-        sock.connect(SocketAddr::new(bt_mac, AddressType::BrEdr, 1)),
-    )
-    .await
-    .map_err(|_| anyhow::anyhow!("SDP connect to {bt_mac} timed out"))??;
+    // Give BlueZ a moment to finish tearing down LE discovery before opening a
+    // BR/EDR L2CAP socket (mirroring `dial`'s LE CoC settle + retry logic: an
+    // immediate connect while discovery is winding down can return an
+    // unestablished socket that fails ENOTCONN on the first send).
+    tokio::time::sleep(Duration::from_millis(400)).await;
 
-    sdp.send(&pdu).await?;
-    let mut resp = [0u8; 1024];
-    let n = tokio::time::timeout(Duration::from_secs(5), sdp.recv(&mut resp))
+    let mut last_err = None;
+    for attempt in 1..=3u8 {
+        let sock = Socket::<bluer::l2cap::SeqPacket>::new_seq_packet()?;
+        sock.bind(SocketAddr::new(Address::any(), AddressType::BrEdr, 0))?;
+        let sdp = match tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            sock.connect(SocketAddr::new(bt_mac, AddressType::BrEdr, 1)),
+        )
         .await
-        .map_err(|_| anyhow::anyhow!("SDP response from {bt_mac} timed out"))??;
+        {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => {
+                debug!("{INNER_NAME}: SDP connect attempt {attempt} to {bt_mac} failed: {e}");
+                last_err = Some(anyhow::Error::from(e));
+                if attempt < 3 {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+                continue;
+            }
+            Err(_) => {
+                debug!("{INNER_NAME}: SDP connect attempt {attempt} to {bt_mac} timed out");
+                last_err = Some(anyhow::anyhow!("SDP connect to {bt_mac} timed out"));
+                if attempt < 3 {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+                continue;
+            }
+        };
 
-    parse_sdp_rfcomm_channel(&resp[..n]).ok_or_else(|| {
-        anyhow::anyhow!("NearbySharing RFCOMM service not advertised on {bt_mac} (is Everyone receive mode open?)")
-    })
+        if let Err(e) = sdp.send(&pdu).await {
+            debug!("{INNER_NAME}: SDP send attempt {attempt} to {bt_mac} failed: {e}");
+            last_err = Some(anyhow::Error::from(e));
+            if attempt < 3 {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            continue;
+        }
+        let mut resp = [0u8; 1024];
+        let n = match tokio::time::timeout(Duration::from_secs(5), sdp.recv(&mut resp)).await {
+            Ok(Ok(n)) => n,
+            Ok(Err(e)) => {
+                debug!("{INNER_NAME}: SDP recv attempt {attempt} from {bt_mac} failed: {e}");
+                last_err = Some(anyhow::Error::from(e));
+                if attempt < 3 {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+                continue;
+            }
+            Err(_) => {
+                debug!("{INNER_NAME}: SDP recv attempt {attempt} from {bt_mac} timed out");
+                last_err = Some(anyhow::anyhow!("SDP response from {bt_mac} timed out"));
+                continue;
+            }
+        };
+
+        return parse_sdp_rfcomm_channel(&resp[..n]).ok_or_else(|| {
+            anyhow::anyhow!(
+                "NearbySharing RFCOMM service not advertised on {bt_mac} (is Everyone receive mode open?)"
+            )
+        });
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("SDP lookup on {bt_mac} failed")))
 }
 
 /// Extracts the RFCOMM channel from an SDP `ProtocolDescriptorList` response:

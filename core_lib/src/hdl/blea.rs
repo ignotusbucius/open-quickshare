@@ -425,6 +425,18 @@ fn build_advertisement_header(
     header
 }
 
+/// The same advertisement header with its "an extended copy is on the air"
+/// bit cleared: what to advertise when the extended instance couldn't be
+/// registered. The Bloom filter and hash are untouched, so it stays the same
+/// dedup key.
+fn header_without_extended_bit(header: &[u8]) -> Vec<u8> {
+    let mut header = header.to_vec();
+    if let Some(version_byte) = header.first_mut() {
+        *version_byte &= !HEADER_EXTENDED_BIT;
+    }
+    header
+}
+
 #[derive(Debug, Clone)]
 pub struct ReceiverAdvertiser {
     adapter: Arc<bluer::Adapter>,
@@ -635,10 +647,31 @@ impl ReceiverAdvertiser {
     /// success is fine (logged); only zero instances is an error.
     async fn register_all(&self) -> Result<Vec<bluer::adv::AdvertisementHandle>, anyhow::Error> {
         let mut handles = Vec::with_capacity(self.payloads.len());
+        // Whether the extended `full` instance is missing from the air. An
+        // adapter without LE extended advertising (Bluetooth 4.x) refuses it,
+        // and a header that still claims an extended copy makes phones wait
+        // for it instead of fetching slot 0 over GATT -- so the header that
+        // follows must then say the truth.
+        let mut full_missing = false;
         for (name, data) in &self.payloads {
+            let legacy_header;
+            let data = if *name == "header" && full_missing {
+                info!(
+                    "{RX_INNER_NAME}: no extended advertisement on the air; advertising the header without the extended bit so phones fetch slot 0 over GATT"
+                );
+                legacy_header = header_without_extended_bit(data);
+                &legacy_header
+            } else {
+                data
+            };
             match self.register(data).await {
                 Ok(handle) => handles.push(handle),
-                Err(e) => warn!("{RX_INNER_NAME}: couldn't register the {name} advertisement: {e}"),
+                Err(e) => {
+                    warn!("{RX_INNER_NAME}: couldn't register the {name} advertisement: {e}");
+                    if *name == "full" {
+                        full_missing = true;
+                    }
+                }
             }
         }
         if handles.is_empty() {
@@ -764,6 +797,15 @@ mod tests {
         let with_psm = build_advertisement_header(&full, true, Some(0x0083));
         assert_eq!(with_psm.len(), 17);
         assert_eq!(&with_psm[15..], &[0x00, 0x83]);
+    }
+
+    #[test]
+    fn fallback_header_only_clears_the_extended_bit() {
+        let full = receiver_service_data([1, 2, 3, 4], 2, "Test PC", None);
+        let extended = build_advertisement_header(&full, true, Some(0x0083));
+        let legacy = header_without_extended_bit(&extended);
+        assert_eq!(legacy[0], 0x41);
+        assert_eq!(&legacy[1..], &extended[1..]);
     }
 
     #[test]

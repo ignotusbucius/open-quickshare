@@ -111,7 +111,7 @@ async fn run() -> Result<(), anyhow::Error> {
             // Setting up logging inside file for the app
             set_up_logging(app.app_handle())?;
 
-            debug!("Starting setup of RQuickShare app");
+            debug!("Starting setup of Open QuickShare app");
 
             // Initialize default values for the store
             init_default(app.app_handle());
@@ -203,7 +203,7 @@ async fn run() -> Result<(), anyhow::Error> {
             tokio::task::block_in_place(|| {
                 tauri::async_runtime::block_on(async move {
                     trace!("Beginning of RQS start");
-                    // Start the RQuickShare service
+                    // Start the Quick Share service
                     let mut rqs = RQS::new(visibility, port_number, download_path, device_name);
                     rqs.set_bind(&bind);
                     let (sender_file, ble_receiver) = rqs.run().await.unwrap();

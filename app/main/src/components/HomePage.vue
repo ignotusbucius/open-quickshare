@@ -387,7 +387,7 @@ export default {
 								? `Received ${cm.meta.files.length} file(s)`
 								: 'Received text';
 							// Via Rust so it carries our app name and icon (the
-							// plugin's would show up as "rquickshare").
+							// plugin's would show up as "open-quickshare").
 							await invoke('notify', {
 								title: 'Open QuickShare',
 								body: `${what} from ${cm.meta?.source?.name ?? 'a nearby device'}`,

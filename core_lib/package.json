@@ -17,13 +17,13 @@
 	},
 	"repository": {
 	  "type": "git",
-	  "url": "git+https://github.com/Martichou/rquickshare.git"
+	  "url": "git+https://github.com/ignotusbucius/open-quickshare.git"
 	},
 	"author": "Martin ANDRE",
 	"bugs": {
-	  "url": "https://github.com/Martichou/rquickshare/issues"
+	  "url": "https://github.com/ignotusbucius/open-quickshare/issues"
 	},
-	"homepage": "https://github.com/Martichou/rquickshare#readme",
+	"homepage": "https://github.com/ignotusbucius/open-quickshare#readme",
 	"devDependencies": {
 	  "typescript": "^5.0.4"
 	}

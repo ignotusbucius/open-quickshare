@@ -1,6 +1,6 @@
 [package]
 name = "open-quickshare"
-version = "0.19.0"
+version = "0.20.0"
 default-run = "open-quickshare"
 edition = "2021"
 authors = ["martichou"]

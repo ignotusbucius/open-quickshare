@@ -40,9 +40,10 @@ network — and when they don't, one device **hosts a Wi‑Fi Direct group / hot
 other joins, so large files move at Wi‑Fi speed with no router and no internet anywhere in
 sight.
 
-Every other open implementation supports exactly one rung of that ladder: Wi‑Fi LAN via mDNS,
-meaning both devices must already be on the same network. This project implements the entire
-ladder, in **both directions**, matching the behavior of Google's own clients:
+Most other open implementations support exactly one rung of that ladder: Wi‑Fi LAN via mDNS,
+meaning both devices must already be on the same network (pyquickshare goes further when
+sending — see the comparison below). This project implements the entire ladder, in **both
+directions**, matching the behavior of Google's own clients:
 
 ```
 Same network?      ──yes→  transfer over Wi‑Fi LAN (fast, as always)
@@ -60,21 +61,27 @@ Failures at any rung flip to the next automatically (with retries); pure BLE is 
 a transfer degrades rather than dies. Mid‑transfer channel switches are lossless: the prior
 channel is fully drained (`LAST_WRITE` / `SAFE_TO_CLOSE` in both directions) before the swap.
 
-How it differs from every other implementation
+How it compares to other implementations
 --------------------------
 
-| Capability | [rquickshare](https://github.com/Martichou/rquickshare) | [NearDrop](https://github.com/grishka/NearDrop)¹ | [pyquickshare](https://github.com/teaishealthy/pyquickshare) | **open‑quickshare** |
+| Capability | [rquickshare](https://github.com/Martichou/rquickshare) | [NearDrop](https://github.com/grishka/NearDrop)¹ | [pyquickshare](https://github.com/teaishealthy/pyquickshare)² | **open‑quickshare** |
 |---|:-:|:-:|:-:|:-:|
 | Receive over Wi‑Fi LAN (mDNS) | ✅ | ✅ | ✅ | ✅ |
-| Send over Wi‑Fi LAN (mDNS) | ✅ | ❌ | ✅ | ✅ |
-| Receive over Bluetooth LE (no shared network) | ❌ | ❌ | ❌ | ✅ |
-| **Send over Bluetooth LE** | ❌ | ❌ | ❌ | ✅ |
-| Automatic BLE → Wi‑Fi LAN upgrade | ❌ | ❌ | ❌ | ✅ |
-| Send with no shared network (join the phone's Wi‑Fi Direct group) | ❌ | ❌ | ❌ | ✅ |
-| Receive with no shared network (host a hotspot for the sender) | ❌ | ❌ | ❌ | ✅ |
-| Lossless mid‑transfer channel switching | ❌ | ❌ | ❌ | ✅ |
+| Send over Wi‑Fi LAN (mDNS) | ✅ | ✅ | ✅ | ✅ |
+| Receive over Bluetooth (no shared network) | ❌ | ❌ | ❌ | ✅ |
+| Send over Bluetooth | ❌ | ❌ | ✅³ | ✅ |
+| Automatic Bluetooth → Wi‑Fi LAN upgrade | ❌ | ❌ | ✅⁴ | ✅ |
+| Send with no shared network (join the phone's Wi‑Fi Direct group / hotspot) | ❌ | ❌ | ✅⁴ | ✅⁵ |
+| Receive with no shared network (join the phone's hotspot, or host one for it) | ❌ | ❌ | ❌ | ✅ |
+| Lossless mid‑transfer channel switching | ❌ | ❌ | ✅⁴ | ✅ |
 
-¹ NearDrop is a macOS receiver.
+¹ NearDrop is for macOS.<br>
+² pyquickshare is a Python library. Its column is taken from its README and source as of
+March 2026 and was not tested here.<br>
+³ Over Bluetooth Classic (RFCOMM); open‑quickshare uses Bluetooth LE, and Classic for Samsung.<br>
+⁴ When sending only, and Wi‑Fi Direct only (no hotspot).<br>
+⁵ A phone that is connected to a *different* Wi‑Fi network is verified on Samsung only — see
+Limitations.
 
 Compared to Google's official Quick Share
 --------------------------

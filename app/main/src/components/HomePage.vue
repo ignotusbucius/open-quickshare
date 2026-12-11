@@ -479,6 +479,10 @@ export default {
 			this.unlisten.push(() => window.removeEventListener('keydown', onPasteKey));
 
 			await this.getLatestVersion(this);
+			// The app lives in the tray for days at a time; look again now and
+			// then so a release published meanwhile still gets announced.
+			const updateCheck = setInterval(() => this.getLatestVersion(this), 6 * 60 * 60 * 1000);
+			this.unlisten.push(() => clearInterval(updateCheck));
 		});
 	},
 

@@ -29,7 +29,15 @@
     },
     "linux": {
       "deb": {
-        "depends": []
+        "depends": [],
+        "files": {
+          "/usr/bin/rquickshare": "compat/rquickshare"
+        }
+      },
+      "rpm": {
+        "files": {
+          "/usr/bin/rquickshare": "compat/rquickshare"
+        }
       }
     }
   },

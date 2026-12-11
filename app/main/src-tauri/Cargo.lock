@@ -3419,6 +3419,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "open-quickshare"
+version = "0.19.0"
+dependencies = [
+ "anyhow",
+ "fern",
+ "gtk",
+ "humantime",
+ "log",
+ "notify-rust",
+ "rqs_lib",
+ "serde",
+ "serde_json",
+ "sys_metrics 0.2.7 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tauri",
+ "tauri-build",
+ "tauri-plugin-autostart",
+ "tauri-plugin-clipboard-manager",
+ "tauri-plugin-dialog",
+ "tauri-plugin-notification",
+ "tauri-plugin-process",
+ "tauri-plugin-shell",
+ "tauri-plugin-single-instance",
+ "tauri-plugin-store",
+ "time",
+ "tokio",
+ "tokio-util",
+ "url",
+]
+
+[[package]]
 name = "openssl"
 version = "0.10.68"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4355,36 +4385,6 @@ dependencies = [
  "tokio-util",
  "tracing-subscriber",
  "uuid",
-]
-
-[[package]]
-name = "rquickshare"
-version = "0.19.0"
-dependencies = [
- "anyhow",
- "fern",
- "gtk",
- "humantime",
- "log",
- "notify-rust",
- "rqs_lib",
- "serde",
- "serde_json",
- "sys_metrics 0.2.7 (registry+https://github.com/rust-lang/crates.io-index)",
- "tauri",
- "tauri-build",
- "tauri-plugin-autostart",
- "tauri-plugin-clipboard-manager",
- "tauri-plugin-dialog",
- "tauri-plugin-notification",
- "tauri-plugin-process",
- "tauri-plugin-shell",
- "tauri-plugin-single-instance",
- "tauri-plugin-store",
- "time",
- "tokio",
- "tokio-util",
- "url",
 ]
 
 [[package]]

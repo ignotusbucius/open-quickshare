@@ -14,7 +14,7 @@ use tauri_plugin_notification::NotificationExt;
 use crate::cmds;
 
 /// The app's name as notification servers should show it. Without this,
-/// notify-rust sends the executable's name ("rquickshare").
+/// notify-rust sends the executable's name ("open-quickshare").
 pub const APP_NAME: &str = "Open QuickShare";
 
 /// A notification carrying our name and icon.

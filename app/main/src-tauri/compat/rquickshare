@@ -1,0 +1,5 @@
+#!/bin/sh
+# Compatibility launcher: the executable was called `rquickshare` up to
+# v0.19.0. Autostart entries, file-manager menus and scripts written by those
+# versions still point here; the app rewrites its own entries on first start.
+exec /usr/bin/open-quickshare "$@"

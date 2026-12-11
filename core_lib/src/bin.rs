@@ -19,7 +19,7 @@ async fn main() -> Result<(), anyhow::Error> {
         })
         .init();
 
-    // Start the RQuickShare service
+    // Start the Quick Share service
     let mut rqs = RQS::default();
     rqs.run().await?;
 

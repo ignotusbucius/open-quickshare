@@ -1,10 +1,10 @@
 [package]
-name = "rquickshare"
+name = "open-quickshare"
 version = "0.19.0"
-default-run = "rquickshare"
+default-run = "open-quickshare"
 edition = "2021"
 authors = ["martichou"]
-repository = "https://github.com/Martichou/rquickshare"
+repository = "https://github.com/ignotusbucius/open-quickshare"
 license = "AGPL-3.0"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 

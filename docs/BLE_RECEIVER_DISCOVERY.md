@@ -1,7 +1,7 @@
 # Quick Share over Bluetooth — BLE receiver discovery & the weave data socket
 
 > Reverse-engineered and implemented against a **Pixel 9 Pro** (Android, July 2026).
-> This document describes how a Linux device (rquickshare / Packet) can be
+> This document describes how a Linux device (open-quickshare / Packet) can be
 > discovered and **receive a file over Bluetooth** from a phone that has dropped
 > off Wi-Fi during Quick Share — the scenario that previously failed
 > ([nozwock/packet#140](https://github.com/nozwock/packet/issues/140),
@@ -47,7 +47,7 @@ this is the result.
 sequenceDiagram
     autonumber
     participant P as Pixel (sender, off Wi-Fi)
-    participant L as Linux (Packet / rquickshare)
+    participant L as Linux (Packet / open-quickshare)
 
     rect rgb(235,244,255)
     Note over P,L: 1 — Discovery (BLE)

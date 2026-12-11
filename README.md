@@ -13,7 +13,7 @@
   </p>
 </div>
 
-> Also known as **rquickshare-complete** — a complete implementation of the Quick Share
+> A complete implementation of the Quick Share
 > protocol, based on [rquickshare](https://github.com/Martichou/rquickshare) by Martichou
 > and the `ble-receiver` work of [martinalderson](https://github.com/martinalderson/rquickshare).
 > The full git history (and therefore authorship) of both is preserved in this repository.
@@ -198,7 +198,7 @@ firewalld note under Requirements).
 **Send from your file manager:** right‑click files in Dolphin (or Nautilus → Scripts) and
 choose **Send via Quick Share**. The app adds this entry for your user on start and keeps
 it pointed at the installed binary or AppImage; turn it off in Settings. From a terminal:
-`rquickshare --send <file>…` for the deb/rpm, or `open-quickshare_*.AppImage --send /absolute/path…`.
+`open-quickshare --send <file>…` for the deb/rpm, or `open-quickshare_*.AppImage --send /absolute/path…`.
 
 <details>
 <summary>Build from source</summary>

@@ -12,7 +12,19 @@ on:
 
 jobs:
   release:
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # arch: how the packages are named. deb_arch: how Tauri names the
+          # .deb and the AppImage (Debian style), renamed below.
+          - runner: ubuntu-24.04
+            arch: x86_64
+            deb_arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+            deb_arch: arm64
+    runs-on: ${{ matrix.runner }}
     permissions:
       contents: write
     steps:
@@ -41,6 +53,9 @@ jobs:
             libsoup-3.0-dev libjavascriptcoregtk-4.1-dev libwebkit2gtk-4.1-dev
 
       - name: Build (Vite + Tauri) — deb, rpm, AppImage
+        env:
+          # linuxdeploy is itself an AppImage; the ARM runners have no FUSE.
+          APPIMAGE_EXTRACT_AND_RUN: "1"
         run: |
           # The Rust cache restores target/ including PREVIOUS versions'
           # bundles, and the attach step globs the whole bundle dir — stale
@@ -51,6 +66,9 @@ jobs:
           pnpm build
 
       - name: Unbundle libwayland from the AppImage
+        env:
+          ARCH: ${{ matrix.arch }}
+          DEB_ARCH: ${{ matrix.deb_arch }}
         # linuxdeploy ships the runner's libwayland-*, but the host's Mesa
         # libEGL is loaded at runtime and needs the host's (newer) libwayland.
         # The mismatch kills WebKitWebProcess on current Fedora/Aurora with
@@ -77,14 +95,39 @@ jobs:
             sed -i 's|^gsettings get org.gnome.desktop.interface gtk-theme 2> /dev/null \| grep -qi "dark"|{ gsettings get org.gnome.desktop.interface color-scheme 2> /dev/null \| grep -qi "dark" \|\| gsettings get org.gnome.desktop.interface gtk-theme 2> /dev/null \| grep -qi "dark"; }|' "$hook"
           fi
           grep -n 'GTK_THEME_VARIANT=' "$hook"
-          wget -q https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
-          chmod +x appimagetool-x86_64.AppImage
+          wget -q "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-$ARCH.AppImage"
+          chmod +x "appimagetool-$ARCH.AppImage"
           rm "$img"
-          # Name it x86_64 like the .rpm (Tauri uses Debian-style amd64).
-          ARCH=x86_64 ./appimagetool-x86_64.AppImage --appimage-extract-and-run squashfs-root "${img/_amd64/_x86_64}"
-          rm -rf squashfs-root appimagetool-x86_64.AppImage
+          # Name everything by the kernel's architecture name, like the .rpm
+          # (Tauri uses Debian's amd64 / arm64 for the AppImage and the .deb).
+          "./appimagetool-$ARCH.AppImage" --appimage-extract-and-run squashfs-root "${img/_$DEB_ARCH/_$ARCH}"
+          rm -rf squashfs-root "appimagetool-$ARCH.AppImage"
           ls -la
-          cd ../deb && for f in *_amd64.deb; do mv -v "$f" "${f/_amd64/_x86_64}"; done
+          cd ../deb && for f in *_"$DEB_ARCH".deb; do mv -v "$f" "${f/_$DEB_ARCH/_$ARCH}"; done
+
+      - name: Build the Flatpak bundle
+        run: |
+          sudo apt-get install -y flatpak
+          bundle=app/main/src-tauri/target/release/bundle
+          deb=$(ls "$bundle"/deb/*.deb)
+          mkdir -p "$bundle/flatpak"
+          scripts/build-flatpak.sh "$deb" "$bundle/flatpak/$(basename "${deb%.deb}").flatpak"
+
+      - name: Check the Flatpak against its runtime
+        # Everything the bundle adds must find its libraries in the runtime:
+        # install both and look for unresolved ones.
+        run: |
+          # Ubuntu 24.04 stops bubblewrap from creating user namespaces.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          id=com.github.ignotusbucius.openquickshare
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user -y --noninteractive app/main/src-tauri/target/release/bundle/flatpak/*.flatpak
+          flatpak run --command=sh "$id" -c '
+            for f in /app/bin/* /app/lib/*.so.*; do
+              [ -L "$f" ] && continue
+              ldd "$f" 2>/dev/null | grep "not found" && { echo "in $f"; exit 1; }
+            done
+            nmcli --version && iw --version'
 
       - name: Attach bundles to the release
         if: startsWith(github.ref, 'refs/tags/')
@@ -98,13 +141,15 @@ jobs:
             app/main/src-tauri/target/release/bundle/deb/*.deb
             app/main/src-tauri/target/release/bundle/rpm/*.rpm
             app/main/src-tauri/target/release/bundle/appimage/*.AppImage
+            app/main/src-tauri/target/release/bundle/flatpak/*.flatpak
 
       - name: Upload artifacts (manual runs)
         if: github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@v7
         with:
-          name: open-quickshare-linux
+          name: open-quickshare-linux-${{ matrix.arch }}
           path: |
             app/main/src-tauri/target/release/bundle/deb/*.deb
             app/main/src-tauri/target/release/bundle/rpm/*.rpm
             app/main/src-tauri/target/release/bundle/appimage/*.AppImage
+            app/main/src-tauri/target/release/bundle/flatpak/*.flatpak

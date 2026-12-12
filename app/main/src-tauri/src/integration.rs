@@ -6,8 +6,8 @@
 //!   whether or not the app is already open.
 //! * The app installs, for the current user, a Dolphin service menu and a
 //!   Nautilus script that call the above, pointing at whatever is running
-//!   right now (the AppImage file, or the installed binary). A setting removes
-//!   them again.
+//!   right now (the AppImage file, the installed binary, or `flatpak run`).
+//!   A setting removes them again.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -79,16 +79,55 @@ pub fn set_file_manager_menu(app: AppHandle, enabled: bool) -> Result<(), String
     sync_file_manager_menu(enabled)
 }
 
-/// What the menu entries should launch, or None when there is no stable path
-/// (an AppImage run from its extracted tree, whose files are temporary).
-fn launcher() -> Option<PathBuf> {
-    if let Some(appimage) = std::env::var_os("APPIMAGE") {
-        return Some(PathBuf::from(appimage));
-    }
-    if std::env::var_os("APPDIR").is_some() {
+/// The application id when running inside a Flatpak sandbox.
+pub fn flatpak_id() -> Option<String> {
+    if !Path::new("/.flatpak-info").exists() {
         return None;
     }
-    std::env::current_exe().ok()
+    std::env::var("FLATPAK_ID").ok().filter(|id| !id.is_empty())
+}
+
+/// How something outside the app (a file manager, the session's autostart)
+/// starts it.
+pub enum Launcher {
+    /// The installed binary, or the AppImage file.
+    Binary(PathBuf),
+    /// `flatpak run <id>`: the path inside the sandbox means nothing outside.
+    Flatpak(String),
+}
+
+impl Launcher {
+    /// What is running right now, or None when there is no stable path (an
+    /// AppImage run from its extracted tree, whose files are temporary).
+    pub fn current() -> Option<Self> {
+        if let Some(id) = flatpak_id() {
+            return Some(Self::Flatpak(id));
+        }
+        if let Some(appimage) = std::env::var_os("APPIMAGE") {
+            return Some(Self::Binary(PathBuf::from(appimage)));
+        }
+        if std::env::var_os("APPDIR").is_some() {
+            return None;
+        }
+        std::env::current_exe().ok().map(Self::Binary)
+    }
+
+    /// For a desktop-entry Exec= line.
+    pub fn desktop_exec(&self) -> String {
+        match self {
+            Self::Binary(p) => desktop_exec_quote(p),
+            // An application id has no characters that need quoting.
+            Self::Flatpak(id) => format!("flatpak run {id}"),
+        }
+    }
+
+    /// For a POSIX shell.
+    fn sh(&self) -> String {
+        match self {
+            Self::Binary(p) => sh_quote(p),
+            Self::Flatpak(id) => format!("flatpak run {id}"),
+        }
+    }
 }
 
 /// Our icon as a file, for notifications and menu entries (written once).
@@ -111,6 +150,33 @@ fn data_home() -> Option<PathBuf> {
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+}
+
+/// A base directory of the user's session rather than of the sandbox: in a
+/// Flatpak the XDG_* variables point into `~/.var/app/<id>`, where no file
+/// manager or session manager looks.
+pub fn host_base_dir(xdg_var: &str, home_relative: &str) -> Option<PathBuf> {
+    let var = if flatpak_id().is_some() {
+        format!("HOST_{xdg_var}")
+    } else {
+        xdg_var.to_string()
+    };
+    std::env::var_os(var)
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(home_relative)))
+}
+
+/// Whether to write the entry of a file manager. Outside a sandbox: is it
+/// installed. Inside one the host's programs are out of sight, so go by the
+/// desktop and by the file manager's own data directory.
+fn has_file_manager(bin: &str, desktop: &str, data_dir: &Path) -> bool {
+    if flatpak_id().is_none() {
+        return on_path(bin);
+    }
+    data_dir.is_dir()
+        || std::env::var("XDG_CURRENT_DESKTOP")
+            .is_ok_and(|d| d.split(':').any(|part| part.eq_ignore_ascii_case(desktop)))
 }
 
 fn on_path(bin: &str) -> bool {
@@ -166,7 +232,7 @@ fn remove_ours(path: &Path) {
 
 /// Install (or remove) the file-manager entries for the current user.
 pub fn sync_file_manager_menu(enabled: bool) -> Result<(), String> {
-    let Some(data) = data_home() else {
+    let Some(data) = host_base_dir("XDG_DATA_HOME", ".local/share") else {
         return Err("no home directory".into());
     };
     let dolphin = data.join("kio/servicemenus").join(DOLPHIN_FILE);
@@ -177,7 +243,7 @@ pub fn sync_file_manager_menu(enabled: bool) -> Result<(), String> {
         remove_ours(&nautilus);
         return Ok(());
     }
-    let Some(exe) = launcher() else {
+    let Some(exe) = Launcher::current() else {
         debug!("file-manager menu: no stable launcher path (extracted AppImage); leaving entries as they are");
         return Ok(());
     };
@@ -185,7 +251,7 @@ pub fn sync_file_manager_menu(enabled: bool) -> Result<(), String> {
     let mut errors = Vec::new();
     let icon = app_icon().unwrap_or_default();
 
-    if on_path("dolphin") || dolphin.exists() {
+    if has_file_manager("dolphin", "KDE", &data.join("kio")) || dolphin.exists() {
         let entry = format!(
             "[Desktop Entry]\n\
              # {MARKER}; it keeps this file pointed at the app. Turn it off in\n\
@@ -201,13 +267,13 @@ pub fn sync_file_manager_menu(enabled: bool) -> Result<(), String> {
              Icon={}\n\
              Exec={} --send %F\n",
             icon.display(),
-            desktop_exec_quote(&exe),
+            exe.desktop_exec(),
         );
         if let Err(e) = write_ours(&dolphin, &entry) {
             errors.push(format!("Dolphin: {e}"));
         }
     }
-    if on_path("nautilus") || nautilus.exists() {
+    if has_file_manager("nautilus", "GNOME", &data.join("nautilus")) || nautilus.exists() {
         // Nautilus runs scripts in the current folder with the selection as
         // (relative) arguments. Make them absolute here: an AppImage changes
         // into its own mount before our code runs, so relative names would
@@ -216,7 +282,7 @@ pub fn sync_file_manager_menu(enabled: bool) -> Result<(), String> {
             "#!/bin/sh\n# {MARKER}; turn it off in Settings.\n\
              for f in \"$@\"; do set -- \"$@\" \"$(realpath -- \"$f\")\"; shift; done\n\
              exec {} --send \"$@\"\n",
-            sh_quote(&exe),
+            exe.sh(),
         );
         if let Err(e) = write_ours(&nautilus, &script) {
             errors.push(format!("Nautilus: {e}"));

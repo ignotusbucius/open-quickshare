@@ -94,6 +94,7 @@ async fn run() -> Result<(), anyhow::Error> {
             cmds::change_download_path,
             cmds::change_visibility,
             cmds::copy_text,
+            cmds::set_autostart,
             cmds::start_discovery,
             cmds::stop_discovery,
             cmds::get_hostname,

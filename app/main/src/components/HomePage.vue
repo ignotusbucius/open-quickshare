@@ -205,7 +205,6 @@ import { getVersion } from '@tauri-apps/api/app';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { getStore } from "@tauri-apps/plugin-store";
 import { isPermissionGranted, requestPermission } from '@tauri-apps/plugin-notification';
-import { disable, enable } from '@tauri-apps/plugin-autostart';
 import { open as tauriDialog } from '@tauri-apps/plugin-dialog';
 
 import { ChannelMessage } from '@martichou/core_lib/bindings/ChannelMessage';
@@ -245,8 +244,10 @@ export default {
 			toastStore,
 			invoke,
 			getVersion,
-			enable,
-			disable,
+			// Through Rust: inside a Flatpak the autostart plugin would write an
+			// entry that points into the sandbox.
+			enable: () => invoke('set_autostart', { enabled: true }) as Promise<void>,
+			disable: () => invoke('set_autostart', { enabled: false }) as Promise<void>,
 			dialogOpen,
 			...utils
 		};

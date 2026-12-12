@@ -193,17 +193,30 @@ Limitations
 Installation
 --------------------------
 
-Download the latest **deb**, **rpm**, or **AppImage** from the
-[Releases](https://github.com/ignotusbucius/open-quickshare/releases) page.
+Download the latest **deb**, **rpm**, **AppImage** or **Flatpak** from the
+[Releases](https://github.com/ignotusbucius/open-quickshare/releases) page. Every package
+comes for **x86_64** and for **aarch64** (64‑bit ARM).
 
 ```bash
 # Debian / Ubuntu
-sudo dpkg -i open-quickshare_*_amd64.deb
+sudo dpkg -i open-quickshare_*.deb
 # Fedora / RHEL
-sudo rpm -i open-quickshare-*.x86_64.rpm
+sudo rpm -i open-quickshare-*.rpm
 # AppImage (no install)
 chmod +x open-quickshare_*.AppImage && ./open-quickshare_*.AppImage
+# Flatpak (any distribution; needs the Flathub remote for the GNOME runtime)
+flatpak install --user open-quickshare_*.flatpak
 ```
+
+The Flatpak is a single file from the release page, not a Flathub app: Flatpak fetches the
+runtime it needs from Flathub but does not update the app by itself. The app tells you when
+a new release is out; install the new file over the old one. Its sandbox is opened for what
+Quick Share needs: Bluetooth, the network, NetworkManager (to join or host the temporary
+Wi‑Fi link) and your files (to send any file and save where you choose).
+
+The aarch64 packages are built and checked on GitHub's ARM runners. Nobody has yet reported
+running them on ARM hardware, so Bluetooth and Wi‑Fi Direct are untried there — reports are
+welcome.
 
 On **Arch Linux** and derivatives, install from the AUR (community‑maintained):
 [`open-quickshare-bin`](https://aur.archlinux.org/packages/open-quickshare-bin) repackages
@@ -234,6 +247,9 @@ cd open-quickshare/app/main
 pnpm install
 pnpm build          # produces deb / rpm / AppImage under src-tauri/target/release/bundle/
 ```
+
+`scripts/build-flatpak.sh <the .deb> <output.flatpak>` then repackages the deb as a Flatpak
+bundle (on Debian/Ubuntu, with `flatpak` installed).
 
 The library that implements the whole protocol stack is `core_lib` (crate `rqs_lib`);
 `cargo build --release` inside it builds just the library.

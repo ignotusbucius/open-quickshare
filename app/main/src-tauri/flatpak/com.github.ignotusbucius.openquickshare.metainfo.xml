@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>com.github.ignotusbucius.openquickshare</id>
+  <name>Open QuickShare</name>
+  <summary>Quick Share for Linux: share files with Android over Wi-Fi or Bluetooth</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-only</project_license>
+  <developer id="io.github.ignotusbucius">
+    <name>ignotusbucius</name>
+  </developer>
+  <description>
+    <p>
+      Send and receive files, text and links with Android phones and Quick Share for Windows,
+      using the sharing that is already built into them. Nothing to install on the phone.
+    </p>
+    <p>
+      Devices find each other over Bluetooth, so they do not have to be on the same network:
+      a transfer starts over Bluetooth and moves to Wi-Fi LAN, Wi-Fi Direct or a temporary
+      hotspot for speed.
+    </p>
+  </description>
+  <launchable type="desktop-id">com.github.ignotusbucius.openquickshare.desktop</launchable>
+  <url type="homepage">https://github.com/ignotusbucius/open-quickshare</url>
+  <url type="bugtracker">https://github.com/ignotusbucius/open-quickshare/issues</url>
+  <url type="vcs-browser">https://github.com/ignotusbucius/open-quickshare</url>
+  <screenshots>
+    <screenshot type="default">
+      <image>https://raw.githubusercontent.com/ignotusbucius/open-quickshare/main/.github/screenshot.png</image>
+      <caption>Receiving files from an Android phone</caption>
+    </screenshot>
+  </screenshots>
+  <content_rating type="oars-1.1" />
+</component>

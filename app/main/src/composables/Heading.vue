@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { PropType } from 'vue';
 import { TauriVM } from '../vue_lib/helper/ParamsHelper';
+import { t } from '../i18n';
 
 defineProps({
 	vm: {
@@ -13,7 +14,7 @@ defineProps({
 	}
 });
 
-const emit = defineEmits(['openSettings']);
+const emit = defineEmits(['openSettings', 'openHistory']);
 </script>
 
 <template>
@@ -27,7 +28,7 @@ const emit = defineEmits(['openSettings']);
 				</h1>
 			</div>
 			<h4 class="text-md mt-2">
-				Device name
+				{{ t('device_name') }}
 			</h4>
 			<h2 class="text-2xl font-medium">
 				{{ vm.hostname }}
@@ -38,7 +39,7 @@ const emit = defineEmits(['openSettings']);
 				class="flex items-center gap-2 text-sm transition duration-150 ease-in-out"
 				:class="{'btn active:scale-95': vm.new_version}"
 				@click="vm.new_version && openUrl('https://github.com/ignotusbucius/open-quickshare/releases/latest')">
-				<span v-if="vm.new_version">Update available</span>
+				<span v-if="vm.new_version">{{ t('update_available') }}</span>
 				<p>
 					v{{ vm.version }}
 				</p>
@@ -49,7 +50,19 @@ const emit = defineEmits(['openSettings']);
 					v{{ vm.new_version }}
 				</p>
 			</div>
-			<div class="btn px-3 rounded-xl active:scale-95 transition duration-150 ease-in-out" @click="emit('openSettings')">
+			<div
+				class="btn px-3 rounded-xl active:scale-95 transition duration-150 ease-in-out"
+				:title="t('history')" @click="emit('openHistory')">
+				<svg
+					xmlns="http://www.w3.org/2000/svg" height="24"
+					viewBox="0 -960 960 960" width="24">
+					<!-- eslint-disable-next-line -->
+						<path d="M480-120q-138 0-240.500-91.500T122-440h82q14 104 92.500 172T480-200q117 0 198.500-81.500T760-480q0-117-81.500-198.500T480-760q-69 0-129 32t-101 88h110v80H120v-240h80v94q51-64 124.500-99T480-840q75 0 140.500 28.500t114 77q48.500 48.500 77 114T840-480q0 75-28.500 140.500t-77 114q-48.500 48.500-114 77T480-120Zm112-192L440-464v-216h80v184l128 128-56 56Z"/>
+				</svg>
+			</div>
+			<div
+				class="btn px-3 rounded-xl active:scale-95 transition duration-150 ease-in-out"
+				:title="t('settings')" @click="emit('openSettings')">
 				<svg
 					xmlns="http://www.w3.org/2000/svg" height="24"
 					viewBox="0 -960 960 960" width="24">

@@ -29,6 +29,8 @@ export interface TauriVM {
     theme: 'light' | 'dark' | 'system';
     connectingId: string | null;
     settingsOpen: boolean;
+    historyOpen: boolean;
+    keepHistory: boolean;
     new_version: string | null;
     enable: () => Promise<void>;
     disable: () => Promise<void>;

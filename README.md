@@ -134,6 +134,9 @@ Beyond the transport stack, the desktop app covers the everyday details:
   has a *Copy* button.
 - **Trusted devices** — tick *"Always accept from this device"* on an incoming request and
   future transfers from it are accepted automatically (manage the list in Settings).
+- **Transfer history** — the clock button lists past transfers with *Open folder*, *Copy*
+  and *Open* for what was received; one entry or all of it can be removed, and Settings
+  can turn it off.
 - **Live progress** — transfer speed and time remaining on every card, a *Retry* button on
   failures, and error messages that say what actually went wrong and what to do.
 - **Tray-first** — runs in the system tray, with a *Visible to nearby devices* toggle right
@@ -141,6 +144,13 @@ Beyond the transport stack, the desktop app covers the everyday details:
   configurable.
 - **Looks right everywhere** — full dark‑mode support following the system theme, and a
   custom device name so your phone sees something nicer than a hostname.
+- **In your language** — English, German, Spanish, French, Lithuanian, Polish and Brazilian
+  Portuguese, following the system language or picked in Settings. The translations were
+  drafted by machine and are waiting for native speakers: corrections and new languages
+  are one JSON file each in `app/main/src/i18n/locales`. Error details that come from the
+  protocol library are still in English.
+- **Scriptable** — a small [D‑Bus interface](docs/DBUS_API.md) to read and change the
+  visibility, queue files for sending and follow transfers from scripts and desktop widgets.
 
 Requirements
 --------------------------

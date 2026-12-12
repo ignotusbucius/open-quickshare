@@ -29,13 +29,20 @@ use crate::store::{
 };
 
 mod cmds;
+#[cfg(target_os = "linux")]
+mod dbus;
 mod dto;
+mod i18n;
 mod integration;
 mod logger;
 mod notification;
 mod store;
 
 use crate::dto::FrontChannelMessage;
+
+/// The tray's "Visible to nearby devices" item, to keep its tick in step with
+/// changes made elsewhere (the window, a notification, D-Bus).
+pub struct TrayVisibility(pub tauri::menu::CheckMenuItem<tauri::Wry>);
 
 pub struct AppState {
     pub message_sender: broadcast::Sender<ChannelMessage>,
@@ -137,19 +144,20 @@ async fn run() -> Result<(), anyhow::Error> {
             let name = MenuItemBuilder::new("Open QuickShare")
                 .enabled(false)
                 .build(app)?;
-            let show = MenuItemBuilder::with_id("show", "Show").build(app)?;
+            let tr = |key: &str| i18n::tr(app.app_handle(), key, &[]);
+            let show = MenuItemBuilder::with_id("show", tr("tray_show")).build(app)?;
             let initial_visible = matches!(get_visibility(app.app_handle()), Visibility::Visible);
-            let vis_toggle =
-                CheckMenuItemBuilder::with_id("visibility", "Visible to nearby devices")
-                    .checked(initial_visible)
-                    .build(app)?;
-            let quit = MenuItemBuilder::with_id("quit", "Quit").build(app)?;
+            let vis_toggle = CheckMenuItemBuilder::with_id("visibility", tr("tray_visible"))
+                .checked(initial_visible)
+                .build(app)?;
+            let quit = MenuItemBuilder::with_id("quit", tr("tray_quit")).build(app)?;
             let menu = MenuBuilder::new(app)
                 .item(&name)
                 .separator()
                 .items(&[&show, &vis_toggle, &quit])
                 .build()?;
             let vis_for_handler = vis_toggle.clone();
+            app.manage(TrayVisibility(vis_toggle.clone()));
 
             #[cfg(target_os = "macos")]
             let icon = Image::from_bytes(include_bytes!("../icons/tray.png")).unwrap();
@@ -222,6 +230,20 @@ async fn run() -> Result<(), anyhow::Error> {
             });
 
             spawn_receiver_tasks(app.app_handle());
+
+            #[cfg(target_os = "linux")]
+            {
+                let app_handle = app.app_handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    match dbus::serve(app_handle.clone()).await {
+                        Ok(connection) => {
+                            info!("dbus: serving {} on the session bus", dbus::NAME);
+                            app_handle.manage(dbus::Bus(connection));
+                        }
+                        Err(e) => warn!("dbus: interface not available: {e}"),
+                    }
+                });
+            }
             Ok(())
         })
         .on_window_event(handle_window_event)
@@ -279,8 +301,12 @@ fn spawn_receiver_tasks(app_handle: &AppHandle) {
                         == Some(TransferState::WaitingForUserConsent)
                     {
                         let name = FrontChannelMessage::lib_source_name(&info)
-                            .unwrap_or_else(|| "Unknown".to_string());
+                            .unwrap_or_else(|| i18n::tr(&capp_handle, "unknown_device", &[]));
                         send_request_notification(name, info.id.clone(), &capp_handle);
+                    }
+                    #[cfg(target_os = "linux")]
+                    if let Some(front) = FrontChannelMessage::from_lib(info.clone()) {
+                        dbus::transfer_changed(&capp_handle, &front).await;
                     }
                     rs2js_channelmessage(info, &capp_handle);
                 }
@@ -318,8 +344,13 @@ fn spawn_receiver_tasks(app_handle: &AppHandle) {
 
             match rinfo {
                 Ok(_) => {
-                    let v = visibility_receiver.borrow_and_update();
-                    let _ = set_visibility(&capp_handle, *v);
+                    let v = *visibility_receiver.borrow_and_update();
+                    let _ = set_visibility(&capp_handle, v);
+                    if let Some(item) = capp_handle.try_state::<TrayVisibility>() {
+                        let _ = item.0.set_checked(!matches!(v, Visibility::Invisible));
+                    }
+                    #[cfg(target_os = "linux")]
+                    dbus::visibility_changed(&capp_handle).await;
                 }
                 Err(e) => {
                     error!("RecvError: visibility_receiver: {e}");

@@ -5,6 +5,8 @@ import { SendInfo } from '@martichou/core_lib/bindings/SendInfo';
 import { ChannelMessage } from '@martichou/core_lib/bindings/ChannelMessage';
 import { ChannelAction } from '@martichou/core_lib';
 import { gt } from 'semver';
+import { setLanguage as applyLanguage } from '../i18n';
+import { historyEnabledKey, clearHistory } from './history';
 
 function _displayedItems(vm: TauriVM): Array<DisplayedItem> {
 	const ndisplayed = new Array<DisplayedItem>();
@@ -284,6 +286,32 @@ async function getDeviceName(vm: TauriVM) {
 	vm.hostname = await vm.invoke('get_device_name') as string;
 }
 
+const languageKey = 'language';
+
+// Kept in the settings store rather than localStorage: the Rust side reads it
+// too, for the tray menu and notifications.
+async function setLanguage(vm: TauriVM, language: string) {
+	applyLanguage(language);
+	await vm.store.set(languageKey, language);
+	await vm.store.save();
+}
+
+async function getLanguage(vm: TauriVM) {
+	applyLanguage(((await vm.store.get(languageKey)) as string | undefined) ?? 'system');
+}
+
+async function setKeepHistory(vm: TauriVM, keep: boolean) {
+	await vm.store.set(historyEnabledKey, keep);
+	await vm.store.save();
+	vm.keepHistory = keep;
+	// Turning it off means "don't remember": drop what is there too.
+	if (!keep) await clearHistory();
+}
+
+async function getKeepHistory(vm: TauriVM) {
+	vm.keepHistory = ((await vm.store.get(historyEnabledKey)) as boolean | undefined) ?? true;
+}
+
 export type Theme = 'light' | 'dark' | 'system';
 
 function applyTheme(theme: Theme) {
@@ -359,6 +387,10 @@ export const utils = {
 	getTrusted,
 	addTrusted,
 	removeTrusted,
+	setLanguage,
+	getLanguage,
+	setKeepHistory,
+	getKeepHistory,
 	setTheme,
 	getTheme,
 	applyTheme,

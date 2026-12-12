@@ -5,6 +5,8 @@ use notify_rust::Notification;
 #[cfg(target_os = "linux")]
 use rqs_lib::Visibility;
 use tauri::AppHandle;
+
+use crate::i18n::tr;
 #[cfg(target_os = "linux")]
 use tauri::Manager;
 #[cfg(not(target_os = "linux"))]
@@ -34,9 +36,11 @@ pub fn notify(app: AppHandle, title: String, body: String) {
     #[cfg(target_os = "linux")]
     {
         let _ = &app;
-        if let Err(e) = notification().summary(&title).body(&body).show() {
-            error!("Couldn't show notification: {e}");
-        }
+        in_background(move || {
+            if let Err(e) = notification().summary(&title).body(&body).show() {
+                error!("Couldn't show notification: {e}");
+            }
+        });
     }
     #[cfg(not(target_os = "linux"))]
     let _ = app
@@ -51,7 +55,7 @@ pub fn send_request_notification(name: String, id: String, app_handle: &AppHandl
     // Is not used in macos, get rid of warning
     let _ = id;
 
-    let body = format!("{name} wants to share with you");
+    let body = tr(app_handle, "notif_wants_to_share", &[("name", &name)]);
 
     #[cfg(not(target_os = "linux"))]
     let _ = app_handle
@@ -62,53 +66,49 @@ pub fn send_request_notification(name: String, id: String, app_handle: &AppHandl
         .show();
 
     #[cfg(target_os = "linux")]
-    match notification()
-        .summary(APP_NAME)
-        .body(&body)
-        .action("accept", "Accept")
-        .action("reject", "Reject")
-        .show()
     {
-        Ok(n) => {
-            let capp_handle = app_handle.clone();
-            // TODO - Meh, untracked, unwaited tasks...
-            #[cfg(target_os = "linux")]
-            tokio::task::spawn(async move {
-                n.wait_for_action(|action| match action {
-                    "accept" => {
-                        let _ = cmds::send_to_rs(
-                            FrontChannelMessage {
-                                id,
-                                direction: ChannelDirection::FrontToLib,
-                                action: Some(ChannelAction::AcceptTransfer),
-                                ..Default::default()
-                            },
-                            capp_handle.state(),
-                        );
-                    }
-                    "reject" => {
-                        let _ = cmds::send_to_rs(
-                            FrontChannelMessage {
-                                id,
-                                direction: ChannelDirection::FrontToLib,
-                                action: Some(ChannelAction::RejectTransfer),
-                                ..Default::default()
-                            },
-                            capp_handle.state(),
-                        );
-                    }
-                    _ => (),
-                });
+        let accept = tr(app_handle, "accept", &[]);
+        let decline = tr(app_handle, "decline", &[]);
+        let capp_handle = app_handle.clone();
+        // On its own thread: showing a notification and waiting for its
+        // button are blocking D-Bus calls, and a notification service that
+        // does not answer must not hold up the transfer it announces.
+        in_background(move || {
+            let shown = notification()
+                .summary(APP_NAME)
+                .body(&body)
+                .action("accept", &accept)
+                .action("reject", &decline)
+                .show();
+            let n = match shown {
+                Ok(n) => n,
+                Err(e) => {
+                    error!("Couldn't show notification: {e}");
+                    return;
+                }
+            };
+            n.wait_for_action(|action| {
+                let action = match action {
+                    "accept" => ChannelAction::AcceptTransfer,
+                    "reject" => ChannelAction::RejectTransfer,
+                    _ => return,
+                };
+                let _ = cmds::send_to_rs(
+                    FrontChannelMessage {
+                        id,
+                        direction: ChannelDirection::FrontToLib,
+                        action: Some(action),
+                        ..Default::default()
+                    },
+                    capp_handle.state(),
+                );
             });
-        }
-        Err(e) => {
-            error!("Couldn't show notification: {}", e);
-        }
+        });
     }
 }
 
 pub fn send_temporarily_notification(app_handle: &AppHandle) {
-    let body = "Someone nearby is sharing — you're hidden".to_string();
+    let body = tr(app_handle, "notif_hidden", &[]);
 
     #[cfg(not(target_os = "linux"))]
     let _ = app_handle
@@ -119,30 +119,37 @@ pub fn send_temporarily_notification(app_handle: &AppHandle) {
         .show();
 
     #[cfg(target_os = "linux")]
-    match notification()
-        .summary(APP_NAME)
-        .body(&body)
-        .action("visible", "Be visible (1m)")
-        .action("ignore", "Ignore")
-        .id(1919)
-        .show()
     {
-        Ok(n) => {
-            let capp_handle = app_handle.clone();
-            // TODO - Meh, untracked, unwaited tasks...
-            #[cfg(target_os = "linux")]
-            tokio::task::spawn(async move {
-                n.wait_for_action(|action| match action {
-                    "visible" => {
+        let visible = tr(app_handle, "notif_be_visible", &[]);
+        let ignore = tr(app_handle, "notif_ignore", &[]);
+        let capp_handle = app_handle.clone();
+        in_background(move || {
+            let shown = notification()
+                .summary(APP_NAME)
+                .body(&body)
+                .action("visible", &visible)
+                .action("ignore", &ignore)
+                .id(1919)
+                .show();
+            match shown {
+                Ok(n) => n.wait_for_action(|action| {
+                    if action == "visible" {
                         cmds::change_visibility(Visibility::Temporarily, capp_handle.state());
                     }
-                    "ignore" => {}
-                    _ => (),
-                });
-            });
-        }
-        Err(e) => {
-            error!("Couldn't show notification: {}", e);
-        }
+                }),
+                Err(e) => error!("Couldn't show notification: {e}"),
+            }
+        });
+    }
+}
+
+/// Run a notification's blocking calls away from the async runtime.
+#[cfg(target_os = "linux")]
+fn in_background(work: impl FnOnce() + Send + 'static) {
+    if let Err(e) = std::thread::Builder::new()
+        .name("notification".into())
+        .spawn(work)
+    {
+        error!("Couldn't start the notification thread: {e}");
     }
 }

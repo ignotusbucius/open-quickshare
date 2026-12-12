@@ -114,6 +114,13 @@ pub fn get_download_path(app_handle: &AppHandle) -> Option<PathBuf> {
         .and_then(|json| json.as_str().map(PathBuf::from))
 }
 
+/// The language picked in Settings: a tag such as "de", or "system".
+pub fn get_language(app_handle: &AppHandle) -> Option<String> {
+    _get_store(app_handle)
+        .get("language")
+        .and_then(|json| json.as_str().map(String::from))
+}
+
 pub fn get_logging_level(app_handle: &AppHandle) -> Option<String> {
     let store = _get_store(app_handle);
 

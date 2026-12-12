@@ -17,6 +17,17 @@ import App from './App.vue'
 	} catch { /* keep default light */ }
 })()
 
+// Follow the desktop when it switches between light and dark while the app
+// runs (only when the app's own theme is left on "System").
+try {
+	window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', (e) => {
+		const stored = localStorage.getItem('theme')
+		if (stored === null || stored === 'system') {
+			document.documentElement.classList.toggle('dark', e.matches)
+		}
+	})
+} catch { /* no live updates */ }
+
 if (import.meta.env.DEV) {
 	devtools.connect('http://localhost', 8098)
 }

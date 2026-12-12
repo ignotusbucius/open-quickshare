@@ -28,6 +28,8 @@ use crate::store::{
     init_default, set_visibility,
 };
 
+#[cfg(target_os = "linux")]
+mod appearance;
 mod cmds;
 #[cfg(target_os = "linux")]
 mod dbus;
@@ -230,6 +232,9 @@ async fn run() -> Result<(), anyhow::Error> {
             });
 
             spawn_receiver_tasks(app.app_handle());
+
+            #[cfg(target_os = "linux")]
+            appearance::follow_system(app.app_handle());
 
             #[cfg(target_os = "linux")]
             {

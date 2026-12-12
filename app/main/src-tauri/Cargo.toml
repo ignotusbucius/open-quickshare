@@ -38,6 +38,8 @@ tokio-util = { version = "0.7", features = ["rt"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 # Same major as tauri's own; the clipboard goes through it for Wayland support.
 gtk = "0.18"
+# The session-bus interface (src/dbus.rs).
+zbus = { version = "5", default-features = false, features = ["tokio"] }
 
 [features]
 # by default Tauri runs in production mode

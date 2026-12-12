@@ -2,6 +2,7 @@
 import { OutboundPayload } from '@martichou/core_lib/bindings/OutboundPayload';
 import { TauriVM } from '../vue_lib/helper/ParamsHelper';
 import { PropType } from 'vue';
+import { t } from '../i18n';
 
 const props = defineProps({
 	vm: {
@@ -14,7 +15,7 @@ const emits = defineEmits(['outboundPayload', 'discoveryRunning']);
 
 function openFilePicker() {
 	props.vm.dialogOpen({
-		title: "Select a file to send",
+		title: t('pick_file_title'),
 		directory: false,
 		multiple: true,
 	}).then(async (el) => {
@@ -44,8 +45,8 @@ function openFilePicker() {
 
 <template>
 	<h3 class="mb-4 font-medium text-xl">
-		<span v-if="props.vm.displayedIsEmpty">Ready to receive{{ props.vm.outboundPayload != undefined ? ' / send' : '' }}</span>
-		<span v-else>Nearby devices</span>
+		<span v-if="props.vm.displayedIsEmpty">{{ t(props.vm.outboundPayload != undefined ? 'ready_receive_send' : 'ready_receive') }}</span>
+		<span v-else>{{ t('nearby_devices') }}</span>
 	</h3>
 
 	<div v-if="props.vm.displayedIsEmpty && props.vm.endpointsInfo.length === 0" class="m-auto shrink-0 status-indicator status-indicator--success status-indicator--xl">
@@ -65,16 +66,16 @@ function openFilePicker() {
             <path d="M440-320v-326L336-542l-56-58 200-200 200 200-56 58-104-104v326h-80ZM240-160q-33 0-56.5-23.5T160-240v-120h80v120h480v-120h80v120q0 33-23.5 56.5T720-160H240Z" />
 		</svg>
 		<h4 class="mt-2 font-medium">
-			Drop files to send
+			{{ t('drop_files') }}
 		</h4>
 		<p class="text-xs opacity-60 mt-1">
-			or press Ctrl+V to paste files or text
+			{{ t('paste_hint') }}
 		</p>
 		<div class="btn mt-2 active:scale-95 transition duration-150 ease-in-out" @click="openFilePicker()">
 			<svg xmlns="http://www.w3.org/2000/svg" height="24" viewBox="0 -960 960 960" width="24">
 				<path d="M440-440H200v-80h240v-240h80v240h240v80H520v240h-80v-240Z" />
 			</svg>
-			<span class="ml-2">Select</span>
+			<span class="ml-2">{{ t('select') }}</span>
 		</div>
 	</div>
 </template>

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { TauriVM } from '../vue_lib/helper/ParamsHelper';
 import { PropType } from 'vue';
+import { t } from '../i18n';
 
 const props = defineProps({
 	vm: {
@@ -10,21 +11,19 @@ const props = defineProps({
 });
 
 const emits = defineEmits(['invertVisibility', 'clearSending']);
-
-const pluralize = (n: number, s: string) => n === 1 ? s : `${s}s`;
 </script>
 
 <template>
 	<div class="w-56 md:w-72 shrink-0 p-3" v-if="props.vm.outboundPayload === undefined">
 		<p class="mt-4 mb-2 pt-3 px-3">
-			Visibility state
+			{{ t('visibility_state') }}
 		</p>
 		<h4
 			tabindex="0" role="button" class="btn font-medium flex flex-row !justify-between w-full
             items-center rounded-xl active:scale-95 transition duration-150 ease-in-out p-3" @click="emits('invertVisibility')">
-			<span v-if="props.vm.visibility === 'Visible'">Always visible</span>
-			<span v-else-if="props.vm.visibility === 'Invisible'">Hidden from everyone</span>
-			<span v-else>Temporarily visible</span>
+			<span v-if="props.vm.visibility === 'Visible'">{{ t('always_visible') }}</span>
+			<span v-else-if="props.vm.visibility === 'Invisible'">{{ t('hidden_from_everyone') }}</span>
+			<span v-else>{{ t('temporarily_visible') }}</span>
 
 			<svg
 				xmlns="http://www.w3.org/2000/svg" height="24" viewBox="0 -960 960 960" width="24"
@@ -34,26 +33,23 @@ const pluralize = (n: number, s: string) => n === 1 ? s : `${s}s`;
 		</h4>
 		<p class="text-xs mt-2 pb-3 px-3">
 			<span v-if="props.vm.visibility === 'Visible'">
-				Nearby devices can share files with you, but you'll always be
-				notified and have to approve each transfer before receiving it.
+				{{ t('visible_desc') }}
 			</span>
 			<span v-else-if="props.vm.visibility === 'Invisible'">
-				No one can see your device at the moment. However, keep in mind that if another
-				device has saved yours before, it might still attempt to start a transfer with you.
+				{{ t('hidden_desc') }}
 				<br>
 				<br>
-				You will get a notification when someone nearby is sharing
-				giving you the ability to become visible for 1 minute.
+				{{ t('hidden_desc_notify') }}
 			</span>
 			<span v-else>
-				You are temporarily visible to everyone.
+				{{ t('temporarily_desc') }}
 			</span>
 		</p>
 	</div>
 	<div class="w-56 md:w-72 shrink-0 p-6 flex flex-col justify-between" v-else>
 		<div>
 			<p class="mt-4 mb-2">
-				Sharing {{ props.vm.outboundPayload.Files.length }} {{ pluralize(props.vm.outboundPayload.Files.length, "file") }}
+				{{ t('sharing_files', { count: props.vm.outboundPayload.Files.length }) }}
 			</p>
 			<div class="bg-white dark:bg-neutral-700 w-32 h-32 rounded-2xl mb-2 flex justify-center items-center">
 				<svg
@@ -68,15 +64,14 @@ const pluralize = (n: number, s: string) => n === 1 ? s : `${s}s`;
 			</p>
 
 			<p class="text-xs mt-3">
-				Make sure both devices are unlocked, close together, and have bluetooth turned on. Device you're sharing with need
-				Quick Share turned on and visible to you.
+				{{ t('sharing_hint') }}
 			</p>
 		</div>
 
 		<p
 			@click="emits('clearSending')"
 			class="btn px-3 rounded-xl active:scale-95 transition duration-150 ease-in-out w-fit">
-			Cancel
+			{{ t('cancel') }}
 		</p>
 	</div>
 </template>

@@ -5,6 +5,8 @@ use notify_rust::Notification;
 #[cfg(target_os = "linux")]
 use rqs_lib::Visibility;
 use tauri::AppHandle;
+
+use crate::i18n::tr;
 #[cfg(target_os = "linux")]
 use tauri::Manager;
 #[cfg(not(target_os = "linux"))]
@@ -51,7 +53,7 @@ pub fn send_request_notification(name: String, id: String, app_handle: &AppHandl
     // Is not used in macos, get rid of warning
     let _ = id;
 
-    let body = format!("{name} wants to share with you");
+    let body = tr(app_handle, "notif_wants_to_share", &[("name", &name)]);
 
     #[cfg(not(target_os = "linux"))]
     let _ = app_handle
@@ -65,8 +67,8 @@ pub fn send_request_notification(name: String, id: String, app_handle: &AppHandl
     match notification()
         .summary(APP_NAME)
         .body(&body)
-        .action("accept", "Accept")
-        .action("reject", "Reject")
+        .action("accept", &tr(app_handle, "accept", &[]))
+        .action("reject", &tr(app_handle, "decline", &[]))
         .show()
     {
         Ok(n) => {
@@ -108,7 +110,7 @@ pub fn send_request_notification(name: String, id: String, app_handle: &AppHandl
 }
 
 pub fn send_temporarily_notification(app_handle: &AppHandle) {
-    let body = "Someone nearby is sharing — you're hidden".to_string();
+    let body = tr(app_handle, "notif_hidden", &[]);
 
     #[cfg(not(target_os = "linux"))]
     let _ = app_handle
@@ -122,8 +124,8 @@ pub fn send_temporarily_notification(app_handle: &AppHandle) {
     match notification()
         .summary(APP_NAME)
         .body(&body)
-        .action("visible", "Be visible (1m)")
-        .action("ignore", "Ignore")
+        .action("visible", &tr(app_handle, "notif_be_visible", &[]))
+        .action("ignore", &tr(app_handle, "notif_ignore", &[]))
         .id(1919)
         .show()
     {

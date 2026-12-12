@@ -41,9 +41,9 @@ other joins, so large files move at Wi‑Fi speed with no router and no internet
 sight.
 
 Most other open implementations support exactly one rung of that ladder: Wi‑Fi LAN via mDNS,
-meaning both devices must already be on the same network (pyquickshare goes further when
-sending — see the comparison below). This project implements the entire ladder, in **both
-directions**, matching the behavior of Google's own clients:
+meaning both devices must already be on the same network. A few go further — see the
+comparison below. This project implements the entire ladder, in **both directions**, switched
+on by default, matching the behavior of Google's own clients:
 
 ```
 Same network?      ──yes→  transfer over Wi‑Fi LAN (fast, as always)
@@ -64,24 +64,42 @@ channel is fully drained (`LAST_WRITE` / `SAFE_TO_CLOSE` in both directions) bef
 How it compares to other implementations
 --------------------------
 
-| Capability | [rquickshare](https://github.com/Martichou/rquickshare) | [NearDrop](https://github.com/grishka/NearDrop)¹ | [pyquickshare](https://github.com/teaishealthy/pyquickshare)² | **open‑quickshare** |
-|---|:-:|:-:|:-:|:-:|
-| Receive over Wi‑Fi LAN (mDNS) | ✅ | ✅ | ✅ | ✅ |
-| Send over Wi‑Fi LAN (mDNS) | ✅ | ✅ | ✅ | ✅ |
-| Receive over Bluetooth (no shared network) | ❌ | ❌ | ❌ | ✅ |
-| Send over Bluetooth | ❌ | ❌ | ✅³ | ✅ |
-| Automatic Bluetooth → Wi‑Fi LAN upgrade | ❌ | ❌ | ✅⁴ | ✅ |
-| Send with no shared network (join the phone's Wi‑Fi Direct group / hotspot) | ❌ | ❌ | ✅⁴ | ✅⁵ |
-| Receive with no shared network (join the phone's hotspot, or host one for it) | ❌ | ❌ | ❌ | ✅ |
-| Lossless mid‑transfer channel switching | ❌ | ❌ | ✅⁴ | ✅ |
+| Capability | [rquickshare](https://github.com/Martichou/rquickshare) | [Packet](https://github.com/nozwock/packet) | [NearDrop](https://github.com/grishka/NearDrop)¹ | [pyquickshare](https://github.com/teaishealthy/pyquickshare)² | [nearby (Linux port)](https://github.com/kidfromjupiter/nearby)³ | [KuickShare](https://github.com/the-beper/KuickShare)⁴ | **open‑quickshare** |
+|---|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
+| Receive over Wi‑Fi LAN (mDNS) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Send over Wi‑Fi LAN (mDNS) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Receive over Bluetooth (no shared network) | ❌ | ❌ | ❌ | ❌ | ✅ | 🧪 | ✅ |
+| Send over Bluetooth | ❌ | ❌ | ❌ | ✅⁵ | ✅ | 🧪 | ✅ |
+| Automatic Bluetooth → Wi‑Fi LAN upgrade | ❌ | ❌ | ❌ | ✅⁶ | ✅ | 🧪 | ✅ |
+| Send with no shared network (join the phone's Wi‑Fi Direct group / hotspot) | ❌ | ❌ | ❌ | ✅⁶ | ✅ | 🧪 | ✅⁷ |
+| Receive with no shared network (join the phone's hotspot, or host one for it) | ❌ | ❌ | ❌ | ❌ | ✅ | 🧪⁸ | ✅ |
+| Lossless mid‑transfer channel switching | ❌ | ❌ | ❌ | ✅⁶ | ✅ | 🧪 | ✅ |
+| First release | Mar 2024 | May 2025 | Apr 2023 | Oct 2025 | Feb 2026 | Oct 2026 | Aug 2026 |
+
+✅ works · 🧪 experimental, switched off by default · ❌ not available
 
 ¹ NearDrop is for macOS.<br>
 ² pyquickshare is a Python library. Its column is taken from its README and source as of
 March 2026 and was not tested here.<br>
-³ Over Bluetooth Classic (RFCOMM); open‑quickshare uses Bluetooth LE, and Classic for Samsung.<br>
-⁴ When sending only, and Wi‑Fi Direct only (no hotspot).<br>
-⁵ A phone that is connected to a *different* Wi‑Fi network is verified on Samsung only — see
-Limitations.
+³ A Linux port of Google's own open‑source Nearby library with a Qt app, so it covers the
+protocol the way Google's clients do. Its README calls it "under construction" ("things are
+buggy, builds may fail"), lists Classic Bluetooth transfers at about 20 KB/s and advises
+starting the app only while sharing. Column taken from its README as of December 2026, not
+tested here.<br>
+⁴ A KDE Plasma app. Its transfers without a shared network are marked experimental and are
+off by default; its documentation lists them as tested on a Pixel 7 and a Galaxy A55. Column
+taken from its README and documentation as of December 2026 (v2.0.2), not tested here.<br>
+⁵ Over Bluetooth Classic (RFCOMM); open‑quickshare uses Bluetooth LE, and Classic for Samsung.<br>
+⁶ When sending only, and Wi‑Fi Direct only (no hotspot).<br>
+⁷ A phone that is connected to a *different* Wi‑Fi network is verified on Samsung only — see
+Limitations.<br>
+⁸ The computer hosts the hotspot; joining one hosted by the phone is not offered when receiving.
+
+**Which came first?** nearby (Linux port) is older than this project: its first builds are
+from February 2026. open‑quickshare's first release, already with Bluetooth and
+no‑shared‑network transfers in both directions, is from August 2026. KuickShare is newer: it
+was first released in October 2026 and added its experimental no‑shared‑network transfers a
+few days later.
 
 Compared to Google's official Quick Share
 --------------------------

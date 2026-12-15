@@ -37,6 +37,8 @@ mod dto;
 mod i18n;
 mod integration;
 mod logger;
+#[cfg(target_os = "linux")]
+mod migrate;
 mod notification;
 mod store;
 
@@ -59,6 +61,8 @@ fn main() -> Result<(), anyhow::Error> {
     // Must run before any other thread exists: set_var is not thread-safe.
     #[cfg(target_os = "linux")]
     webkit_workarounds();
+    #[cfg(target_os = "linux")]
+    migrate::data_dir();
 
     tokio::runtime::Runtime::new()?.block_on(run())
 }

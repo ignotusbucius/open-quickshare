@@ -13,8 +13,8 @@ use zbus::{fdo, interface};
 use crate::dto::{FrontChannelMessage, TransferType};
 use crate::AppState;
 
-pub const NAME: &str = "com.github.ignotusbucius.openquickshare";
-pub const PATH: &str = "/com/github/ignotusbucius/openquickshare";
+pub const NAME: &str = "io.github.ignotusbucius.openquickshare";
+pub const PATH: &str = "/io/github/ignotusbucius/openquickshare";
 
 /// The live connection, kept in the app's state for emitting signals.
 pub struct Bus(pub zbus::Connection);
@@ -31,7 +31,7 @@ pub fn visibility_name(v: Visibility) -> &'static str {
     }
 }
 
-#[interface(name = "com.github.ignotusbucius.OpenQuickShare1")]
+#[interface(name = "io.github.ignotusbucius.OpenQuickShare1")]
 impl Api {
     /// The name other devices see.
     #[zbus(property)]

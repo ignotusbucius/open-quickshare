@@ -119,7 +119,7 @@ jobs:
         run: |
           # Ubuntu 24.04 stops bubblewrap from creating user namespaces.
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          id=com.github.ignotusbucius.openquickshare
+          id=io.github.ignotusbucius.openquickshare
           flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
           flatpak install --user -y --noninteractive app/main/src-tauri/target/release/bundle/flatpak/*.flatpak
           flatpak run --command=sh "$id" -c '

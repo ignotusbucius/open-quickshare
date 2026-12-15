@@ -5,9 +5,9 @@ shell extensions can talk to it.
 
 | | |
 |---|---|
-| Service | `com.github.ignotusbucius.openquickshare` |
-| Object path | `/com/github/ignotusbucius/openquickshare` |
-| Interface | `com.github.ignotusbucius.OpenQuickShare1` |
+| Service | `io.github.ignotusbucius.openquickshare` |
+| Object path | `/io/github/ignotusbucius/openquickshare` |
+| Interface | `io.github.ignotusbucius.OpenQuickShare1` |
 
 The interface can read the device name, read and change the visibility, hand files to the
 window for sending, and follow transfers. It cannot accept or decline a transfer and it
@@ -37,9 +37,9 @@ cannot pick the receiving device: both stay with the person at the screen.
 ## Examples
 
 ```bash
-N=com.github.ignotusbucius.openquickshare
-P=/com/github/ignotusbucius/openquickshare
-I=com.github.ignotusbucius.OpenQuickShare1
+N=io.github.ignotusbucius.openquickshare
+P=/io/github/ignotusbucius/openquickshare
+I=io.github.ignotusbucius.OpenQuickShare1
 
 busctl --user introspect $N $P $I                         # everything above
 busctl --user get-property $N $P $I Visibility            # s "Visible"
@@ -51,5 +51,5 @@ busctl --user monitor $N
 ```
 
 In the Flatpak the service name is the application id, so the sandbox may own it without
-extra permissions. Another sandboxed app needs `--talk-name=com.github.ignotusbucius.openquickshare`
+extra permissions. Another sandboxed app needs `--talk-name=io.github.ignotusbucius.openquickshare`
 to reach it.

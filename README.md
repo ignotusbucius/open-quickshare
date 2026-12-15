@@ -328,7 +328,7 @@ accept promptly.
 ### My firewall is blocking the connection
 
 For same‑network transfers you can pin the app's port in
-`~/.local/share/com.github.ignotusbucius.openquickshare/.settings.json` (`"port": 12345`)
+`~/.local/share/io.github.ignotusbucius.openquickshare/.settings.json` (`"port": 12345`)
 and allow it. For hosted‑hotspot receiving, see the firewalld rule under Requirements.
 
 ### Can I keep it off my VPN / VM / container interfaces?

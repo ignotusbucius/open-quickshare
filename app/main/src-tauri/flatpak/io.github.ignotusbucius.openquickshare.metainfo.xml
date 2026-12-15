@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <component type="desktop-application">
-  <id>com.github.ignotusbucius.openquickshare</id>
+  <id>io.github.ignotusbucius.openquickshare</id>
   <name>Open QuickShare</name>
   <summary>Quick Share for Linux: share files with Android over Wi-Fi or Bluetooth</summary>
   <metadata_license>CC0-1.0</metadata_license>
@@ -19,7 +19,7 @@
       hotspot for speed.
     </p>
   </description>
-  <launchable type="desktop-id">com.github.ignotusbucius.openquickshare.desktop</launchable>
+  <launchable type="desktop-id">io.github.ignotusbucius.openquickshare.desktop</launchable>
   <url type="homepage">https://github.com/ignotusbucius/open-quickshare</url>
   <url type="bugtracker">https://github.com/ignotusbucius/open-quickshare/issues</url>
   <url type="vcs-browser">https://github.com/ignotusbucius/open-quickshare</url>

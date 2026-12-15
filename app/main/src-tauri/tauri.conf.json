@@ -48,7 +48,7 @@
     "devUrl": "http://localhost:1420"
   },
   "productName": "open-quickshare",
-  "identifier": "com.github.ignotusbucius.openquickshare",
+  "identifier": "io.github.ignotusbucius.openquickshare",
   "app": {
     "windows": [
       {

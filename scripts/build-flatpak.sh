@@ -13,7 +13,7 @@
 #   * iw + libnl                           - reading the link's frequency
 set -euo pipefail
 
-APP_ID=com.github.ignotusbucius.openquickshare
+APP_ID=io.github.ignotusbucius.openquickshare
 RUNTIME=org.gnome.Platform
 SDK=org.gnome.Sdk
 RUNTIME_VERSION=51
@@ -98,8 +98,8 @@ flatpak build-finish app \
 	--system-talk-name=org.freedesktop.NetworkManager \
 	--talk-name=org.freedesktop.Notifications \
 	--talk-name=org.kde.StatusNotifierWatcher \
-	--own-name=org.com_github_ignotusbucius_openquickshare.SingleInstance \
-	--own-name=com.github.ignotusbucius.openquickshare \
+	--own-name=org.io_github_ignotusbucius_openquickshare.SingleInstance \
+	--own-name=io.github.ignotusbucius.openquickshare \
 	--filesystem=host \
 	--filesystem=xdg-run/tray-icon:create
 

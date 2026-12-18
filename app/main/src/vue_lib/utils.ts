@@ -300,6 +300,30 @@ async function getLanguage(vm: TauriVM) {
 	applyLanguage(((await vm.store.get(languageKey)) as string | undefined) ?? 'system');
 }
 
+/**
+ * Experimental: join the phone's network on a second Wi-Fi interface so the
+ * computer keeps its own connection. Turning it on asks for the administrator
+ * password; when that fails the switch stays off and the reason is shown.
+ */
+async function setKeepWifi(vm: TauriVM, keep: boolean) {
+	if (vm.keepWifiBusy) return;
+	vm.keepWifiBusy = true;
+	vm.keepWifiError = '';
+	try {
+		await vm.invoke('set_keep_wifi', { enabled: keep });
+		vm.keepWifi = keep;
+	} catch (e) {
+		vm.keepWifiError = String(e);
+		vm.keepWifi = false;
+	} finally {
+		vm.keepWifiBusy = false;
+	}
+}
+
+async function getKeepWifi(vm: TauriVM) {
+	vm.keepWifi = ((await vm.store.get('keep_wifi')) as boolean | undefined) ?? false;
+}
+
 async function setKeepHistory(vm: TauriVM, keep: boolean) {
 	await vm.store.set(historyEnabledKey, keep);
 	await vm.store.save();
@@ -390,6 +414,8 @@ export const utils = {
 	setLanguage,
 	getLanguage,
 	setKeepHistory,
+	setKeepWifi,
+	getKeepWifi,
 	getKeepHistory,
 	setTheme,
 	getTheme,

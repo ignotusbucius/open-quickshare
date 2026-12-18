@@ -100,7 +100,13 @@ jobs:
           rm "$img"
           # Name everything by the kernel's architecture name, like the .rpm
           # (Tauri uses Debian's amd64 / arm64 for the AppImage and the .deb).
-          "./appimagetool-$ARCH.AppImage" --appimage-extract-and-run squashfs-root "${img/_$DEB_ARCH/_$ARCH}"
+          # Update information for AppImageUpdate and AppImage managers: they
+          # look up the latest release and fetch only the changed blocks, using
+          # the .zsync file published next to the AppImage.
+          "./appimagetool-$ARCH.AppImage" --appimage-extract-and-run \
+            -u "gh-releases-zsync|${GITHUB_REPOSITORY_OWNER}|${GITHUB_REPOSITORY#*/}|latest|open-quickshare_*_$ARCH.AppImage.zsync" \
+            squashfs-root "${img/_$DEB_ARCH/_$ARCH}"
+          test -s "${img/_$DEB_ARCH/_$ARCH}.zsync"
           rm -rf squashfs-root "appimagetool-$ARCH.AppImage"
           ls -la
           cd ../deb && for f in *_"$DEB_ARCH".deb; do mv -v "$f" "${f/_$DEB_ARCH/_$ARCH}"; done
@@ -141,6 +147,7 @@ jobs:
             app/main/src-tauri/target/release/bundle/deb/*.deb
             app/main/src-tauri/target/release/bundle/rpm/*.rpm
             app/main/src-tauri/target/release/bundle/appimage/*.AppImage
+            app/main/src-tauri/target/release/bundle/appimage/*.AppImage.zsync
             app/main/src-tauri/target/release/bundle/flatpak/*.flatpak
 
       - name: Upload artifacts (manual runs)
@@ -152,4 +159,5 @@ jobs:
             app/main/src-tauri/target/release/bundle/deb/*.deb
             app/main/src-tauri/target/release/bundle/rpm/*.rpm
             app/main/src-tauri/target/release/bundle/appimage/*.AppImage
+            app/main/src-tauri/target/release/bundle/appimage/*.AppImage.zsync
             app/main/src-tauri/target/release/bundle/flatpak/*.flatpak

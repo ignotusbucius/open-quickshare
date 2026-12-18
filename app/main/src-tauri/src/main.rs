@@ -114,6 +114,7 @@ async fn run() -> Result<(), anyhow::Error> {
             cmds::open_path,
             cmds::get_device_name,
             cmds::set_device_name,
+            cmds::set_keep_wifi,
             cmds::resolve_paste,
             cmds::send_payload,
             cmds::send_to_rs,
@@ -239,6 +240,10 @@ async fn run() -> Result<(), anyhow::Error> {
 
             #[cfg(target_os = "linux")]
             appearance::follow_system(app.app_handle());
+            // Only remembered here; the second interface (and its password
+            // prompt) waits until a transfer needs it.
+            #[cfg(target_os = "linux")]
+            rqs_lib::hdl::set_keep_wifi_lazy(store::get_keep_wifi(app.app_handle()));
 
             #[cfg(target_os = "linux")]
             {

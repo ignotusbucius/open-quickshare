@@ -31,6 +31,9 @@ export interface TauriVM {
     settingsOpen: boolean;
     historyOpen: boolean;
     keepHistory: boolean;
+    keepWifi: boolean;
+    keepWifiBusy: boolean;
+    keepWifiError: string;
     new_version: string | null;
     enable: () => Promise<void>;
     disable: () => Promise<void>;

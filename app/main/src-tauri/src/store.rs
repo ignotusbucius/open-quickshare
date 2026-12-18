@@ -47,6 +47,17 @@ pub fn set_file_manager_menu(app_handle: &AppHandle, enabled: bool) {
     _get_store(app_handle).set("filemanager_menu", enabled);
 }
 
+pub fn get_keep_wifi(app_handle: &AppHandle) -> bool {
+    _get_store(app_handle)
+        .get("keep_wifi")
+        .and_then(|json| json.as_bool())
+        .unwrap_or(false)
+}
+
+pub fn set_keep_wifi(app_handle: &AppHandle, enabled: bool) {
+    _get_store(app_handle).set("keep_wifi", enabled);
+}
+
 pub fn get_realclose(app_handle: &AppHandle) -> bool {
     let store = _get_store(app_handle);
 

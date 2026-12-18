@@ -293,6 +293,9 @@ export default {
 			settingsOpen: ref<boolean>(false),
 			historyOpen: ref<boolean>(false),
 			keepHistory: ref<boolean>(true),
+			keepWifi: ref<boolean>(false),
+			keepWifiBusy: ref<boolean>(false),
+			keepWifiError: ref<string>(''),
 
 			new_version: opt<string>(),
 		};
@@ -318,6 +321,7 @@ export default {
 			await this.getFileManagerMenu(this);
 			await this.getDownloadPath(this);
 			await this.getKeepHistory(this);
+			await this.getKeepWifi(this);
 			await loadHistory();
 
 			// Check permission for notification

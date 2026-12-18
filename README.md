@@ -318,6 +318,13 @@ network — and retry. On non‑Samsung phones the same can happen when the phon
 to a different Wi‑Fi network than the PC (see Limitations): join the PC's network, or
 disconnect the phone from its own.
 
+**Losing internet during a transfer with no shared network.** To reach the phone's network
+the computer leaves its own Wi‑Fi for the length of the transfer and returns afterwards.
+*Settings → Keep Wi‑Fi connected during transfers (experimental)* joins the phone on a second
+Wi‑Fi interface instead. It asks for the administrator password (creating the interface
+needs it), works only on cards that can hold two connections on two channels (`iw list`
+shows `#{ managed … } <= 2` with `#channels <= 2`), and is not available in the Flatpak.
+
 ### Sending to a Windows PC
 
 Works (send and receive) against Quick Share for Windows. One Windows quirk to know:

@@ -12,6 +12,8 @@ mod discovery;
 pub use discovery::*;
 mod get_hostname;
 pub use get_hostname::*;
+mod keep_wifi;
+pub use keep_wifi::*;
 mod open_path;
 pub use open_path::*;
 mod resolve_paste;

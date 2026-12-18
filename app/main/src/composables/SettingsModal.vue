@@ -19,6 +19,12 @@ async function dropTrusted(name: string) {
 	trusted.value = await utils.removeTrusted(props.vm, name);
 }
 
+/** The reason the keep-Wi-Fi switch would not turn on, for a code from the backend. */
+function keepWifiMessage(code: string) {
+	const known = ['card', 'helper', 'refused', 'failed', 'no_wifi'];
+	return t('keep_wifi_err_' + (known.includes(code) ? code : 'failed'));
+}
+
 const emit = defineEmits(['close']);
 
 const toastStore = useToastStore();
@@ -159,6 +165,17 @@ function openDownloadPicker() {
 							<span class="text-xs opacity-60">{{ t('keep_history_hint') }}</span>
 						</span>
 						<input type="checkbox" :checked="vm.keepHistory" class="checkbox focus:outline-none">
+					</label>
+				</div>
+				<div class="form-control hover:bg-gray-500 hover:bg-opacity-10 rounded-xl p-3">
+					<label class="cursor-pointer flex flex-row justify-between items-center gap-3" @click.prevent="utils.setKeepWifi(vm, !vm.keepWifi)">
+						<span class="flex flex-col">
+							<span class="label-text">{{ t('keep_wifi') }}</span>
+							<span class="text-xs opacity-60">{{ t('keep_wifi_hint') }}</span>
+							<span v-if="vm.keepWifiError" class="text-xs text-error mt-1">{{ keepWifiMessage(vm.keepWifiError) }}</span>
+						</span>
+						<span v-if="vm.keepWifiBusy" class="loading loading-spinner loading-sm" />
+						<input v-else type="checkbox" :checked="vm.keepWifi" class="checkbox focus:outline-none">
 					</label>
 				</div>
 				<div class="form-control hover:bg-gray-500 hover:bg-opacity-10 rounded-xl p-3">

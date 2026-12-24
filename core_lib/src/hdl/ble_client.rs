@@ -19,9 +19,11 @@
 //! `03`->`17` handshake is symmetric with what the phone sent us as a client.
 
 use std::collections::HashMap;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use base64::Engine;
 use bluer::l2cap::{Security, SecurityLevel, Socket, SocketAddr, Stream};
 use bluer::{
     Adapter, AdapterEvent, Address, AddressType, DiscoveryFilter, DiscoveryTransport, Uuid, UuidExt,
@@ -37,14 +39,25 @@ use tokio_util::sync::CancellationToken;
 
 use crate::hdl::{
     CMD_REQUEST_DATA_CONNECTION, CMD_RESPONSE_DATA_CONNECTION_READY, EndpointInfo,
-    MigratableStream, SOCKET_CTRL_DISCONNECTION, SVC_HASH, build_ack_frame, build_intro_frame,
-    read_frame, send_frame,
+    MigratableStream, SOCKET_CTRL_DISCONNECTION, SVC_HASH, bloom_contains_nearby_sharing,
+    build_ack_frame, build_intro_frame, read_frame, send_frame,
 };
 use crate::utils::{DeviceType, RemoteDeviceInfo};
 
 const INNER_NAME: &str = "BleClient";
 
 const QS_SERVICE_UUID: u16 = 0xFEF3;
+/// Base UUID for Nearby Connections BLE v2 GATT advertisement slots:
+/// slot `i` lives at `00000000-0000-3000-8000-000000000000 + i`.
+const SLOT_UUID_BASE: u128 = 0x0000_0000_0000_3000_8000_0000_0000_0000;
+/// Hard cap on one GATT advertisement-slot fetch (connect + resolve + read).
+const GATT_FETCH_TIMEOUT: Duration = Duration::from_secs(4);
+/// Maximum unresolved header candidates to probe over GATT in one scan window
+/// (strongest RSSI first) so distant devices can't stall discovery.
+const MAX_GATT_PROBES_PER_WINDOW: usize = 4;
+/// How long a GATT-fetched receiver advert is cached by its 4-byte header
+/// hash so subsequent discovery ticks don't repeatedly connect to the peer.
+const HEADER_CACHE_TTL: Duration = Duration::from_secs(90);
 /// Android caps its L2CAP transmit at 1024 bytes; extra receive room is free.
 const RECV_MTU: u16 = 4096;
 /// Hard cap on the CoC connect itself (Stage 0 measured ~0.5s; a phone that
@@ -180,6 +193,171 @@ impl ReceiverAdvert {
     }
 }
 
+/// Decoded Nearby Connections BLE v2 advertisement header (15 or 17 bytes,
+/// broadcast either raw or as unpadded Base64 in `0xFEF3` service data).
+///
+/// Devices such as the Samsung Galaxy Tab S9 FE and Galaxy A54 advertise this
+/// compact header on the air and serve the full `0x48` Quick Share payload
+/// (device name + Classic Bluetooth MAC) from GATT advertisement slots `0..N`
+/// under service `0xFEF3`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AdvertHeader {
+    num_slots: u8,
+    hash: [u8; 4],
+}
+
+/// Parses a two-tier BLE v2 advertisement header if its Bloom filter matches
+/// `"NearbySharing"`.
+fn decode_advert_header(sd: &[u8]) -> Option<AdvertHeader> {
+    let decoded_buf: Vec<u8>;
+    let raw: &[u8] = if sd.len() == 15 || sd.len() == 17 {
+        sd
+    } else if (20..=24).contains(&sd.len())
+        && sd
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'+' | b'/' | b'-' | b'_' | b'='))
+    {
+        let trimmed = sd
+            .strip_suffix(b"==")
+            .or_else(|| sd.strip_suffix(b"="))
+            .unwrap_or(sd);
+        decoded_buf = base64::engine::general_purpose::STANDARD_NO_PAD
+            .decode(trimmed)
+            .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(trimmed))
+            .ok()?;
+        if decoded_buf.len() != 15 && decoded_buf.len() != 17 {
+            return None;
+        }
+        &decoded_buf
+    } else {
+        return None;
+    };
+
+    // Byte 0: version(3b)=2 | extended(1b) | num_slots(4b)>=1.
+    if raw[0] >> 5 != 2 {
+        return None;
+    }
+    let num_slots = raw[0] & 0x0f;
+    if num_slots == 0 {
+        return None;
+    }
+    if !bloom_contains_nearby_sharing(&raw[1..11]) {
+        return None;
+    }
+    let hash: [u8; 4] = raw[11..15].try_into().ok()?;
+    Some(AdvertHeader { num_slots, hash })
+}
+
+type HeaderCacheMap = HashMap<[u8; 4], (Instant, Option<ReceiverAdvert>)>;
+
+static HEADER_CACHE: Lazy<Mutex<HeaderCacheMap>> = Lazy::new(|| Mutex::new(HashMap::new()));
+
+fn cached_header_advert(hash: [u8; 4]) -> Option<Option<ReceiverAdvert>> {
+    let guard = HEADER_CACHE.lock().ok()?;
+    let (ts, val) = guard.get(&hash)?;
+    if ts.elapsed() < HEADER_CACHE_TTL {
+        Some(val.clone())
+    } else {
+        None
+    }
+}
+
+fn cache_header_advert(hash: [u8; 4], advert: Option<ReceiverAdvert>) {
+    if let Ok(mut guard) = HEADER_CACHE.lock() {
+        if guard.len() > 64 {
+            guard.retain(|_, (ts, _)| ts.elapsed() < HEADER_CACHE_TTL);
+        }
+        guard.insert(hash, (Instant::now(), advert));
+    }
+}
+
+enum SlotFetch {
+    Found(ReceiverAdvert),
+    Empty,
+    Failed,
+}
+
+struct HeaderCandidate {
+    addr: Address,
+    addr_type: AddressType,
+    rssi: i16,
+    hdr: AdvertHeader,
+}
+
+/// Waits for BlueZ to finish stopping LE discovery before opening a GATT
+/// connection; connecting while `StopDiscovery` is still in flight can fail
+/// with `le-connection-abort-by-local` or wedge BlueZ in `Error.InProgress`.
+async fn wait_discovery_stopped(adapter: &Adapter) {
+    for _ in 0..30 {
+        if !adapter.is_discovering().await.unwrap_or(false) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+}
+
+/// Connects to a peer advertising a two-tier BLE v2 header, reads its `0xFEF3`
+/// GATT advertisement slots (`0..num_slots`), and disconnects.
+async fn fetch_slot_advert(adapter: &Adapter, addr: Address, hdr: &AdvertHeader) -> SlotFetch {
+    let Ok(dev) = adapter.device(addr) else {
+        return SlotFetch::Failed;
+    };
+    let res = tokio::time::timeout(
+        GATT_FETCH_TIMEOUT,
+        fetch_slot_advert_inner(&dev, hdr.num_slots),
+    )
+    .await;
+    let _ = dev.disconnect().await;
+    match res {
+        Ok(Ok(Some(adv))) => SlotFetch::Found(adv),
+        Ok(Ok(None)) => SlotFetch::Empty,
+        Ok(Err(e)) => {
+            debug!("{INNER_NAME}: GATT slot fetch from {addr} failed: {e}");
+            SlotFetch::Failed
+        }
+        Err(_) => {
+            debug!("{INNER_NAME}: GATT slot fetch from {addr} timed out");
+            SlotFetch::Failed
+        }
+    }
+}
+
+async fn fetch_slot_advert_inner(
+    dev: &bluer::Device,
+    num_slots: u8,
+) -> Result<Option<ReceiverAdvert>, anyhow::Error> {
+    dev.connect().await?;
+    for _ in 0..50 {
+        if dev.is_services_resolved().await.unwrap_or(false) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let qs_svc = Uuid::from_u16(QS_SERVICE_UUID);
+    let slot_end = SLOT_UUID_BASE + u128::from(num_slots);
+    for svc in dev.services().await? {
+        if svc.uuid().await? != qs_svc {
+            continue;
+        }
+        for ch in svc.characteristics().await? {
+            let u = ch.uuid().await?.as_u128();
+            if !(SLOT_UUID_BASE..slot_end).contains(&u) {
+                continue;
+            }
+            if let Ok(val) = ch.read().await
+                && let Some(adv) = decode_receiver_advert(&val)
+                && adv.visible
+                && (adv.psm.is_some() || adv.bt_mac.is_some())
+            {
+                return Ok(Some(adv));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Scans (up to `timeout`) for visible receivers advertising a PSM.
 ///
 /// Returns as soon as it has a usable target: the one whose device name equals
@@ -219,6 +397,9 @@ pub async fn scan_once(
     // a live RSSI is currently on the air; cache ghosts are kept only as a
     // deadline fallback when nothing live shows up.
     let mut ghost: Option<BleTarget> = None;
+    // Live two-tier BLE v2 headers whose full advert must be read over GATT
+    // once discovery stops (connecting mid-scan fails in BlueZ).
+    let mut header_candidates: HashMap<[u8; 4], HeaderCandidate> = HashMap::new();
 
     loop {
         let ev = tokio::select! {
@@ -236,13 +417,35 @@ pub async fn scan_once(
             continue;
         };
         let Some(bytes) = sd.get(&uuid) else { continue };
-        let Some(advert) = decode_receiver_advert(bytes) else {
+        let rssi = dev.rssi().await.ok().flatten();
+        let live = rssi.is_some();
+        let addr_type = dev.address_type().await.unwrap_or(AddressType::LeRandom);
+
+        let advert = if let Some(a) = decode_receiver_advert(bytes) {
+            a
+        } else if let Some(rssi) = rssi
+            && let Some(hdr) = decode_advert_header(bytes)
+        {
+            match cached_header_advert(hdr.hash) {
+                Some(Some(a)) => a,
+                Some(None) => continue,
+                None => {
+                    header_candidates.entry(hdr.hash).or_insert(HeaderCandidate {
+                        addr,
+                        addr_type,
+                        rssi,
+                        hdr,
+                    });
+                    wake = wake.min(Instant::now() + Duration::from_millis(1200));
+                    continue;
+                }
+            }
+        } else {
             continue;
         };
         if !advert.visible {
             continue;
         }
-        let addr_type = dev.address_type().await.unwrap_or(AddressType::LeRandom);
         if let Some(t) = advert.into_target(addr, addr_type) {
             // Skip phones other than the one we're after (name is stable across
             // the LE address rotation; the address is not). Case-insensitive
@@ -250,7 +453,6 @@ pub async fn scan_once(
             if want_name.is_some_and(|w| !t.rdi.name.to_lowercase().contains(&w.to_lowercase())) {
                 continue;
             }
-            let live = dev.rssi().await.ok().flatten().is_some();
             if logged.insert(addr) {
                 info!(
                     "{INNER_NAME}: receiver {} ({}) psm={:?} bt_mac={:?} name {:?}{}",
@@ -273,6 +475,89 @@ pub async fn scan_once(
             // Enough to connect; stop scanning so the CoC connect isn't racing
             // an active discovery (that returns a dead, ENOTCONN socket).
             break;
+        }
+    }
+
+    // Catch devices already in BlueZ's tree whose ServiceData updated in-place
+    // without emitting a fresh DeviceAdded event.
+    if targets.is_empty()
+        && let Ok(addrs) = adapter.device_addresses().await
+    {
+        for addr in addrs {
+            let Ok(dev) = adapter.device(addr) else {
+                continue;
+            };
+            let Some(rssi) = dev.rssi().await.ok().flatten() else {
+                continue;
+            };
+            let Ok(Some(sd)) = dev.service_data().await else {
+                continue;
+            };
+            let Some(bytes) = sd.get(&uuid) else { continue };
+            let addr_type = dev.address_type().await.unwrap_or(AddressType::LeRandom);
+            if let Some(hdr) = decode_advert_header(bytes) {
+                match cached_header_advert(hdr.hash) {
+                    Some(Some(a)) if a.visible => {
+                        if let Some(t) = a.into_target(addr, addr_type)
+                            && want_name.is_none_or(|w| {
+                                t.rdi.name.to_lowercase().contains(&w.to_lowercase())
+                            })
+                        {
+                            targets.insert(addr, t);
+                            break;
+                        }
+                    }
+                    Some(None) => {}
+                    _ => {
+                        header_candidates.entry(hdr.hash).or_insert(HeaderCandidate {
+                            addr,
+                            addr_type,
+                            rssi,
+                            hdr,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // Stop discovery before any GATT slot fetch.
+    drop(events);
+
+    if targets.is_empty() && !header_candidates.is_empty() {
+        wait_discovery_stopped(adapter).await;
+        let mut sorted: Vec<HeaderCandidate> = header_candidates.into_values().collect();
+        sorted.sort_by(|a, b| b.rssi.cmp(&a.rssi));
+        for cand in sorted.into_iter().take(MAX_GATT_PROBES_PER_WINDOW) {
+            let adv = match cached_header_advert(cand.hdr.hash) {
+                Some(cached) => cached,
+                None => match fetch_slot_advert(adapter, cand.addr, &cand.hdr).await {
+                    SlotFetch::Found(a) => {
+                        cache_header_advert(cand.hdr.hash, Some(a.clone()));
+                        Some(a)
+                    }
+                    SlotFetch::Empty => {
+                        cache_header_advert(cand.hdr.hash, None);
+                        None
+                    }
+                    SlotFetch::Failed => None,
+                },
+            };
+            if let Some(a) = adv
+                && a.visible
+                && let Some(t) = a.into_target(cand.addr, cand.addr_type)
+            {
+                if want_name.is_some_and(|w| !t.rdi.name.to_lowercase().contains(&w.to_lowercase()))
+                {
+                    continue;
+                }
+                info!(
+                    "{INNER_NAME}: receiver {} ({}) via GATT slot psm={:?} bt_mac={:?} name {:?}",
+                    cand.addr, cand.addr_type, t.psm, t.bt_mac, t.rdi.name
+                );
+                targets.insert(cand.addr, t);
+                break;
+            }
         }
     }
 
@@ -346,6 +631,7 @@ async fn scan_all(adapter: &Adapter, window: Duration) -> Result<Vec<BleTarget>,
     // Keyed by device name so a phone rotating its random LE address doesn't
     // produce duplicate entries in one scan window.
     let mut targets: HashMap<String, BleTarget> = HashMap::new();
+    let mut header_candidates: HashMap<[u8; 4], HeaderCandidate> = HashMap::new();
 
     loop {
         let notified = DISCOVERY_NOTIFY.notified();
@@ -372,24 +658,123 @@ async fn scan_all(adapter: &Adapter, window: Duration) -> Result<Vec<BleTarget>,
         // Skip BlueZ cache ghosts (no live RSSI): otherwise a phone that left
         // its "Everyone" receive screen keeps reappearing indefinitely, and
         // rotated random addresses produce duplicate cards.
-        if dev.rssi().await.ok().flatten().is_none() {
+        let Some(rssi) = dev.rssi().await.ok().flatten() else {
             continue;
-        }
+        };
         let Ok(Some(sd)) = dev.service_data().await else {
             continue;
         };
         let Some(bytes) = sd.get(&uuid) else { continue };
-        let Some(advert) = decode_receiver_advert(bytes) else {
+        let addr_type = dev.address_type().await.unwrap_or(AddressType::LeRandom);
+
+        let advert = if let Some(a) = decode_receiver_advert(bytes) {
+            a
+        } else if let Some(hdr) = decode_advert_header(bytes) {
+            match cached_header_advert(hdr.hash) {
+                Some(Some(a)) => a,
+                Some(None) => continue,
+                None => {
+                    header_candidates.entry(hdr.hash).or_insert(HeaderCandidate {
+                        addr,
+                        addr_type,
+                        rssi,
+                        hdr,
+                    });
+                    continue;
+                }
+            }
+        } else {
             continue;
         };
         if !advert.visible {
             continue;
         }
-        let addr_type = dev.address_type().await.unwrap_or(AddressType::LeRandom);
         if let Some(t) = advert.into_target(addr, addr_type) {
             targets.insert(t.rdi.name.clone(), t);
         }
     }
+
+    // Also inspect live devices already in BlueZ's tree whose ServiceData
+    // updated in-place without triggering a fresh DeviceAdded event.
+    if !discovery_suppressed()
+        && let Ok(addrs) = adapter.device_addresses().await
+    {
+        for addr in addrs {
+            let Ok(dev) = adapter.device(addr) else {
+                continue;
+            };
+            let Some(rssi) = dev.rssi().await.ok().flatten() else {
+                continue;
+            };
+            let Ok(Some(sd)) = dev.service_data().await else {
+                continue;
+            };
+            let Some(bytes) = sd.get(&uuid) else { continue };
+            let addr_type = dev.address_type().await.unwrap_or(AddressType::LeRandom);
+            if let Some(a) = decode_receiver_advert(bytes)
+                && a.visible
+                && let Some(t) = a.into_target(addr, addr_type)
+            {
+                targets.insert(t.rdi.name.clone(), t);
+            } else if let Some(hdr) = decode_advert_header(bytes) {
+                match cached_header_advert(hdr.hash) {
+                    Some(Some(a)) if a.visible => {
+                        if let Some(t) = a.into_target(addr, addr_type) {
+                            targets.insert(t.rdi.name.clone(), t);
+                        }
+                    }
+                    Some(None) => {}
+                    _ => {
+                        header_candidates.entry(hdr.hash).or_insert(HeaderCandidate {
+                            addr,
+                            addr_type,
+                            rssi,
+                            hdr,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // Stop discovery before connecting over GATT to read advertisement slots.
+    drop(events);
+
+    if !header_candidates.is_empty() && !discovery_suppressed() {
+        wait_discovery_stopped(adapter).await;
+        let mut sorted: Vec<HeaderCandidate> = header_candidates.into_values().collect();
+        sorted.sort_by(|a, b| b.rssi.cmp(&a.rssi));
+        for cand in sorted.into_iter().take(MAX_GATT_PROBES_PER_WINDOW) {
+            if discovery_suppressed() {
+                break;
+            }
+            let adv = match cached_header_advert(cand.hdr.hash) {
+                Some(cached) => cached,
+                None => match fetch_slot_advert(adapter, cand.addr, &cand.hdr).await {
+                    SlotFetch::Found(a) => {
+                        cache_header_advert(cand.hdr.hash, Some(a.clone()));
+                        Some(a)
+                    }
+                    SlotFetch::Empty => {
+                        cache_header_advert(cand.hdr.hash, None);
+                        None
+                    }
+                    SlotFetch::Failed => None,
+                },
+            };
+            if let Some(a) = adv
+                && a.visible
+                && let Some(t) = a.into_target(cand.addr, cand.addr_type)
+            {
+                info!(
+                    "{INNER_NAME}: discovered {} via GATT slot (bt_mac={:?}, psm={:?})",
+                    t.rdi.name, t.bt_mac, t.psm
+                );
+                targets.insert(t.rdi.name.clone(), t);
+            }
+        }
+    }
+
     Ok(targets.into_values().collect())
 }
 
@@ -843,5 +1228,54 @@ mod tests {
         let resp =
             hex::decode("070001001900163514360011090004350c35031901003505190003080900").unwrap();
         assert_eq!(parse_sdp_rfcomm_channel(&resp), Some(9));
+    }
+
+    #[test]
+    fn decodes_base64_advert_header_from_samsung_tablet() {
+        // Real 23-byte unpadded Base64 BLE v2 header broadcast on 0xFEF3 by a
+        // Samsung Galaxy Tab S9 FE in Quick Share receive mode (17 decoded bytes:
+        // ver=2, extended=1, num_slots=5, NearbySharing Bloom filter, hash, PSM=0).
+        let hdr = decode_advert_header(b"VSIAARACCAAjABBknDnTAAA")
+            .expect("should decode Base64 NearbySharing header");
+        assert_eq!(hdr.num_slots, 5);
+        assert_eq!(hdr.hash, [0x64, 0x9c, 0x39, 0xd3]);
+    }
+
+    #[test]
+    fn decodes_raw_binary_advert_header() {
+        // Same 17-byte header in raw binary form (as emitted by open-quickshare).
+        let raw = hex::decode("5522000110020800230010649c39d30000").unwrap();
+        let hdr = decode_advert_header(&raw).expect("should decode raw NearbySharing header");
+        assert_eq!(hdr.num_slots, 5);
+        assert_eq!(hdr.hash, [0x64, 0x9c, 0x39, 0xd3]);
+    }
+
+    #[test]
+    fn ignores_fast_background_advert_as_header() {
+        let fast = hex::decode("4a17235454374a11346d0cfff14c42de8e884b39104ba8f5f08177").unwrap();
+        assert_eq!(decode_advert_header(&fast), None);
+    }
+
+    #[test]
+    fn decodes_samsung_tablet_gatt_slot0_advert() {
+        // Real 104-byte 0xFEF3 GATT slot-0 payload from a Samsung Galaxy Tab S9 FE
+        // (name and BR/EDR MAC anonymized while preserving exact byte layout).
+        let bytes = hex::decode(
+            "48fc9f5e0000003523fc9f5e5454374a24248e2cfb09b8c17ca8bd3adc675274\
+             86100f47616c617879205461622054657374020101aabbccddeeff000041d702\
+             27a017140ce283f7e01e1f057d60e234fec3d876221eed8d461c42468cd2f4f9\
+             2ec554831501ffff",
+        )
+        .unwrap();
+        let adv = decode_receiver_advert(&bytes).expect("should decode GATT slot-0 advert");
+        assert!(adv.visible);
+        assert_eq!(adv.device_type, DeviceType::Tablet);
+        assert_eq!(adv.name.as_deref(), Some("Galaxy Tab Test"));
+        assert_eq!(adv.endpoint_id, *b"TT7J");
+        assert_eq!(adv.psm, None);
+        assert_eq!(
+            adv.bt_mac,
+            Some(Address::new([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]))
+        );
     }
 }

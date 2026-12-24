@@ -18,6 +18,7 @@ const LOCALES: &[(&str, &str)] = &[
     ("lt", include_str!("../../src/i18n/locales/lt.json")),
     ("pl", include_str!("../../src/i18n/locales/pl.json")),
     ("pt-BR", include_str!("../../src/i18n/locales/pt-BR.json")),
+    ("zh-CN", include_str!("../../src/i18n/locales/zh-CN.json")),
 ];
 
 fn messages() -> &'static HashMap<&'static str, HashMap<String, String>> {
@@ -138,7 +139,8 @@ mod tests {
     fn matches_languages() {
         assert_eq!(match_language(&["pt_PT", "de"]), "pt-BR");
         assert_eq!(match_language(&["lt-LT"]), "lt");
-        assert_eq!(match_language(&["ja", "zh"]), "en");
+        assert_eq!(match_language(&["ja", "zh"]), "zh-CN");
+        assert_eq!(match_language(&["zh-CN"]), "zh-CN");
         assert_eq!(match_language::<&str>(&[]), "en");
     }
 }

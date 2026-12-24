@@ -372,6 +372,19 @@ fn build_bloom_filter(elements: &[&[u8]]) -> [u8; BLOOM_FILTER_BYTES] {
     bytes
 }
 
+/// Returns `true` if `bloom` (Nearby's 10-byte service-id Bloom filter) may
+/// contain `"NearbySharing"` — used by `ble_client` to decide whether a
+/// two-tier BLE advertisement header is worth a GATT slot fetch.
+pub(crate) fn bloom_contains_nearby_sharing(bloom: &[u8]) -> bool {
+    if bloom.len() != BLOOM_FILTER_BYTES {
+        return false;
+    }
+    let nbits = BLOOM_FILTER_BYTES * 8;
+    bloom_positions(NEARBY_SERVICE_ID, nbits)
+        .into_iter()
+        .all(|pos| bloom[pos / 8] & (1 << (pos % 8)) != 0)
+}
+
 fn sha256_prefix(data: &[u8], n: usize) -> Vec<u8> {
     Sha256::digest(data)[..n].to_vec()
 }

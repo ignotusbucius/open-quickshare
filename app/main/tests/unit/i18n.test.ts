@@ -8,12 +8,14 @@ describe('i18n', () => {
 	it('lists every language by its own name', () => {
 		expect(languages.en).toBe('English');
 		expect(languages.lt).toBe('Lietuvių');
+		expect(languages['zh-CN']).toBe('简体中文');
 		expect(Object.keys(languages)).toContain('pt-BR');
 	});
 
 	it('matches the exact tag, then the primary language, then English', () => {
 		expect(matchLanguage(['de-AT', 'fr'])).toBe('de');
 		expect(matchLanguage(['pt_PT'])).toBe('pt-BR');
+		expect(matchLanguage(['zh-Hans'])).toBe('zh-CN');
 		expect(matchLanguage(['ja'])).toBe('en');
 	});
 

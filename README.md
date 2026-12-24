@@ -142,11 +142,11 @@ Beyond the transport stack, the desktop app covers the everyday details:
   configurable.
 - **Looks right everywhere** — full dark‑mode support following the system theme, and a
   custom device name so your phone sees something nicer than a hostname.
-- **In your language** — English, German, Spanish, French, Lithuanian, Polish and Brazilian
-  Portuguese, following the system language or picked in Settings. The translations were
-  drafted by machine and are waiting for native speakers: corrections and new languages
-  are one JSON file each in `app/main/src/i18n/locales`. Error details that come from the
-  protocol library are still in English.
+- **In your language** — English, German, Spanish, French, Lithuanian, Polish, Brazilian
+  Portuguese and Simplified Chinese, following the system language or picked in Settings.
+  The translations were drafted by machine and are waiting for native speakers:
+  corrections and new languages are one JSON file each in `app/main/src/i18n/locales`.
+  Error details that come from the protocol library are still in English.
 - **Scriptable** — a small [D‑Bus interface](docs/DBUS_API.md) to read and change the
   visibility, queue files for sending and follow transfers from scripts and desktop widgets.
 

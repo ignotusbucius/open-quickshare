@@ -135,6 +135,14 @@ impl FrontChannelMessage {
         }
     }
 
+    /// The PIN both screens show for a library message's transfer, if any.
+    pub fn lib_pin_code(m: &ChannelMessage) -> Option<String> {
+        match &m.msg {
+            Message::Client(c) => c.metadata.as_ref().and_then(|md| md.pin_code.clone()),
+            Message::Lib { .. } => None,
+        }
+    }
+
     /// The source device name of a library message, if any.
     pub fn lib_source_name(m: &ChannelMessage) -> Option<String> {
         match &m.msg {

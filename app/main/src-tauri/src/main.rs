@@ -311,7 +311,8 @@ fn spawn_receiver_tasks(app_handle: &AppHandle) {
                     {
                         let name = FrontChannelMessage::lib_source_name(&info)
                             .unwrap_or_else(|| i18n::tr(&capp_handle, "unknown_device", &[]));
-                        send_request_notification(name, info.id.clone(), &capp_handle);
+                        let pin = FrontChannelMessage::lib_pin_code(&info);
+                        send_request_notification(name, pin, info.id.clone(), &capp_handle);
                     }
                     #[cfg(target_os = "linux")]
                     if let Some(front) = FrontChannelMessage::from_lib(info.clone()) {

@@ -51,11 +51,21 @@ pub fn notify(app: AppHandle, title: String, body: String) {
         .show();
 }
 
-pub fn send_request_notification(name: String, id: String, app_handle: &AppHandle) {
+pub fn send_request_notification(
+    name: String,
+    pin: Option<String>,
+    id: String,
+    app_handle: &AppHandle,
+) {
     // Is not used in macos, get rid of warning
     let _ = id;
 
-    let body = tr(app_handle, "notif_wants_to_share", &[("name", &name)]);
+    let mut body = tr(app_handle, "notif_wants_to_share", &[("name", &name)]);
+    // The notification can accept on its own, so it has to show what there is
+    // to compare with the other screen.
+    if let Some(pin) = pin {
+        body.push_str(&format!("\nPIN: {pin}"));
+    }
 
     #[cfg(not(target_os = "linux"))]
     let _ = app_handle

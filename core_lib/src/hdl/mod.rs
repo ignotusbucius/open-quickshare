@@ -45,6 +45,15 @@ pub use mdns::*;
 mod outbound;
 pub use outbound::*;
 
+/// An id for a transfer arriving over BLE, which has no address to name it.
+/// Unique, so that answering an old request can't accept a newer one.
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+pub(crate) fn ble_session_id(kind: &str) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    format!("{kind}-{}", NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
 #[allow(dead_code)]
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum TransferState {

@@ -253,7 +253,7 @@ fn pick_ipv4(scope: Option<&[Ipv4Addr]>) -> Option<[u8; 4]> {
     let mut fallback: Option<[u8; 4]> = None;
     for ia in addrs {
         if let std::net::IpAddr::V4(v4) = ia.ip() {
-            if v4.is_loopback() || v4.is_link_local() {
+            if v4.is_loopback() || v4.is_link_local() || is_virtual_interface(&ia.name) {
                 continue;
             }
             if scope.is_some_and(|s| !s.contains(&v4)) {
@@ -266,6 +266,23 @@ fn pick_ipv4(scope: Option<&[Ipv4Addr]>) -> Option<[u8; 4]> {
         }
     }
     fallback
+}
+
+/// Container bridges and VPN tunnels: a phone nearby can't reach us there, and
+/// offering such an address costs a connection timeout before the next attempt.
+fn is_virtual_interface(name: &str) -> bool {
+    const PREFIXES: [&str; 9] = [
+        "docker",
+        "br-",
+        "veth",
+        "virbr",
+        "podman",
+        "lxc",
+        "tailscale",
+        "tun",
+        "wg",
+    ];
+    PREFIXES.iter().any(|p| name.starts_with(p))
 }
 
 /// Whether `remote` falls inside the subnet of any of our non-loopback IPv4
@@ -407,5 +424,26 @@ mod tests {
         assert!(p256_public_key(&[0xffu8; 33], &[1u8; 32]).is_err());
         // Empty input must not panic.
         assert!(p256_public_key(&[], &[]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod interface_tests {
+    use super::is_virtual_interface;
+
+    #[test]
+    fn only_container_and_vpn_interfaces_are_skipped() {
+        for name in [
+            "docker0",
+            "br-1a2b3c4d5e6f",
+            "vethab12",
+            "tailscale0",
+            "wg0",
+        ] {
+            assert!(is_virtual_interface(name), "{name}");
+        }
+        for name in ["wlp0s20f3", "enp0s31f6", "eth0", "br0", "en0"] {
+            assert!(!is_virtual_interface(name), "{name}");
+        }
     }
 }

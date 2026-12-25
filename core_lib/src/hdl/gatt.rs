@@ -423,7 +423,7 @@ async fn weave_session_inner(
     tokio::spawn(async move {
         let mut ir = InboundRequest::new(
             crate::hdl::MigratableStream::Ble(inbound_side),
-            "ble-weave".to_string(),
+            crate::hdl::ble_session_id("ble-weave"),
             isender,
         );
         ir.set_bwu_tcp_port(tcp_port);
@@ -434,6 +434,7 @@ async fn weave_session_inner(
             if let Err(e) = ir.handle().await {
                 if !matches!(e.downcast_ref(), Some(AppError::NotAnError)) {
                     debug!("{INNER_NAME}: weave inbound ended: {e}");
+                    ir.report_connection_lost().await;
                 }
                 break;
             }

@@ -196,6 +196,12 @@ async fn read_frame_resumable<S: AsyncRead + Unpin>(
     }
 }
 
+/// A sender that leaves the network never closes the connection, so silence is
+/// the only sign. Phones send a keep-alive every 5 s even with nothing to say.
+/// A frame that broke off halfway counts as a sign of life once, so giving up
+/// takes up to twice this.
+const PEER_SILENCE_LIMIT: Duration = Duration::from_secs(20);
+
 #[derive(Debug)]
 pub struct InboundRequest<S = TcpStream> {
     socket: S,
@@ -237,6 +243,8 @@ pub struct InboundRequest<S = TcpStream> {
     /// throttle UI updates (~20 Hz) instead of broadcasting + sleeping on
     /// every 64 KiB chunk.
     last_progress_emit: Option<tokio::time::Instant>,
+    /// How long the sender may stay silent mid-transfer (`PEER_SILENCE_LIMIT`).
+    silence_limit: Duration,
     /// Keeps a hotspot we host for the upgrade alive for the length of the
     /// transfer; torn down (and Wi-Fi restored) on drop.
     #[cfg(all(feature = "experimental", target_os = "linux"))]
@@ -274,6 +282,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
             bwu_try_hotspot: false,
             local_endpoint_id: None,
             plaintext_channel: false,
+            silence_limit: PEER_SILENCE_LIMIT,
             last_progress_emit: None,
             #[cfg(all(feature = "experimental", target_os = "linux"))]
             hotspot_guard: None,
@@ -447,13 +456,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
     /// OfflineFrame (advancing client_seq). Used to drain the BLE channel during a
     /// bandwidth upgrade without dispatching to the payload state machine.
     async fn read_encrypted_offline_frame(&mut self) -> Result<OfflineFrame, anyhow::Error> {
-        let data = self.read_frame().await?;
-        if data.is_empty() {
-            return Err(anyhow!("bad frame length 0"));
-        }
-        if self.plaintext_channel {
-            return Ok(OfflineFrame::decode(&*data)?);
-        }
+        let data = loop {
+            let data = self.read_frame().await?;
+            if data.is_empty() {
+                return Err(anyhow!("bad frame length 0"));
+            }
+            if self.plaintext_channel {
+                return Ok(OfflineFrame::decode(&*data)?);
+            }
+            if !is_plaintext_keepalive(&data) {
+                break data;
+            }
+            debug!("ignoring a plaintext keep-alive on the encrypted channel");
+        };
 
         let smsg = SecureMessage::decode(&*data)?;
         let mut hmac = HmacSha256::new_from_slice(self.state.recv_hmac_key.as_ref().unwrap())?;
@@ -480,7 +495,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
     }
 
     pub async fn handle(&mut self) -> Result<(), anyhow::Error> {
+        let receiving = self.state.state == TransferState::ReceivingFiles;
+        let buffered = self.rx_buf.len();
         tokio::select! {
+            _ = tokio::time::sleep(self.silence_limit), if receiving => {
+                // A big frame over slow Bluetooth takes a while; only give up
+                // if not a single byte of it came in.
+                if self.rx_buf.len() == buffered {
+                    return Err(anyhow!("nothing from the sender for {:?}", self.silence_limit));
+                }
+            }
             i = self.receiver.recv() => {
                 match i {
                     Ok(channel_msg) => {
@@ -492,6 +516,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
                             debug!("inbound: got: {:?}", channel_msg);
                             match action {
                                 TransferAction::ConsentAccept => {
+                                    // The window and the notification both offer
+                                    // Accept; a second one would truncate the
+                                    // files already being written.
+                                    if self.state.state != TransferState::WaitingForUserConsent {
+                                        debug!("ignoring Accept in {:?}", self.state.state);
+                                        return Ok(());
+                                    }
                                     self.accept_transfer().await?;
                                 },
                                 TransferAction::ConsentDecline => {
@@ -532,6 +563,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
         }
 
         Ok(())
+    }
+
+    /// Tell the user that a transfer they were shown is gone. Without this a BLE
+    /// session that drops keeps its Accept button, or its progress bar, forever.
+    #[cfg(all(feature = "experimental", target_os = "linux"))]
+    pub async fn report_connection_lost(&mut self) {
+        if matches!(
+            self.state.state,
+            TransferState::WaitingForUserConsent | TransferState::ReceivingFiles
+        ) {
+            self.update_state(|e| e.state = TransferState::Disconnected, true)
+                .await;
+        }
     }
 
     pub async fn _handle(&mut self, frame_data: Vec<u8>) -> Result<(), anyhow::Error> {
@@ -604,6 +648,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
                 if self.plaintext_channel {
                     let offline = OfflineFrame::decode(&*frame_data)?;
                     self.process_offline_frame(offline).await?;
+                } else if is_plaintext_keepalive(&frame_data) {
+                    debug!("ignoring a plaintext keep-alive on the encrypted channel");
                 } else {
                     debug!("Handling SecureMessage frame");
                     let smsg = SecureMessage::decode(&*frame_data)?;
@@ -1221,6 +1267,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
                         )
                     }
                 }
+            }
+            location_nearby_connections::v1_frame::FrameType::Disconnection => {
+                return Err(anyhow!("the sender disconnected"));
             }
             location_nearby_connections::v1_frame::FrameType::KeepAlive => {
                 trace!("Sending keepalive");
@@ -1978,6 +2027,22 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
     }
 }
 
+impl<S> Drop for InboundRequest<S> {
+    /// A transfer that was cut short leaves no half-written files behind: they
+    /// carry the real name and look like the finished thing.
+    fn drop(&mut self) {
+        for info in self.state.transferred_files.values() {
+            // `file` is only set once we have created it ourselves.
+            if info.file.is_some() && info.bytes_transferred < info.total_size {
+                debug!("removing incomplete file {:?}", info.file_url);
+                if let Err(e) = std::fs::remove_file(&info.file_url) {
+                    warn!("couldn't remove {:?}: {e}", info.file_url);
+                }
+            }
+        }
+    }
+}
+
 #[cfg(all(feature = "experimental", target_os = "linux"))]
 impl InboundRequest<crate::hdl::MigratableStream> {
     /// Fully drain the prior (BLE) channel after the peer has connected on the
@@ -2064,6 +2129,24 @@ impl InboundRequest<crate::hdl::MigratableStream> {
     /// unencrypted `DISCONNECTION` frame and give it a brief moment to flush
     /// through the weave bridge before dropping the BLE side.
     async fn close_prior_channel(&mut self) {
+        // The phone says goodbye first, once it has handled our SAFE_TO_CLOSE.
+        // Ours must not get there earlier: the phone would still expect an
+        // encrypted frame, discard it, and hold the new channel back for 10 s
+        // waiting for another one.
+        let wait_for_goodbye = async {
+            while let Ok(data) = self.read_frame().await {
+                if is_plaintext_disconnection(&data) {
+                    return true;
+                }
+            }
+            false
+        };
+        match tokio::time::timeout(Duration::from_millis(500), wait_for_goodbye).await {
+            Ok(true) => debug!("BWU: phone closed the prior channel"),
+            Ok(false) => debug!("BWU: prior channel ended without a DISCONNECTION"),
+            Err(_) => debug!("BWU: no DISCONNECTION from the phone in time"),
+        }
+
         let disc = OfflineFrame {
             version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
             v1: Some(location_nearby_connections::V1Frame {
@@ -2138,7 +2221,7 @@ impl InboundRequest<crate::hdl::MigratableStream> {
             Some(_) => std::net::Ipv4Addr::from(ip),
             None => std::net::Ipv4Addr::UNSPECIFIED,
         };
-        let listener = tokio::net::TcpListener::bind((bind_ip, 0)).await?;
+        let listener = bind_upgrade_listener(bind_ip, crate::hdl::HOTSPOT_TCP_PORT).await?;
         let port = listener.local_addr()?.port();
 
         // Offer WIFI_LAN over the encrypted BLE channel.
@@ -2164,7 +2247,13 @@ impl InboundRequest<crate::hdl::MigratableStream> {
                     }
                 },
                 frame = self.read_encrypted_offline_frame() => {
-                    let offline = frame?;
+                    let offline = match frame {
+                        Ok(f) => f,
+                        Err(e) => {
+                            self.bwu_failure_fallback();
+                            return Err(e);
+                        }
+                    };
                     let is_upgrade_failure = offline
                         .v1
                         .as_ref()
@@ -2514,7 +2603,14 @@ impl InboundRequest<crate::hdl::MigratableStream> {
                     }
                 },
                 frame = self.read_encrypted_offline_frame() => {
-                    let offline = frame?;
+                    let offline = match frame {
+                        Ok(f) => f,
+                        Err(e) => {
+                            self.bwu_try_hotspot = crate::utils::listen_ipv4().is_none();
+                            self.schedule_bwu_retry();
+                            return Err(e);
+                        }
+                    };
                     let is_upgrade_failure = offline
                         .v1
                         .as_ref()
@@ -2568,6 +2664,195 @@ impl InboundRequest<crate::hdl::MigratableStream> {
         // receiver's traffic before resuming the payload.
         let _ = self.send_keepalive(false).await;
         Ok(())
+    }
+}
+
+/// Listen for the peer's Wi-Fi upgrade connection on a well-known port, so one
+/// firewall rule covers it. Falls back to any free port when it is taken (e.g.
+/// by a second transfer).
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+async fn bind_upgrade_listener(
+    ip: std::net::Ipv4Addr,
+    port: u16,
+) -> std::io::Result<tokio::net::TcpListener> {
+    match tokio::net::TcpListener::bind((ip, port)).await {
+        Ok(l) => Ok(l),
+        Err(e) => {
+            warn!("BWU: port {port} is unavailable ({e}); using a random one");
+            tokio::net::TcpListener::bind((ip, 0)).await
+        }
+    }
+}
+
+/// A keep-alive the phone sent before switching to encryption may only be read
+/// after we switched. It carries nothing, so it is safe to drop. Any other
+/// plaintext frame stays an error.
+fn is_plaintext_keepalive(data: &[u8]) -> bool {
+    plaintext_frame_type(data) == Some(location_nearby_connections::v1_frame::FrameType::KeepAlive)
+}
+
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+fn is_plaintext_disconnection(data: &[u8]) -> bool {
+    plaintext_frame_type(data)
+        == Some(location_nearby_connections::v1_frame::FrameType::Disconnection)
+}
+
+/// The type of an unencrypted `OfflineFrame`, `None` for a `SecureMessage`: that
+/// one can't parse as an `OfflineFrame`, whose first field is a varint while its
+/// own is length-delimited.
+fn plaintext_frame_type(data: &[u8]) -> Option<location_nearby_connections::v1_frame::FrameType> {
+    OfflineFrame::decode(data).ok()?.v1.map(|v| v.r#type())
+}
+
+#[cfg(test)]
+mod upgrade_tests {
+    use super::*;
+
+    fn frame(t: location_nearby_connections::v1_frame::FrameType) -> Vec<u8> {
+        OfflineFrame {
+            version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
+            v1: Some(location_nearby_connections::V1Frame {
+                r#type: Some(t.into()),
+                ..Default::default()
+            }),
+        }
+        .encode_to_vec()
+    }
+
+    #[test]
+    fn only_plaintext_keepalives_are_dropped() {
+        use location_nearby_connections::v1_frame::FrameType;
+        let keepalive = frame(FrameType::KeepAlive);
+        // The error seen on the wire: a plaintext frame read as a SecureMessage.
+        assert!(SecureMessage::decode(&*keepalive).is_err());
+        assert!(is_plaintext_keepalive(&keepalive));
+        assert!(!is_plaintext_keepalive(&frame(FrameType::PayloadTransfer)));
+        assert!(!is_plaintext_keepalive(&frame(FrameType::Disconnection)));
+        let secure = SecureMessage {
+            header_and_body: keepalive,
+            signature: vec![0; 32],
+        };
+        assert!(!is_plaintext_keepalive(&secure.encode_to_vec()));
+        #[cfg(all(feature = "experimental", target_os = "linux"))]
+        assert!(is_plaintext_disconnection(&frame(FrameType::Disconnection)));
+    }
+
+    #[cfg(all(feature = "experimental", target_os = "linux"))]
+    #[tokio::test]
+    async fn a_taken_upgrade_port_falls_back_to_a_free_one() {
+        let ip = std::net::Ipv4Addr::LOCALHOST;
+        let first = tokio::net::TcpListener::bind((ip, 0)).await.unwrap();
+        let taken = first.local_addr().unwrap().port();
+        let second = bind_upgrade_listener(ip, taken).await.unwrap();
+        assert_ne!(second.local_addr().unwrap().port(), taken);
+        drop(first);
+        let third = bind_upgrade_listener(ip, taken).await.unwrap();
+        assert_eq!(third.local_addr().unwrap().port(), taken);
+    }
+}
+
+#[cfg(test)]
+mod interrupted_tests {
+    use super::*;
+
+    /// A transfer of a 10-byte file with 4 bytes already written.
+    fn half_received(
+        name: &str,
+    ) -> (
+        InboundRequest<tokio::io::DuplexStream>,
+        tokio::io::DuplexStream,
+        Sender<ChannelMessage>,
+        PathBuf,
+    ) {
+        let path = std::env::temp_dir().join(format!("oqs-{}-{name}", std::process::id()));
+        std::fs::write(&path, b"half").unwrap();
+        let (ours, theirs) = tokio::io::duplex(1024);
+        let (sender, _) = tokio::sync::broadcast::channel(16);
+        let mut request = InboundRequest::new(ours, "test-1".into(), sender.clone());
+        request.state.state = TransferState::ReceivingFiles;
+        request.state.transferred_files.insert(
+            7,
+            InternalFileInfo {
+                payload_id: 7,
+                file_url: path.clone(),
+                bytes_transferred: 4,
+                total_size: 10,
+                file: Some(File::options().write(true).open(&path).unwrap()),
+            },
+        );
+        (request, theirs, sender, path)
+    }
+
+    #[tokio::test]
+    async fn a_second_accept_does_not_truncate_the_file() {
+        let (mut request, _peer, sender, path) = half_received("accept");
+        sender
+            .send(ChannelMessage {
+                id: "test-1".into(),
+                msg: channel::Message::Lib {
+                    action: TransferAction::ConsentAccept,
+                },
+            })
+            .unwrap();
+        request.handle().await.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"half");
+    }
+
+    #[tokio::test]
+    async fn only_incomplete_files_are_removed() {
+        let (request, _peer, _sender, path) = half_received("cut");
+        drop(request);
+        assert!(!path.exists());
+
+        let (mut request, _peer, _sender, path) = half_received("done");
+        let info = request.state.transferred_files.get_mut(&7).unwrap();
+        info.bytes_transferred = info.total_size;
+        drop(request);
+        assert!(path.exists());
+        std::fs::remove_file(path).unwrap();
+
+        // Never accepted: whatever is at that path isn't ours.
+        let (mut request, _peer, _sender, path) = half_received("unaccepted");
+        let info = request.state.transferred_files.get_mut(&7).unwrap();
+        info.file = None;
+        drop(request);
+        assert!(path.exists());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_silent_sender_is_given_up_on_but_a_slow_one_is_not() {
+        use tokio::io::AsyncWriteExt;
+        let (mut request, mut peer, _sender, _path) = half_received("silent");
+        request.silence_limit = Duration::from_millis(50);
+        // Part of a frame arrives within the limit: slow, not gone.
+        peer.write_all(&[0, 0, 1, 0, 42]).await.unwrap();
+        request.handle().await.unwrap();
+        // Then nothing at all.
+        assert!(request.handle().await.is_err());
+
+        // Waiting for the user is not the sender's silence.
+        request.state.state = TransferState::WaitingForUserConsent;
+        let waited = tokio::time::timeout(Duration::from_millis(200), request.handle()).await;
+        assert!(waited.is_err());
+    }
+
+    #[cfg(all(feature = "experimental", target_os = "linux"))]
+    #[tokio::test]
+    async fn a_lost_connection_is_reported_once_and_only_if_unfinished() {
+        let (mut request, _peer, sender, _path) = half_received("lost");
+        let mut ui = sender.subscribe();
+        request.report_connection_lost().await;
+        request.report_connection_lost().await;
+        let channel::Message::Client(c) = ui.try_recv().unwrap().msg else {
+            panic!("not a client message");
+        };
+        assert_eq!(c.state, Some(TransferState::Disconnected));
+        assert!(ui.try_recv().is_err());
+
+        request.state.state = TransferState::Finished;
+        request.report_connection_lost().await;
+        assert!(ui.try_recv().is_err());
     }
 }
 

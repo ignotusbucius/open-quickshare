@@ -447,13 +447,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
     /// OfflineFrame (advancing client_seq). Used to drain the BLE channel during a
     /// bandwidth upgrade without dispatching to the payload state machine.
     async fn read_encrypted_offline_frame(&mut self) -> Result<OfflineFrame, anyhow::Error> {
-        let data = self.read_frame().await?;
-        if data.is_empty() {
-            return Err(anyhow!("bad frame length 0"));
-        }
-        if self.plaintext_channel {
-            return Ok(OfflineFrame::decode(&*data)?);
-        }
+        let data = loop {
+            let data = self.read_frame().await?;
+            if data.is_empty() {
+                return Err(anyhow!("bad frame length 0"));
+            }
+            if self.plaintext_channel {
+                return Ok(OfflineFrame::decode(&*data)?);
+            }
+            if !is_plaintext_keepalive(&data) {
+                break data;
+            }
+            debug!("ignoring a plaintext keep-alive on the encrypted channel");
+        };
 
         let smsg = SecureMessage::decode(&*data)?;
         let mut hmac = HmacSha256::new_from_slice(self.state.recv_hmac_key.as_ref().unwrap())?;
@@ -604,6 +610,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
                 if self.plaintext_channel {
                     let offline = OfflineFrame::decode(&*frame_data)?;
                     self.process_offline_frame(offline).await?;
+                } else if is_plaintext_keepalive(&frame_data) {
+                    debug!("ignoring a plaintext keep-alive on the encrypted channel");
                 } else {
                     debug!("Handling SecureMessage frame");
                     let smsg = SecureMessage::decode(&*frame_data)?;
@@ -2064,6 +2072,24 @@ impl InboundRequest<crate::hdl::MigratableStream> {
     /// unencrypted `DISCONNECTION` frame and give it a brief moment to flush
     /// through the weave bridge before dropping the BLE side.
     async fn close_prior_channel(&mut self) {
+        // The phone says goodbye first, once it has handled our SAFE_TO_CLOSE.
+        // Ours must not get there earlier: the phone would still expect an
+        // encrypted frame, discard it, and hold the new channel back for 10 s
+        // waiting for another one.
+        let wait_for_goodbye = async {
+            while let Ok(data) = self.read_frame().await {
+                if is_plaintext_disconnection(&data) {
+                    return true;
+                }
+            }
+            false
+        };
+        match tokio::time::timeout(Duration::from_millis(500), wait_for_goodbye).await {
+            Ok(true) => debug!("BWU: phone closed the prior channel"),
+            Ok(false) => debug!("BWU: prior channel ended without a DISCONNECTION"),
+            Err(_) => debug!("BWU: no DISCONNECTION from the phone in time"),
+        }
+
         let disc = OfflineFrame {
             version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
             v1: Some(location_nearby_connections::V1Frame {
@@ -2138,7 +2164,7 @@ impl InboundRequest<crate::hdl::MigratableStream> {
             Some(_) => std::net::Ipv4Addr::from(ip),
             None => std::net::Ipv4Addr::UNSPECIFIED,
         };
-        let listener = tokio::net::TcpListener::bind((bind_ip, 0)).await?;
+        let listener = bind_upgrade_listener(bind_ip, crate::hdl::HOTSPOT_TCP_PORT).await?;
         let port = listener.local_addr()?.port();
 
         // Offer WIFI_LAN over the encrypted BLE channel.
@@ -2164,7 +2190,13 @@ impl InboundRequest<crate::hdl::MigratableStream> {
                     }
                 },
                 frame = self.read_encrypted_offline_frame() => {
-                    let offline = frame?;
+                    let offline = match frame {
+                        Ok(f) => f,
+                        Err(e) => {
+                            self.bwu_failure_fallback();
+                            return Err(e);
+                        }
+                    };
                     let is_upgrade_failure = offline
                         .v1
                         .as_ref()
@@ -2514,7 +2546,14 @@ impl InboundRequest<crate::hdl::MigratableStream> {
                     }
                 },
                 frame = self.read_encrypted_offline_frame() => {
-                    let offline = frame?;
+                    let offline = match frame {
+                        Ok(f) => f,
+                        Err(e) => {
+                            self.bwu_try_hotspot = crate::utils::listen_ipv4().is_none();
+                            self.schedule_bwu_retry();
+                            return Err(e);
+                        }
+                    };
                     let is_upgrade_failure = offline
                         .v1
                         .as_ref()
@@ -2568,6 +2607,90 @@ impl InboundRequest<crate::hdl::MigratableStream> {
         // receiver's traffic before resuming the payload.
         let _ = self.send_keepalive(false).await;
         Ok(())
+    }
+}
+
+/// Listen for the peer's Wi-Fi upgrade connection on a well-known port, so one
+/// firewall rule covers it. Falls back to any free port when it is taken (e.g.
+/// by a second transfer).
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+async fn bind_upgrade_listener(
+    ip: std::net::Ipv4Addr,
+    port: u16,
+) -> std::io::Result<tokio::net::TcpListener> {
+    match tokio::net::TcpListener::bind((ip, port)).await {
+        Ok(l) => Ok(l),
+        Err(e) => {
+            warn!("BWU: port {port} is unavailable ({e}); using a random one");
+            tokio::net::TcpListener::bind((ip, 0)).await
+        }
+    }
+}
+
+/// A keep-alive the phone sent before switching to encryption may only be read
+/// after we switched. It carries nothing, so it is safe to drop. Any other
+/// plaintext frame stays an error.
+fn is_plaintext_keepalive(data: &[u8]) -> bool {
+    plaintext_frame_type(data) == Some(location_nearby_connections::v1_frame::FrameType::KeepAlive)
+}
+
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+fn is_plaintext_disconnection(data: &[u8]) -> bool {
+    plaintext_frame_type(data)
+        == Some(location_nearby_connections::v1_frame::FrameType::Disconnection)
+}
+
+/// The type of an unencrypted `OfflineFrame`, `None` for a `SecureMessage`: that
+/// one can't parse as an `OfflineFrame`, whose first field is a varint while its
+/// own is length-delimited.
+fn plaintext_frame_type(data: &[u8]) -> Option<location_nearby_connections::v1_frame::FrameType> {
+    OfflineFrame::decode(data).ok()?.v1.map(|v| v.r#type())
+}
+
+#[cfg(test)]
+mod upgrade_tests {
+    use super::*;
+
+    fn frame(t: location_nearby_connections::v1_frame::FrameType) -> Vec<u8> {
+        OfflineFrame {
+            version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
+            v1: Some(location_nearby_connections::V1Frame {
+                r#type: Some(t.into()),
+                ..Default::default()
+            }),
+        }
+        .encode_to_vec()
+    }
+
+    #[test]
+    fn only_plaintext_keepalives_are_dropped() {
+        use location_nearby_connections::v1_frame::FrameType;
+        let keepalive = frame(FrameType::KeepAlive);
+        // The error seen on the wire: a plaintext frame read as a SecureMessage.
+        assert!(SecureMessage::decode(&*keepalive).is_err());
+        assert!(is_plaintext_keepalive(&keepalive));
+        assert!(!is_plaintext_keepalive(&frame(FrameType::PayloadTransfer)));
+        assert!(!is_plaintext_keepalive(&frame(FrameType::Disconnection)));
+        let secure = SecureMessage {
+            header_and_body: keepalive,
+            signature: vec![0; 32],
+        };
+        assert!(!is_plaintext_keepalive(&secure.encode_to_vec()));
+        #[cfg(all(feature = "experimental", target_os = "linux"))]
+        assert!(is_plaintext_disconnection(&frame(FrameType::Disconnection)));
+    }
+
+    #[cfg(all(feature = "experimental", target_os = "linux"))]
+    #[tokio::test]
+    async fn a_taken_upgrade_port_falls_back_to_a_free_one() {
+        let ip = std::net::Ipv4Addr::LOCALHOST;
+        let first = tokio::net::TcpListener::bind((ip, 0)).await.unwrap();
+        let taken = first.local_addr().unwrap().port();
+        let second = bind_upgrade_listener(ip, taken).await.unwrap();
+        assert_ne!(second.local_addr().unwrap().port(), taken);
+        drop(first);
+        let third = bind_upgrade_listener(ip, taken).await.unwrap();
+        assert_eq!(third.local_addr().unwrap().port(), taken);
     }
 }
 

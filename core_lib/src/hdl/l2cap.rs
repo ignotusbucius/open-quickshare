@@ -570,7 +570,7 @@ async fn run_inbound(
     tcp_port: u16,
     local_eid: Option<[u8; 4]>,
 ) {
-    let mut ir = InboundRequest::new(socket, "ble-l2cap".to_string(), sender);
+    let mut ir = InboundRequest::new(socket, crate::hdl::ble_session_id("ble-l2cap"), sender);
     ir.set_bwu_tcp_port(tcp_port);
     if let Some(eid) = local_eid {
         ir.set_local_endpoint_id(eid);
@@ -579,6 +579,7 @@ async fn run_inbound(
         if let Err(e) = ir.handle().await {
             if !matches!(e.downcast_ref(), Some(AppError::NotAnError)) {
                 debug!("{INNER_NAME}: inbound ended: {e}");
+                ir.report_connection_lost().await;
             }
             break;
         }

@@ -2072,6 +2072,24 @@ impl InboundRequest<crate::hdl::MigratableStream> {
     /// unencrypted `DISCONNECTION` frame and give it a brief moment to flush
     /// through the weave bridge before dropping the BLE side.
     async fn close_prior_channel(&mut self) {
+        // The phone says goodbye first, once it has handled our SAFE_TO_CLOSE.
+        // Ours must not get there earlier: the phone would still expect an
+        // encrypted frame, discard it, and hold the new channel back for 10 s
+        // waiting for another one.
+        let wait_for_goodbye = async {
+            while let Ok(data) = self.read_frame().await {
+                if is_plaintext_disconnection(&data) {
+                    return true;
+                }
+            }
+            false
+        };
+        match tokio::time::timeout(Duration::from_millis(500), wait_for_goodbye).await {
+            Ok(true) => debug!("BWU: phone closed the prior channel"),
+            Ok(false) => debug!("BWU: prior channel ended without a DISCONNECTION"),
+            Err(_) => debug!("BWU: no DISCONNECTION from the phone in time"),
+        }
+
         let disc = OfflineFrame {
             version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
             v1: Some(location_nearby_connections::V1Frame {
@@ -2613,13 +2631,20 @@ async fn bind_upgrade_listener(
 /// after we switched. It carries nothing, so it is safe to drop. Any other
 /// plaintext frame stays an error.
 fn is_plaintext_keepalive(data: &[u8]) -> bool {
-    use location_nearby_connections::v1_frame::FrameType;
-    // SecureMessage can't parse as this: its first field is length-delimited,
-    // OfflineFrame's is a varint.
-    OfflineFrame::decode(data)
-        .ok()
-        .and_then(|f| f.v1)
-        .is_some_and(|v| v.r#type() == FrameType::KeepAlive)
+    plaintext_frame_type(data) == Some(location_nearby_connections::v1_frame::FrameType::KeepAlive)
+}
+
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+fn is_plaintext_disconnection(data: &[u8]) -> bool {
+    plaintext_frame_type(data)
+        == Some(location_nearby_connections::v1_frame::FrameType::Disconnection)
+}
+
+/// The type of an unencrypted `OfflineFrame`, `None` for a `SecureMessage`: that
+/// one can't parse as an `OfflineFrame`, whose first field is a varint while its
+/// own is length-delimited.
+fn plaintext_frame_type(data: &[u8]) -> Option<location_nearby_connections::v1_frame::FrameType> {
+    OfflineFrame::decode(data).ok()?.v1.map(|v| v.r#type())
 }
 
 #[cfg(test)]
@@ -2651,6 +2676,8 @@ mod upgrade_tests {
             signature: vec![0; 32],
         };
         assert!(!is_plaintext_keepalive(&secure.encode_to_vec()));
+        #[cfg(all(feature = "experimental", target_os = "linux"))]
+        assert!(is_plaintext_disconnection(&frame(FrameType::Disconnection)));
     }
 
     #[cfg(all(feature = "experimental", target_os = "linux"))]

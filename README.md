@@ -329,7 +329,10 @@ accept promptly.
 
 For same‑network transfers you can pin the app's port in
 `~/.local/share/io.github.ignotusbucius.openquickshare/.settings.json` (`"port": 12345`)
-and allow it. For hosted‑hotspot receiving, see the firewalld rule under Requirements.
+and allow it. A transfer that starts over Bluetooth moves to Wi‑Fi on TCP port 61812, so
+allow that one too (with ufw: `sudo ufw allow from 192.168.0.0/16 to any port 61812 proto tcp`,
+adjusted to your network). For hosted‑hotspot receiving, see the firewalld rule under
+Requirements.
 
 ### Can I keep it off my VPN / VM / container interfaces?
 

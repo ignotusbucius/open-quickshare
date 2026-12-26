@@ -130,6 +130,9 @@ async fn run() -> Result<(), anyhow::Error> {
             // Initialize default values for the store
             init_default(app.app_handle());
 
+            #[cfg(target_os = "linux")]
+            fix_wayland_titlebar(app.app_handle());
+
             // "Send via Quick Share" in file managers, kept pointed at this
             // binary/AppImage; and files passed to this launch via --send.
             app.manage(integration::PendingSend::default());
@@ -261,20 +264,16 @@ async fn run() -> Result<(), anyhow::Error> {
         .run(|app_handle, event| match event {
             tauri::RunEvent::Ready { .. } => {
                 trace!("RunEvent::Ready");
-                // Launched from the file manager with files to send: show
-                // the window even if "start minimized" is on.
+                // Launched from the file manager with files to send: `queue_send`
+                // already opened the window even if "start minimized" is on.
                 let sending = app_handle
                     .try_state::<integration::PendingSend>()
                     .is_some_and(|p| p.0.lock().unwrap().is_some());
                 if get_startminimized(app_handle) && !sending {
-                    #[cfg(not(target_os = "macos"))]
-                    app_handle
-                        .get_webview_window("main")
-                        .unwrap()
-                        .hide()
-                        .unwrap();
                     #[cfg(target_os = "macos")]
-                    app_handle.hide().unwrap();
+                    let _ = app_handle.hide();
+                } else if !sending {
+                    open_main_window(app_handle);
                 }
             }
             tauri::RunEvent::ExitRequested { code, .. } => {
@@ -426,14 +425,65 @@ fn rs2js_endpointinfo(message: EndpointInfo, manager: &AppHandle) {
     manager.emit("rs2js_endpointinfo", &message).unwrap();
 }
 
-fn open_main_window(app_handle: &AppHandle) {
-    if let Some(webview_window) = app_handle.get_webview_window("main") {
+/// tao 0.31 wraps the Wayland HeaderBar in a GtkEventBox with above_child=true,
+/// which puts an input-only window over the titlebar buttons and eats hover and
+/// clicks until a resize/maximize forces a relayout. Flip it off at setup.
+#[cfg(target_os = "linux")]
+fn fix_wayland_titlebar(app_handle: &AppHandle) {
+    use gtk::prelude::{Cast, EventBoxExt, GtkWindowExt};
+
+    if let Some(window) = app_handle.get_webview_window("main") {
+        if let Ok(gtk_window) = window.gtk_window() {
+            if let Some(titlebar) = gtk_window.titlebar() {
+                if let Ok(event_box) = titlebar.downcast::<gtk::EventBox>() {
+                    debug!("fix_wayland_titlebar: setting EventBox above_child=false");
+                    event_box.set_above_child(false);
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn open_main_window(app_handle: &AppHandle) {
+    let handle = app_handle.clone();
+    if let Err(e) = app_handle.run_on_main_thread(move || {
+        let Some(webview_window) = handle.get_webview_window("main") else {
+            warn!("open_main_window: no main window found");
+            return;
+        };
+
+        #[cfg(target_os = "linux")]
+        {
+            use gtk::gdk::prelude::DisplayExtManual;
+            use gtk::prelude::{GtkWindowExt, WidgetExt};
+
+            if let Ok(gtk_window) = webview_window.gtk_window() {
+                // Tauri's `show()` queues an async tao request, so calling
+                // `set_focus()` right after sees `get_visible() == false` and
+                // gets dropped. On Wayland `deiconify()` is also a no-op, so
+                // hiding an already-visible inactive (minimized) window before
+                // showing it again lets KWin/Wayland bring it back cleanly.
+                let is_wayland = gtk_window.display().backend().is_wayland();
+                if is_wayland && gtk_window.is_visible() && !gtk_window.is_active() {
+                    trace!("open_main_window: wayland hide before remap");
+                    gtk_window.hide();
+                }
+                trace!("open_main_window: gtk deiconify/show_all/present/queue_resize");
+                gtk_window.deiconify();
+                gtk_window.show_all();
+                gtk_window.present();
+                gtk_window.queue_resize();
+                return;
+            }
+        }
+
+        trace!("open_main_window: unminimize/show/set_focus");
+        let _ = webview_window.unminimize();
         let _ = webview_window.show();
         let _ = webview_window.set_focus();
-        return;
+    }) {
+        warn!("open_main_window: run_on_main_thread failed: {e}");
     }
-
-    warn!("open_main_window: no main window found");
 }
 
 fn kill_app(app_handle: &AppHandle) {

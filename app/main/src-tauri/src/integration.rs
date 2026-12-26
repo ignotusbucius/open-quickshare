@@ -61,11 +61,7 @@ pub fn queue_send(app: &AppHandle, files: Vec<String>) {
             .extend(files);
     }
     let _ = app.emit("rs2js_send_files", ());
-    if let Some(w) = app.get_webview_window("main") {
-        let _ = w.show();
-        let _ = w.unminimize();
-        let _ = w.set_focus();
-    }
+    crate::open_main_window(app);
 }
 
 #[tauri::command]

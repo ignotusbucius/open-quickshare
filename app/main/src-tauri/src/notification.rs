@@ -11,6 +11,8 @@ use crate::i18n::tr;
 use tauri::Manager;
 #[cfg(not(target_os = "linux"))]
 use tauri_plugin_notification::NotificationExt;
+#[cfg(target_os = "linux")]
+use zbus::export::futures_util::StreamExt;
 
 #[cfg(target_os = "linux")]
 use crate::cmds;
@@ -70,41 +72,81 @@ pub fn send_request_notification(name: String, id: String, app_handle: &AppHandl
         let accept = tr(app_handle, "accept", &[]);
         let decline = tr(app_handle, "decline", &[]);
         let capp_handle = app_handle.clone();
-        // On its own thread: showing a notification and waiting for its
-        // button are blocking D-Bus calls, and a notification service that
-        // does not answer must not hold up the transfer it announces.
-        in_background(move || {
-            let shown = notification()
-                .summary(APP_NAME)
-                .body(&body)
-                .action("accept", &accept)
-                .action("reject", &decline)
-                .show();
-            let n = match shown {
-                Ok(n) => n,
+        tauri::async_runtime::spawn(async move {
+            let actions = ["accept", &accept, "reject", &decline];
+            let action = match wait_for_transfer_action(&body, &actions).await {
+                Ok(Some(action)) => action,
+                Ok(None) => return,
                 Err(e) => {
-                    error!("Couldn't show notification: {e}");
+                    error!("Couldn't handle transfer notification: {e}");
                     return;
                 }
             };
-            n.wait_for_action(|action| {
-                let action = match action {
-                    "accept" => ChannelAction::AcceptTransfer,
-                    "reject" => ChannelAction::RejectTransfer,
-                    _ => return,
-                };
-                let _ = cmds::send_to_rs(
-                    FrontChannelMessage {
-                        id,
-                        direction: ChannelDirection::FrontToLib,
-                        action: Some(action),
-                        ..Default::default()
-                    },
-                    capp_handle.state(),
-                );
-            });
+            if let Err(e) = cmds::send_to_rs(
+                FrontChannelMessage {
+                    id,
+                    direction: ChannelDirection::FrontToLib,
+                    action: Some(action),
+                    ..Default::default()
+                },
+                capp_handle.state(),
+            ) {
+                error!("Couldn't dispatch transfer notification action: {e}");
+            }
         });
     }
+}
+
+#[cfg(target_os = "linux")]
+async fn wait_for_transfer_action(
+    body: &str,
+    actions: &[&str],
+) -> zbus::Result<Option<ChannelAction>> {
+    const SERVICE: &str = "org.freedesktop.Notifications";
+    let connection = zbus::Connection::session().await?;
+    let proxy = zbus::Proxy::new(
+        &connection,
+        SERVICE,
+        "/org/freedesktop/Notifications",
+        SERVICE,
+    )
+    .await?;
+    // GNOME sends actions directly to the connection that called Notify.
+    // Subscribe first and keep action and close signals in arrival order.
+    let mut signals = proxy.receive_all_signals().await?;
+    let hints = std::collections::HashMap::<&str, zbus::zvariant::Value<'_>>::new();
+    let icon = notification().icon;
+    let id: u32 = proxy
+        .call(
+            "Notify",
+            &(APP_NAME, 0u32, icon, APP_NAME, body, actions, hints, -1i32),
+        )
+        .await?;
+    debug!("Listening for actions on transfer notification {id}");
+
+    while let Some(signal) = signals.next().await {
+        match signal.header().member().map(|name| name.as_str()) {
+            Some("ActionInvoked") => {
+                let (notification_id, action) = signal.body().deserialize::<(u32, String)>()?;
+                if notification_id == id {
+                    match action.as_str() {
+                        "accept" => return Ok(Some(ChannelAction::AcceptTransfer)),
+                        "reject" => return Ok(Some(ChannelAction::RejectTransfer)),
+                        _ => {}
+                    }
+                }
+            }
+            Some("NotificationClosed") => {
+                let (notification_id, _) = signal.body().deserialize::<(u32, u32)>()?;
+                if notification_id == id {
+                    return Ok(None);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(None)
 }
 
 pub fn send_temporarily_notification(app_handle: &AppHandle) {

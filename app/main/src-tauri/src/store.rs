@@ -1,5 +1,6 @@
 use std::collections::HashMap;
-use std::io::ErrorKind;
+use std::fs::File;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -35,8 +36,11 @@ pub fn restore(app_handle: &AppHandle) -> bool {
     }
 }
 
+fn intact(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<Settings>(bytes).is_ok()
+}
+
 fn restore_damaged(path: &Path, backup: &Path) -> std::io::Result<bool> {
-    let intact = |bytes: &[u8]| serde_json::from_slice::<Settings>(bytes).is_ok();
     let without_backup = match std::fs::read(path) {
         Ok(bytes) if intact(&bytes) => return Ok(false),
         // A first start, or the user's way to start over.
@@ -78,23 +82,33 @@ fn serialize_with_backup(
 /// If this fails the settings file must not be touched: the backup is outdated or
 /// damaged, and nothing else would be left if that save were cut short.
 fn update_backup(backup: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    // In a read-only directory it can only be written in place. That will do, as
-    // the settings file is intact meanwhile.
-    match replace_file(backup, bytes).or_else(|_| std::fs::write(backup, bytes)) {
-        Err(e) if !backup.exists() => {
-            warn!("can't back up the settings: {e}");
-            Ok(())
-        }
-        result => result,
+    let Err(e) = replace_file(backup, bytes) else {
+        return Ok(());
+    };
+    if !backup.exists() {
+        warn!("can't back up the settings: {e}");
+        return Ok(());
     }
+    // In a read-only directory it can only be written in place. That will do if
+    // the settings file is intact meanwhile, which a failed save may have ended.
+    let settings = backup.with_extension("");
+    if !std::fs::read(settings).is_ok_and(|bytes| intact(&bytes)) {
+        return Err(e);
+    }
+    let mut file = File::options().write(true).truncate(true).open(backup)?;
+    file.write_all(bytes)
 }
 
 /// The file has either its old content or the new one at any time.
 fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let new = path.with_extension("new");
     std::fs::create_dir_all(path.parent().unwrap_or(path))?;
-    std::fs::write(&new, bytes)?;
-    std::fs::rename(new, path)
+    let replaced = std::fs::write(&new, bytes).and_then(|()| std::fs::rename(&new, path));
+    if replaced.is_err() {
+        // It may take up the last of the space.
+        let _ = std::fs::remove_file(new);
+    }
+    replaced
 }
 
 fn _get_store(app_handle: &AppHandle) -> Arc<Store<Wry>> {
@@ -330,8 +344,14 @@ mod tests {
         update_backup(&backup, b"1").unwrap();
         // It can't be replaced any more, only written to.
         std::fs::create_dir_all(dir.join(".settings.json.new")).unwrap();
+        std::fs::write(dir.join(".settings.json"), "{}").unwrap();
         update_backup(&backup, b"2").unwrap();
         assert_eq!(std::fs::read(&backup).unwrap(), b"2");
+        // It is all there is if the settings themselves are damaged.
+        std::fs::write(dir.join(".settings.json"), "").unwrap();
+        assert!(update_backup(&backup, b"3").is_err());
+        assert_eq!(std::fs::read(&backup).unwrap(), b"2");
+        std::fs::write(dir.join(".settings.json"), "{}").unwrap();
         // Not even that.
         std::fs::remove_file(&backup).unwrap();
         std::fs::create_dir(&backup).unwrap();

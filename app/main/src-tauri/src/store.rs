@@ -70,11 +70,23 @@ fn serialize_with_backup(
         let backup = backup
             .as_ref()
             .ok_or("the settings on disk can't be read")?;
-        if let Err(e) = replace_file(backup, &bytes) {
-            warn!("couldn't back up the settings: {e}");
-        }
+        update_backup(backup, &bytes)?;
     }
     Ok(bytes)
+}
+
+/// If this fails the settings file must not be touched: the backup is outdated or
+/// damaged, and nothing else would be left if that save were cut short.
+fn update_backup(backup: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    // In a read-only directory it can only be written in place. That will do, as
+    // the settings file is intact meanwhile.
+    match replace_file(backup, bytes).or_else(|_| std::fs::write(backup, bytes)) {
+        Err(e) if !backup.exists() => {
+            warn!("can't back up the settings: {e}");
+            Ok(())
+        }
+        result => result,
+    }
 }
 
 /// The file has either its old content or the new one at any time.
@@ -308,6 +320,25 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap();
         assert!(restore_damaged(&path, &backup).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_backup_is_never_left_outdated() {
+        let dir = std::env::temp_dir().join(format!("oqs-backup-{}", std::process::id()));
+        let backup = dir.join(".settings.json.bak");
+        update_backup(&backup, b"1").unwrap();
+        // It can't be replaced any more, only written to.
+        std::fs::create_dir_all(dir.join(".settings.json.new")).unwrap();
+        update_backup(&backup, b"2").unwrap();
+        assert_eq!(std::fs::read(&backup).unwrap(), b"2");
+        // Not even that.
+        std::fs::remove_file(&backup).unwrap();
+        std::fs::create_dir(&backup).unwrap();
+        assert!(update_backup(&backup, b"3").is_err());
+        // Without any, settings can still be saved.
+        std::fs::write(dir.join("file"), "").unwrap();
+        assert!(update_backup(&dir.join("file/.bak"), b"4").is_ok());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

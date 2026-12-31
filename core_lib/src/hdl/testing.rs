@@ -17,7 +17,7 @@ use tokio::sync::broadcast;
 use super::{InnerState, TransferState, WifiUpgradable};
 use crate::channel::{ChannelMessage, Message as Channel, TransferAction};
 use crate::location_nearby_connections::bandwidth_upgrade_negotiation_frame::upgrade_path_info::{
-    Medium, WifiHotspotCredentials,
+    Medium, WifiHotspotCredentials, WifiLanSocket,
 };
 use crate::location_nearby_connections::bandwidth_upgrade_negotiation_frame::{
     ClientIntroduction, EventType, UpgradePathInfo,
@@ -229,6 +229,24 @@ pub(crate) fn hotspot_offer(port: u16, ack: bool) -> OfflineFrame {
                 frequency: Some(5180),
             }),
             supports_client_introduction_ack: Some(ack),
+            ..Default::default()
+        }),
+    )
+}
+
+/// "Reach me over the LAN", at an address of this machine that isn't among those
+/// of its interfaces, or the sender would see through it.
+pub(crate) const LAN_HOST: [u8; 4] = [127, 0, 0, 2];
+
+pub(crate) fn lan_offer(port: u16) -> OfflineFrame {
+    upgrade(
+        EventType::UpgradePathAvailable,
+        Some(UpgradePathInfo {
+            medium: Some(Medium::WifiLan.into()),
+            wifi_lan_socket: Some(WifiLanSocket {
+                ip_address: Some(LAN_HOST.to_vec()),
+                wifi_port: Some(port.into()),
+            }),
             ..Default::default()
         }),
     )

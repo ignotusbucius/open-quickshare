@@ -178,6 +178,9 @@ pub struct OutboundRequest<S = TcpStream> {
     /// require the payload over a bandwidth-upgraded channel even when the
     /// initial connection is already TCP, so the upgrade wait runs for them.
     peer_os: Option<i32>,
+    /// Take a direct link only: leave the LAN out of what we offer, and decline
+    /// it if the peer offers it all the same.
+    force_direct: bool,
     /// Whether the session started over Bluetooth.
     pub(crate) over_bluetooth: bool,
     /// Set once a Wi-Fi Direct/hotspot offer has been declined to nudge the
@@ -253,6 +256,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
             mediums: vec![Medium::WifiLan.into()],
             pending_bwu: None,
             peer_os: None,
+            force_direct: false,
             over_bluetooth,
             bwu_declined_direct: false,
             #[cfg(all(feature = "experimental", target_os = "linux"))]
@@ -271,6 +275,32 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
     /// [`Self::send_connection_request`]. Used by the BLE send path.
     pub fn set_mediums(&mut self, mediums: Vec<i32>) {
         self.mediums = mediums;
+    }
+
+    /// Move the files over a direct link, or not at all, even if both devices
+    /// share a network. Only for a send over Bluetooth that is too large to stay
+    /// there. Call before [`Self::send_connection_request`].
+    pub fn set_force_direct(&mut self, force: bool) {
+        self.force_direct = force;
+    }
+
+    /// Our address, for the peer to see whether we share a network.
+    fn shared_ip(&self) -> Option<Vec<u8>> {
+        crate::utils::local_ipv4()
+            .filter(|_| !self.force_direct)
+            .map(|ip| ip.to_vec())
+    }
+
+    /// The medium of an offer to move to the LAN, if we don't want that.
+    fn unwanted_lan(&self, bwu: &BandwidthUpgradeNegotiationFrame) -> Option<i32> {
+        use location_nearby_connections::bandwidth_upgrade_negotiation_frame::EventType;
+
+        let lan = Medium::WifiLan as i32;
+        let offered = bwu.upgrade_path_info.as_ref().and_then(|u| u.medium);
+        let unwanted = self.force_direct
+            && bwu.event_type() == EventType::UpgradePathAvailable
+            && offered == Some(lan);
+        unwanted.then_some(lan)
     }
 
     pub async fn handle(&mut self) -> Result<(), anyhow::Error> {
@@ -356,13 +386,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
             Some("plain") => None,
             Some("norole") => Some(location_nearby_connections::MediumMetadata {
                 supports_5_ghz: Some(true),
-                ip_address: crate::utils::local_ipv4().map(|ip| ip.to_vec()),
+                ip_address: self.shared_ip(),
                 ap_frequency: Some(-1),
                 ..Default::default()
             }),
             _ => Some(location_nearby_connections::MediumMetadata {
                 supports_5_ghz: Some(true),
-                ip_address: crate::utils::local_ipv4().map(|ip| ip.to_vec()),
+                ip_address: self.shared_ip(),
                 ap_frequency: Some(-1),
                 medium_role: Some(location_nearby_connections::MediumRole {
                     support_wifi_direct_group_owner: Some(true),
@@ -377,6 +407,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                 ..Default::default()
             }),
         };
+        let mut mediums = self.mediums.clone();
+        if self.force_direct {
+            mediums.retain(|m| *m != Medium::WifiLan as i32);
+        }
         let request = location_nearby_connections::OfflineFrame {
             version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
             v1: Some(location_nearby_connections::V1Frame {
@@ -393,7 +427,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                         }
                         .serialize(),
                     ),
-                    mediums: self.mediums.clone(),
+                    mediums,
                     // Tell the phone how we can carry the upgraded medium: our
                     // LAN address (so it can offer WIFI_LAN for us to connect
                     // to), and that we can HOST a Wi-Fi Direct group / hotspot
@@ -676,6 +710,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                 self.answer_keepalive(v1_frame).await?;
             }
             location_nearby_connections::v1_frame::FrameType::BandwidthUpgradeNegotiation => {
+                let bwu = v1_frame.bandwidth_upgrade_negotiation.as_ref();
+                if let Some(lan) = bwu.and_then(|b| self.unwanted_lan(b)) {
+                    // Right away: an Open QuickShare receiver doesn't get to its
+                    // user's answer while it waits for ours. These don't count,
+                    // as it offers again until the user has decided.
+                    info!("BWU(send): declining WIFI_LAN, a direct link is wanted");
+                    // It took the place of whatever was offered before.
+                    self.pending_bwu = None;
+                    return self.send_bwu_failure(Some(lan)).await;
+                }
                 // The phone can start the upgrade negotiation while our state
                 // machine is still mid-handshake; stash it for the upgrade wait.
                 debug!("Stashing a BWU frame that arrived mid-handshake");
@@ -1196,6 +1240,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
             let Some(bwu) = self.during_upgrade(offline, true).await? else {
                 continue;
             };
+            if let Some(lan) = self.unwanted_lan(&bwu) {
+                if fallbacks >= BWU_MAX_FALLBACKS {
+                    info!("BWU(send): the peer only offers WIFI_LAN; staying on BLE");
+                    return Ok(false);
+                }
+                fallbacks += 1;
+                info!("BWU(send): declining WIFI_LAN, a direct link is wanted");
+                self.send_bwu_failure(Some(lan)).await?;
+                deadline = tokio::time::Instant::now() + BWU_RETRY_WAIT;
+                continue;
+            }
             match bwu.event_type() {
                 EventType::UpgradePathAvailable => {
                     let upi = bwu.upgrade_path_info.as_ref();
@@ -1321,6 +1376,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                             // shared network → Direct again, taken as-is.
                             // `PACKET_BWU_LAN_PREF=off` disables the dance.
                             if !self.bwu_declined_direct
+                                && !self.force_direct
                                 && crate::utils::local_ipv4().is_some()
                                 && !std::env::var("PACKET_BWU_LAN_PREF")
                                     .map(|v| v.eq_ignore_ascii_case("off"))

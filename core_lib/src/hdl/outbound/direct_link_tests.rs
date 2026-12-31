@@ -261,6 +261,119 @@ async fn the_first_direct_offer_is_declined_if_there_is_a_lan() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_first_direct_offer_is_taken_if_forced() {
+    let mut s = send();
+    s.or.bwu_declined_direct = false;
+    s.or.set_force_direct(true);
+    let run = tokio::spawn(run(s.or));
+    consent(&mut s.peer).await;
+    let (listener, port) = listen().await;
+    s.peer.send(hotspot_offer(port, false)).await;
+    assert_eq!(host(s.peer, listener).await as u64, LARGE);
+    let (or, _) = ended(run).await;
+    assert_eq!(or.state.state, TransferState::Finished);
+    // It still counts as a send over Bluetooth.
+    assert!(matches!(or.socket, MigratableStream::Tcp(_)));
+    assert!(or.over_bluetooth);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_forced_send_does_not_mention_the_lan() {
+    use crate::utils::local_ipv4;
+
+    for forced in [false, true] {
+        let mut s = send();
+        s.or.set_force_direct(forced);
+        s.or.set_mediums(vec![5, 8, 3, 10]);
+        s.or.send_connection_request().await.unwrap();
+        let request = read_plain(&mut s.peer.socket).await.v1.unwrap();
+        let request = request.connection_request.unwrap();
+        let address = request.medium_metadata.unwrap().ip_address;
+        if forced {
+            assert_eq!(request.mediums, [8, 3, 10]);
+            assert_eq!(address, None);
+        } else {
+            assert_eq!(request.mediums, [5, 8, 3, 10]);
+            assert_eq!(address, local_ipv4().map(|ip| ip.to_vec()));
+        }
+    }
+}
+
+/// A LAN offer is declined at once, and nobody connects there.
+async fn assert_lan_declined(peer: &mut Peer<DuplexStream>) {
+    let lan = TcpListener::bind((Ipv4Addr::from(LAN_HOST), 0))
+        .await
+        .unwrap();
+    let start = Instant::now();
+    peer.send(lan_offer(lan.local_addr().unwrap().port())).await;
+    let (answer, info) = peer.recv_upgrade().await;
+    assert_eq!(answer, EventType::UpgradeFailure);
+    assert_eq!(info.medium(), Medium::WifiLan);
+    assert!(start.elapsed() < Duration::from_secs(1));
+    let connected = timeout(Duration::from_millis(100), lan.accept());
+    assert!(connected.await.is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_forced_send_declines_the_lan_and_waits_for_a_direct_link() {
+    let mut s = send();
+    s.or.set_force_direct(true);
+    let run = tokio::spawn(run(s.or));
+    introduced(&mut s.peer).await;
+    // Offered again and again until the user accepts, more than would be
+    // tolerated afterwards.
+    for _ in 0..2 * BWU_MAX_FALLBACKS {
+        assert_lan_declined(&mut s.peer).await;
+        sleep(Duration::from_secs(4)).await;
+    }
+    s.peer.send_sharing(&accept()).await;
+    for _ in 0..2 {
+        assert_lan_declined(&mut s.peer).await;
+        sleep(Duration::from_secs(4)).await;
+    }
+    let (listener, port) = listen().await;
+    s.peer.send(hotspot_offer(port, false)).await;
+    assert_eq!(host(s.peer, listener).await as u64, LARGE);
+    assert_eq!(ended(run).await.0.state.state, TransferState::Finished);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lan_offer_takes_the_place_of_an_earlier_direct_one() {
+    let mut s = send();
+    s.or.set_force_direct(true);
+    let run = tokio::spawn(run(s.or));
+    introduced(&mut s.peer).await;
+    // Nobody listens there any more by the time the user accepts.
+    s.peer.send(hotspot_offer(1, false)).await;
+    assert_lan_declined(&mut s.peer).await;
+    s.peer.send_sharing(&accept()).await;
+    let (listener, port) = listen().await;
+    s.peer.send(hotspot_offer(port, false)).await;
+    assert_eq!(host(s.peer, listener).await as u64, LARGE);
+    assert_eq!(ended(run).await.0.state.state, TransferState::Finished);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_peer_that_only_offers_the_lan_ends_a_forced_send() {
+    let mut s = send();
+    s.or.set_force_direct(true);
+    let run = tokio::spawn(run(s.or));
+    consent(&mut s.peer).await;
+    for _ in 0..BWU_MAX_FALLBACKS {
+        assert_lan_declined(&mut s.peer).await;
+    }
+    let start = Instant::now();
+    s.peer.send(lan_offer(1)).await;
+    let (or, e) = ended(run).await;
+    assert!(is_not_an_error(&e), "{e}");
+    assert!(start.elapsed() < Duration::from_secs(1));
+    assert_eq!(or.state.state, TransferState::Cancelled);
+    assert!(matches!(or.socket, MigratableStream::Ble(_)));
+    drop(or);
+    assert_undone(s.peer, None, &s.nm, &s.radio).await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_ack_that_was_not_announced_is_not_waited_for() {
     let mut s = send();
     let run = tokio::spawn(run(s.or));

@@ -140,6 +140,9 @@ impl RQS {
     pub async fn run(
         &mut self,
     ) -> Result<(mpsc::Sender<SendInfo>, broadcast::Receiver<()>), anyhow::Error> {
+        #[cfg(all(feature = "experimental", target_os = "linux"))]
+        hdl::allow_network_changes();
+
         let tracker = TaskTracker::new();
         let ctoken = CancellationToken::new();
         self.tracker = Some(tracker.clone());
@@ -384,12 +387,19 @@ impl RQS {
     pub fn begin_stop(&mut self) -> impl Future<Output = ()> + use<> {
         self.stop_discovery();
 
+        // Before the cancelled sessions get to it: their cleanup blocks, and
+        // that of detached ones would never run if the process exits.
+        #[cfg(all(feature = "experimental", target_os = "linux"))]
+        let network = hdl::undo_network_changes();
+        #[cfg(not(all(feature = "experimental", target_os = "linux")))]
+        let network = std::future::ready(());
+
         if let Some(ctoken) = self.ctoken.take() {
             ctoken.cancel();
         }
 
         let tracker = self.tracker.take();
-        async move {
+        let tasks = async move {
             if let Some(tracker) = tracker {
                 // Inorder for TaskTracker::wait to return, close() must be called
                 // and the count of tasks being watched should be 0 (i.e. they've all closed).
@@ -398,6 +408,9 @@ impl RQS {
                 tracker.close();
                 tracker.wait().await;
             }
+        };
+        async move {
+            tokio::join!(tasks, network);
         }
     }
 

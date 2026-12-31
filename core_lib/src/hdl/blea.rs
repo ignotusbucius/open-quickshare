@@ -140,17 +140,9 @@ pub fn receiver_service_data(
     //   1B header: version(3b)=1 | visibility(1b)=0(visible) | device_type(3b) | reserved
     //   16B identity (2B salt + 14B metadata-key hash)
     //   1B name length + UTF-8 name (plaintext, since we're visible to "Everyone")
-    let mut einfo: Vec<u8> = Vec::new();
-    // Byte-identical to the mDNS TXT "n" record (see gen_mdns_endpoint_info):
-    // version 0, visible, same shared identity, same name. Any differing byte
-    // makes the phone list the BLE- and mDNS-discovered endpoints as two
-    // separate devices.
-    einfo.push((device_type & 0x7) << 1);
-    einfo.extend_from_slice(&crate::utils::endpoint_identity(endpoint_id));
-    let mut name = device_name.as_bytes().to_vec();
-    name.truncate(255);
-    einfo.push(name.len() as u8);
-    einfo.extend_from_slice(&name);
+    // Any byte differing from the mDNS record makes the phone list the BLE- and
+    // mDNS-discovered endpoints as two separate devices.
+    let einfo = crate::utils::gen_endpoint_info(endpoint_id, device_type, device_name);
 
     // Nearby Connections offline BLE advertisement carrying the endpoint id + info.
     let mut data: Vec<u8> = Vec::new();

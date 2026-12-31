@@ -46,26 +46,6 @@ pub struct RemoteDeviceInfo {
     pub device_type: DeviceType,
 }
 
-impl RemoteDeviceInfo {
-    pub fn serialize(&self) -> Vec<u8> {
-        // 1 byte: Version(3 bits)|Visibility(1 bit)|Device Type(3 bits)|Reserved(1 bit)
-        let mut endpoint_info: Vec<u8> = vec![((self.device_type.clone() as u8) << 1) & 0b111];
-
-        // 16 bytes: unknown random bytes
-        endpoint_info.extend((0..16).map(|_| rand::rng().random_range(0..=255)));
-
-        // Device name in UTF-8 prefixed with 1-byte length
-        let mut name_chars = self.name.as_bytes().to_vec();
-        if name_chars.len() > 255 {
-            name_chars.truncate(255);
-        }
-        endpoint_info.push(name_chars.len() as u8);
-        endpoint_info.extend(name_chars);
-
-        endpoint_info
-    }
-}
-
 pub fn gen_mdns_name(endpoint_id: [u8; 4]) -> String {
     let mut name_b = Vec::new();
 
@@ -92,7 +72,7 @@ pub fn gen_endpoint_id() -> [u8; 4] {
 }
 
 /// The 16 identity bytes (2-byte salt + 14-byte metadata-key hash) presented
-/// in every advertisement. Opaque to phones, but they must be the *same* over
+/// everywhere. Opaque to phones, but they must be the *same* over
 /// mDNS and BLE and across restarts: a phone lists an endpoint whose bytes
 /// changed as another device. Hence derived from the endpoint id.
 pub fn endpoint_identity(endpoint_id: [u8; 4]) -> [u8; 16] {
@@ -100,21 +80,24 @@ pub fn endpoint_identity(endpoint_id: [u8; 4]) -> [u8; 16] {
     std::array::from_fn(|i| digest[i])
 }
 
-pub fn gen_mdns_endpoint_info(endpoint_id: [u8; 4], device_type: u8, device_name: &str) -> String {
-    let mut record = Vec::new();
+/// How this device describes itself, byte for byte the same in the mDNS record,
+/// the BLE advertisement and the connection requests it sends.
+pub fn gen_endpoint_info(endpoint_id: [u8; 4], device_type: u8, device_name: &str) -> Vec<u8> {
+    let name = device_name.as_bytes();
+    let name = &name[..name.len().min(255)];
 
+    let mut info = Vec::with_capacity(18 + name.len());
     // 1 byte: Version(3 bits)|Visibility(1 bit)|Device Type(3 bits)|Reserved(1 bits)
     // Device types: unknown=0, phone=1, tablet=2, laptop=3
-    record.push(device_type << 1);
+    info.push((device_type & 0x7) << 1);
+    info.extend_from_slice(&endpoint_identity(endpoint_id));
+    info.push(name.len() as u8);
+    info.extend_from_slice(name);
+    info
+}
 
-    record.extend_from_slice(&endpoint_identity(endpoint_id));
-
-    let device_name = device_name.as_bytes();
-    let length = device_name.len() as u8;
-    record.push(length);
-    record.extend_from_slice(device_name);
-
-    URL_SAFE_NO_PAD.encode(&record)
+pub fn gen_mdns_endpoint_info(endpoint_id: [u8; 4], device_type: u8, device_name: &str) -> String {
+    URL_SAFE_NO_PAD.encode(gen_endpoint_info(endpoint_id, device_type, device_name))
 }
 
 pub fn parse_mdns_endpoint_info(encoded_str: &str) -> Result<(DeviceType, String), anyhow::Error> {

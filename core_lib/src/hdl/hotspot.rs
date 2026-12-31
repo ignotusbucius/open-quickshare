@@ -5,6 +5,7 @@
 //! gateway address), hand its credentials to the phone over the BLE channel,
 //! and tear it down when the transfer ends.
 use std::net::Ipv4Addr;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use rand::RngExt;
 use tokio::process::Command;
@@ -14,6 +15,108 @@ const CON_NAME: &str = "packet-qs-hotspot";
 /// `sudo firewall-cmd --zone=nm-shared --add-port=61812/tcp`
 pub const HOTSPOT_TCP_PORT: u16 = 61812;
 
+/// The temporary networks currently up, so that quitting can undo them: the
+/// sessions holding the guards may run detached from the service, and exiting
+/// skips their destructors.
+static CHANGES: Mutex<Changes> = Mutex::new(Changes {
+    stopping: false,
+    next_id: 0,
+    live: Vec::new(),
+});
+
+struct Changes {
+    stopping: bool,
+    next_id: u64,
+    live: Vec<Change>,
+}
+
+struct Change {
+    id: u64,
+    /// The NetworkManager profile to delete, which also deactivates it.
+    con_name: &'static str,
+    /// The connection to bring back up afterwards.
+    prior: Option<String>,
+}
+
+impl Change {
+    /// The nmcli calls that undo it. Best-effort.
+    fn undo_args(&self) -> impl Iterator<Item = [&str; 3]> {
+        std::iter::once(["connection", "delete", self.con_name])
+            .chain(self.prior.iter().map(|p| ["connection", "up", p.as_str()]))
+    }
+}
+
+fn changes() -> MutexGuard<'static, Changes> {
+    CHANGES.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A temporary network; dropping it undoes the change, unless
+/// [`undo_network_changes`] already took care of that.
+struct NetworkChange(u64);
+
+impl NetworkChange {
+    /// To be called before touching the network. Fails while stopping.
+    fn begin(con_name: &'static str, prior: Option<String>) -> Result<Self, anyhow::Error> {
+        let mut changes = changes();
+        if changes.stopping {
+            anyhow::bail!("the service is stopping");
+        }
+        let id = changes.next_id;
+        changes.next_id += 1;
+        changes.live.push(Change {
+            id,
+            con_name,
+            prior,
+        });
+        Ok(Self(id))
+    }
+
+    fn is_live(&self) -> bool {
+        changes().live.iter().any(|c| c.id == self.0)
+    }
+}
+
+impl Drop for NetworkChange {
+    fn drop(&mut self) {
+        let change = {
+            let mut changes = changes();
+            let Some(at) = changes.live.iter().position(|c| c.id == self.0) else {
+                return;
+            };
+            changes.live.swap_remove(at)
+        };
+        for args in change.undo_args() {
+            let _ = std::process::Command::new("nmcli").args(args).output();
+        }
+        info!("Network: '{}' undone", change.con_name);
+    }
+}
+
+/// Allows temporary networks again after [`undo_network_changes`].
+pub(crate) fn allow_network_changes() {
+    changes().stopping = false;
+}
+
+/// Takes down every temporary network and refuses new ones. From this call on
+/// the guards do nothing; the returned future does the work.
+pub(crate) fn undo_network_changes() -> impl Future<Output = ()> + use<> {
+    let live = {
+        let mut changes = changes();
+        changes.stopping = true;
+        std::mem::take(&mut changes.live)
+    };
+    async move {
+        for change in live {
+            for args in change.undo_args() {
+                if let Err(e) = nmcli(&args).await {
+                    debug!("Network: {e}");
+                }
+            }
+            info!("Network: '{}' undone", change.con_name);
+        }
+    }
+}
+
 /// A live hotspot; dropping it tears the network down (and NetworkManager
 /// then reconnects the interface to its previous network).
 pub struct HotspotGuard {
@@ -21,6 +124,7 @@ pub struct HotspotGuard {
     pub password: String,
     pub gateway: Ipv4Addr,
     pub frequency: i32,
+    _change: NetworkChange,
 }
 
 impl std::fmt::Debug for HotspotGuard {
@@ -34,16 +138,6 @@ impl std::fmt::Debug for HotspotGuard {
     }
 }
 
-impl Drop for HotspotGuard {
-    fn drop(&mut self) {
-        // Best-effort: `delete` also deactivates an active connection.
-        let _ = std::process::Command::new("nmcli")
-            .args(["connection", "delete", CON_NAME])
-            .output();
-        info!("Hotspot: '{}' torn down", self.ssid);
-    }
-}
-
 const JOIN_CON_NAME: &str = "packet-qs-join";
 
 /// A temporary membership of a peer-hosted network (the phone's Wi-Fi Direct
@@ -51,7 +145,7 @@ const JOIN_CON_NAME: &str = "packet-qs-join";
 /// Wi-Fi connection.
 pub struct JoinGuard {
     ssid: String,
-    prior: Option<String>,
+    change: NetworkChange,
 }
 
 impl std::fmt::Debug for JoinGuard {
@@ -59,20 +153,6 @@ impl std::fmt::Debug for JoinGuard {
         f.debug_struct("JoinGuard")
             .field("ssid", &self.ssid)
             .finish_non_exhaustive()
-    }
-}
-
-impl Drop for JoinGuard {
-    fn drop(&mut self) {
-        let _ = std::process::Command::new("nmcli")
-            .args(["connection", "delete", JOIN_CON_NAME])
-            .output();
-        if let Some(prior) = &self.prior {
-            let _ = std::process::Command::new("nmcli")
-                .args(["connection", "up", prior])
-                .output();
-        }
-        info!("Join: left '{}'", self.ssid);
     }
 }
 
@@ -97,6 +177,11 @@ pub async fn join_wifi(ssid: &str, password: &str) -> Result<JoinGuard, anyhow::
         });
 
     let _ = nmcli(&["connection", "delete", JOIN_CON_NAME]).await;
+
+    let guard = JoinGuard {
+        ssid: ssid.to_string(),
+        change: NetworkChange::begin(JOIN_CON_NAME, prior)?,
+    };
 
     // Create a profile directly instead of `device wifi connect`: the latter
     // checks NetworkManager's cached scan list and fails with "No network with
@@ -130,15 +215,13 @@ pub async fn join_wifi(ssid: &str, password: &str) -> Result<JoinGuard, anyhow::
     ])
     .await?;
 
-    let guard = JoinGuard {
-        ssid: ssid.to_string(),
-        prior,
-    };
-
     // The phone's AP beacon can lag the BLE offer by a fraction of a second;
     // retry activation once if the first attempt misses it.
     let mut last_err = None;
     for attempt in 1..=2u8 {
+        if !guard.change.is_live() {
+            anyhow::bail!("the service is stopping");
+        }
         match nmcli(&["--wait", "12", "connection", "up", JOIN_CON_NAME]).await {
             Ok(_) => {
                 last_err = None;
@@ -236,6 +319,7 @@ pub async fn start_hotspot() -> Result<HotspotGuard, anyhow::Error> {
     // Drop any stale instance, then bring the hotspot up. 2.4GHz for reach and
     // because every client supports it.
     let _ = nmcli(&["connection", "delete", CON_NAME]).await;
+    let change = NetworkChange::begin(CON_NAME, None)?;
     nmcli(&[
         "device", "wifi", "hotspot", "ifname", &ifname, "con-name", CON_NAME, "ssid", &ssid,
         "band", "bg", "password", &password,
@@ -259,7 +343,6 @@ pub async fn start_hotspot() -> Result<HotspotGuard, anyhow::Error> {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     }
     let Some(gateway) = gateway else {
-        let _ = nmcli(&["connection", "delete", CON_NAME]).await;
         anyhow::bail!("hotspot came up without an IPv4 gateway");
     };
 
@@ -292,5 +375,6 @@ pub async fn start_hotspot() -> Result<HotspotGuard, anyhow::Error> {
         password,
         gateway,
         frequency,
+        _change: change,
     })
 }

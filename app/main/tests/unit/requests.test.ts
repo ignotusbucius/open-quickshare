@@ -194,6 +194,18 @@ describe('retry', () => {
 describe('with direct links forced', () => {
 	beforeEach(() => { vm.forceWifiDirect = true; });
 
+	it('is up to the app, which may not have direct links at all', async () => {
+		for (const [setting, force_direct] of [[true, true], [false, false], [null, false]]) {
+			invoke.mockResolvedValueOnce(setting);
+			await utils.getForceWifiDirect(vm);
+			expect(invoke).toHaveBeenLastCalledWith('get_force_wifi_direct');
+			expect(vm.forceWifiDirect).toBe(setting);
+			await utils.sendInfo(vm, BLE);
+			expect(lastSent().force_direct).toBe(force_direct);
+			event(BLE, 'Finished');
+		}
+	});
+
 	it('a send keeps the setting it was clicked with', async () => {
 		await utils.sendInfo(vm, BLE);
 		await utils.setForceWifiDirect(vm, false);

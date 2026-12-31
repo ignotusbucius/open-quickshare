@@ -132,9 +132,9 @@ Beyond the transport stack, the desktop app covers the everyday details:
   has a *Copy* button.
 - **Trusted devices** — tick *"Always accept from this device"* on an incoming request and
   future transfers from it are accepted automatically (manage the list in Settings).
-- **Always use Wi‑Fi Direct** — a switch in Settings (off by default) that sends and receives
-  files over 1 MB over a direct link even when both devices share a network, for example
-  because the router is slow or keeps devices apart. See Limitations for what it costs.
+- **Always use Wi‑Fi Direct** — a switch in Settings (Linux only, off by default) that sends
+  and receives files over 1 MB over a direct link even when both devices share a network, for
+  example because the router is slow or keeps devices apart. See Limitations for what it costs.
 - **Transfer history** — the clock button lists past transfers with *Open folder*, *Copy*
   and *Open* for what was received; one entry or all of it can be removed, and Settings
   can turn it off.

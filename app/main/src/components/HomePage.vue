@@ -285,7 +285,7 @@ export default {
 			realclose: ref<boolean>(false),
 			startminimized: ref<boolean>(false),
 			filemanagerMenu: ref<boolean>(true),
-			forceWifiDirect: ref<boolean>(false),
+			forceWifiDirect: opt<boolean>(),
 			visibility: ref<Visibility>('Visible'),
 			downloadPath: ref<string | undefined>(),
 

@@ -39,7 +39,8 @@ export interface TauriVM {
     realclose: boolean;
     startminimized: boolean;
     filemanagerMenu: boolean;
-    forceWifiDirect: boolean;
+    /** Null where there are no direct links. */
+    forceWifiDirect: boolean | null;
     visibility: Visibility;
     downloadPath: string | undefined;
     hostname: string | undefined;

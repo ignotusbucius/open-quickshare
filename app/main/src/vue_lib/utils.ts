@@ -1,6 +1,6 @@
 import { Visibility } from '@martichou/core_lib/bindings/Visibility';
 import { TauriVM } from './helper/ParamsHelper';
-import { autostartKey, deviceNameKey, finalStates, trustedKey, DisplayedItem, downloadPathKey, numberToVisibility, realcloseKey, startminimizedKey, filemanagerMenuKey, forceWifiDirectKey, stateToDisplay, visibilityKey, visibilityToNumber } from './types';
+import { autostartKey, deviceNameKey, finalStates, trustedKey, DisplayedItem, downloadPathKey, numberToVisibility, realcloseKey, startminimizedKey, filemanagerMenuKey, stateToDisplay, visibilityKey, visibilityToNumber } from './types';
 import { SendInfo } from '@martichou/core_lib/bindings/SendInfo';
 import { ChannelMessage } from '@martichou/core_lib/bindings/ChannelMessage';
 import { EndpointInfo } from '@martichou/core_lib/bindings/EndpointInfo';
@@ -143,7 +143,7 @@ async function setForceWifiDirect(vm: TauriVM, enabled: boolean) {
 }
 
 async function getForceWifiDirect(vm: TauriVM) {
-	vm.forceWifiDirect = await vm.store.get(forceWifiDirectKey) ?? false;
+	vm.forceWifiDirect = await vm.invoke('get_force_wifi_direct') as boolean | null;
 }
 
 async function setVisibility(vm: TauriVM, visibility: Visibility) {
@@ -220,7 +220,7 @@ async function sendInfo(vm: TauriVM, eid: string, payload = vm.outboundPayload, 
 		ble: isBle,
 		endpoint_id: ei.endpoint_id ?? null,
 		// As it is now: the send may have to wait for an earlier one.
-		force_direct: vm.forceWifiDirect,
+		force_direct: vm.forceWifiDirect ?? false,
 		endpoint_required: endpointRequired,
 	} as SendInfo;
 

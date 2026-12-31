@@ -114,6 +114,7 @@ async fn run() -> Result<(), anyhow::Error> {
             cmds::open_path,
             cmds::get_device_name,
             cmds::set_device_name,
+            cmds::get_force_wifi_direct,
             cmds::set_force_wifi_direct,
             cmds::resolve_paste,
             cmds::send_payload,
@@ -211,7 +212,7 @@ async fn run() -> Result<(), anyhow::Error> {
             let bind = get_bind(app.app_handle());
             let download_path = get_download_path(app.app_handle());
             let device_name = get_device_name(app.app_handle());
-            let force_wifi_direct = get_force_wifi_direct(app.app_handle());
+            let force_wifi_direct = get_force_wifi_direct(app.app_handle()).unwrap_or_default();
 
             let app_handle = app.app_handle().clone();
             // This is not optimal, but until I find a better way to init log

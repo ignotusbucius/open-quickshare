@@ -53,6 +53,14 @@ static CUSTOM_DOWNLOAD: Lazy<RwLock<Option<PathBuf>>> = Lazy::new(|| RwLock::new
 static DEVICE_NAME: Lazy<RwLock<String>> =
     Lazy::new(|| RwLock::new(sys_metrics::host::get_hostname().unwrap_or("Unknown device".into())));
 
+/// Wait until this machine has left every network it joined or hosted for a
+/// transfer, 30 s at most. A process that exits before leaves the temporary
+/// network behind.
+pub async fn wait_for_radio() {
+    #[cfg(all(feature = "experimental", target_os = "linux"))]
+    crate::hdl::Radio::shared().free_or_give_up().await;
+}
+
 #[derive(Debug)]
 pub struct RQS {
     tracker: Option<TaskTracker>,
@@ -135,6 +143,8 @@ impl RQS {
         let ctoken = CancellationToken::new();
         self.tracker = Some(tracker.clone());
         self.ctoken = Some(ctoken.clone());
+        #[cfg(all(feature = "experimental", target_os = "linux"))]
+        crate::hdl::Radio::shared().open();
 
         let endpoint_id: Vec<u8> = rand::rng()
             .sample_iter(Alphanumeric)
@@ -370,6 +380,9 @@ impl RQS {
         if let Some(ctoken) = &self.ctoken {
             ctoken.cancel();
         }
+        // No direct link may be set up any more, or it would outlive us.
+        #[cfg(all(feature = "experimental", target_os = "linux"))]
+        crate::hdl::Radio::shared().close();
 
         if let Some(tracker) = &self.tracker {
             // Inorder for TaskTracker::wait to return, close() must be called
@@ -379,6 +392,7 @@ impl RQS {
             tracker.close();
             tracker.wait().await;
         }
+        wait_for_radio().await;
 
         self.ctoken = None;
         self.tracker = None;

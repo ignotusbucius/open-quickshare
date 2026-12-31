@@ -35,6 +35,10 @@ pub use ble_client::*;
 mod hotspot;
 #[cfg(all(feature = "experimental", target_os = "linux"))]
 pub use hotspot::*;
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+mod radio;
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+pub use radio::*;
 mod inbound;
 pub use inbound::*;
 pub mod info;
@@ -62,7 +66,8 @@ pub(crate) fn ble_session_id(kind: &str) -> String {
 pub struct BleReceives {
     pub sender: tokio::sync::broadcast::Sender<crate::channel::ChannelMessage>,
     pub tcp_port: u16,
-    /// The service's: it waits for the receives, and tells them to stop.
+    /// The service's: it waits for the receives, which may have to take a
+    /// direct link down, and tells them to stop.
     pub tracker: tokio_util::task::TaskTracker,
     pub ctk: tokio_util::sync::CancellationToken,
 }

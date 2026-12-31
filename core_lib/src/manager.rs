@@ -8,7 +8,7 @@ use tokio_util::sync::CancellationToken;
 use crate::channel::{self, ChannelMessage, MessageClient, TransferKind};
 use crate::errors::AppError;
 #[cfg(all(feature = "experimental", target_os = "linux"))]
-use crate::hdl::{BleTarget, MigratableStream};
+use crate::hdl::{BleTarget, MigratableStream, Radio};
 use crate::hdl::{
     InboundRequest, OutboundPayload, OutboundRequest, TransferState, is_not_an_error,
 };
@@ -78,6 +78,8 @@ pub struct TcpServer {
     listeners: Listeners,
     sender: Sender<ChannelMessage>,
     connect_receiver: Receiver<SendInfo>,
+    #[cfg(all(feature = "experimental", target_os = "linux"))]
+    radio: std::sync::Arc<Radio>,
 }
 
 impl TcpServer {
@@ -92,6 +94,8 @@ impl TcpServer {
             listeners,
             sender,
             connect_receiver,
+            #[cfg(all(feature = "experimental", target_os = "linux"))]
+            radio: Radio::shared(),
         })
     }
 
@@ -192,6 +196,14 @@ impl TcpServer {
         let _disc_suppressor = crate::hdl::BleDiscoverySuppressor::new();
         #[cfg(feature = "experimental")]
         let _scan_suppressor = crate::hdl::BleScanSuppressor::new();
+
+        // A direct transfer just before this one took the machine off its
+        // network, and it may not have an address again yet.
+        #[cfg(all(feature = "experimental", target_os = "linux"))]
+        tokio::select! {
+            _ = ctk.cancelled() => return Ok(()),
+            _ = self.radio.back_on_network() => {}
+        }
 
         debug!("{INNER_NAME}: Connecting to: {}", si.addr);
         // A stale mDNS endpoint (device left the network) otherwise spins for

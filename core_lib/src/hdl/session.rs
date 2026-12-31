@@ -6,7 +6,7 @@ use prost::Message;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::broadcast::{Sender, error::RecvError};
 use tokio::sync::mpsc;
-use tokio::time::Instant;
+use tokio::time::{Instant, Interval, MissedTickBehavior, interval_at};
 use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::channel::{self, ChannelMessage, TransferAction};
@@ -17,6 +17,8 @@ use crate::utils::read_frame_resumable;
 
 /// How long a peer that no longer reads can hold up the end of a session.
 pub(crate) const GOODBYE_LIMIT: Duration = Duration::from_secs(2);
+/// Nearby drops a peer it has not heard from for 30 s.
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
 /// How long the introduction on a new channel, and its answer, may take.
 const INTRODUCTION_LIMIT: Duration = Duration::from_secs(10);
 
@@ -97,6 +99,13 @@ impl Commands {
             _reader: ended.drop_guard(),
         }
     }
+}
+
+/// When to send keep-alives during a long wait, the first one in a while.
+pub(crate) fn keepalive_ticks() -> Interval {
+    let mut ticks = interval_at(Instant::now() + KEEPALIVE_INTERVAL, KEEPALIVE_INTERVAL);
+    ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    ticks
 }
 
 /// Whether progress is worth a message to the UI: at most 20 a second, however

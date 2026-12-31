@@ -21,7 +21,7 @@ use tokio::sync::broadcast;
 use tracing_subscriber::EnvFilter;
 
 /// Runs the transfer to its end and returns the state it ended in. Takes the
-/// request, so that what it holds is cleaned up before the process exits.
+/// request, so that a direct link of its own is on its way down afterwards.
 async fn transfer(
     mut or: OutboundRequest<MigratableStream>,
 ) -> Result<TransferState, anyhow::Error> {
@@ -139,7 +139,10 @@ async fn main() -> Result<(), anyhow::Error> {
     );
     or.set_mediums(mediums);
 
-    match transfer(or).await? {
+    let ended = transfer(or).await;
+    // Exiting earlier would leave this machine on the phone's network.
+    rqs_lib::wait_for_radio().await;
+    match ended? {
         TransferState::Finished => {
             info!("done");
             Ok(())

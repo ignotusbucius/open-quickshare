@@ -235,8 +235,10 @@ async fn main() -> Result<(), anyhow::Error> {
     }
 
     // Bounded teardown + hard exit: mdns/bluer shutdown can wedge, and the
-    // results are already on stdout.
+    // results are already on stdout. Leaving a phone's network can't be cut
+    // short, or this machine would stay on it.
     rqs.stop_discovery();
     let _ = tokio::time::timeout(Duration::from_secs(8), rqs.stop()).await;
+    rqs_lib::wait_for_radio().await;
     std::process::exit(if all_ok { 0 } else { 1 });
 }

@@ -26,7 +26,7 @@ beforeEach(() => {
 		endpointsInfo: [bleCard],
 		toDelete: [],
 		outboundPayload: files('a.jpg'),
-		sentPayloads: {},
+		sends: {},
 		handshakeDrops: new Set(),
 		rates: {},
 		connectingId: null,
@@ -68,7 +68,7 @@ describe('sending', () => {
 			expect(vm.connectingId).toBeNull();
 			await utils.sendInfo(vm, BLE);
 			expect(sent()).toHaveLength(1);
-			expect(vm.sentPayloads[BLE]).toEqual(files('a.jpg'));
+			expect(vm.sends[BLE].payload).toEqual(files('a.jpg'));
 		}
 
 		event(BLE, 'Finished');
@@ -125,6 +125,25 @@ describe('retry', () => {
 		}
 	});
 
+	it('knows the device although the connect failed before any other event', async () => {
+		const failed = { id: LAN, state: 'Disconnected', rtype: 'Outbound', direction: 'LibToFront', action: null, meta: null };
+		const unnamed = { ...bleCard, id: 'ble://other', name: 'Unknown' };
+		vm.endpointsInfo = [lanCard, unnamed];
+		await utils.sendInfo(vm, LAN);
+		utils.storeMessage(vm, failed as unknown as ChannelMessage);
+		expect(item(LAN).name).toBe('Pixel');
+		expect(utils.retryTarget(vm, item(LAN))).toBeUndefined();
+		vm.endpointsInfo.push(bleCard);
+		expect(utils.retryTarget(vm, item(LAN))?.id).toBe(BLE);
+
+		// Nor does a device without a name match another one.
+		vm.requests = [];
+		vm.endpointsInfo = [{ ...lanCard, name: null } as EndpointInfo, unnamed];
+		await utils.sendInfo(vm, LAN);
+		utils.storeMessage(vm, failed as unknown as ChannelMessage);
+		expect(utils.retryTarget(vm, item(LAN))).toBeUndefined();
+	});
+
 	it('leaves the failed card alone while another send is connecting', async () => {
 		const other = { ...bleCard, id: 'ble://Tab', name: 'Tab' };
 		vm.endpointsInfo = [bleCard, other];
@@ -138,7 +157,7 @@ describe('retry', () => {
 		await utils.retrySend(vm, item(BLE));
 		expect(sent()).toHaveLength(2);
 		expect(item(BLE).state).toBe('Rejected');
-		expect(vm.sentPayloads[BLE]).toEqual(files('a.jpg'));
+		expect(vm.sends[BLE].payload).toEqual(files('a.jpg'));
 
 		event(other.id, 'Finished', 'Outbound', 'Tab');
 		await utils.retrySend(vm, item(BLE));

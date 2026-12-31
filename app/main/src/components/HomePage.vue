@@ -273,7 +273,7 @@ export default {
 			alwaysAccept: {} as Record<string, boolean>,
 			rates: {} as Record<string, { t: number; bytes: number; speed: number }>,
 			outboundPayload: ref<OutboundPayload | undefined>(),
-			sentPayloads: {} as Record<string, OutboundPayload>,
+			sends: {} as Record<string, { name: string | null; payload: OutboundPayload }>,
 
 			// eslint-disable-next-line no-undef
 			unlisten: Array<UnlistenFn>(),

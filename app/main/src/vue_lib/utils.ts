@@ -4,7 +4,6 @@ import { autostartKey, deviceNameKey, finalStates, trustedKey, DisplayedItem, do
 import { SendInfo } from '@martichou/core_lib/bindings/SendInfo';
 import { ChannelMessage } from '@martichou/core_lib/bindings/ChannelMessage';
 import { EndpointInfo } from '@martichou/core_lib/bindings/EndpointInfo';
-import { OutboundPayload } from '@martichou/core_lib/bindings/OutboundPayload';
 import { ChannelAction } from '@martichou/core_lib';
 import { gt } from 'semver';
 import { setLanguage as applyLanguage } from '../i18n';
@@ -53,9 +52,10 @@ function _displayedItems(vm: TauriVM): Array<DisplayedItem> {
 		const idx = ndisplayed.findIndex((nel) => el.id == nel.id);
 		const elem: DisplayedItem = {
 			id: el.id,
-			// A failure before the handshake carries no metadata; the endpoint
-			// list still knows who was clicked.
+			// A failure before the handshake carries no metadata, but we know
+			// who was clicked.
 			name: el.meta?.source?.name
+				?? vm.sends[el.id]?.name
 				?? vm.endpointsInfo.find((e) => e.id === el.id)?.name
 				?? 'Unknown',
 			deviceType: el.meta?.source?.device_type ?? 'Unknown',
@@ -174,7 +174,7 @@ function removeRequest(vm: TauriVM, id: string) {
 	if (idx !== -1) {
 		vm.requests.splice(idx, 1);
 	}
-	delete vm.sentPayloads[id];
+	delete vm.sends[id];
 }
 
 /** Whether a send to this card can start now. */
@@ -214,7 +214,7 @@ async function sendInfo(vm: TauriVM, eid: string, payload = vm.outboundPayload) 
 	// Immediate feedback: a BLE connect can take seconds (scan + dial), and a
 	// click with no visible reaction reads as a dead button.
 	vm.connectingId = ei.id;
-	vm.sentPayloads[ei.id] = payload;
+	vm.sends[ei.id] = { name: ei.name, payload };
 
 	try {
 		await vm.invoke('send_payload', { message: msg });
@@ -228,9 +228,10 @@ async function sendInfo(vm: TauriVM, eid: string, payload = vm.outboundPayload) 
 /** The card a failed send can go to again: its own, or one of the same name. */
 function retryTarget(vm: TauriVM, item: DisplayedItem): EndpointInfo | undefined {
 	// A receive has nothing to send again.
-	if (!item.outbound || !vm.sentPayloads[item.id]) return undefined;
+	const send = item.outbound ? vm.sends[item.id] : undefined;
+	if (!send) return undefined;
 	return vm.endpointsInfo.find((e) => e.id === item.id)
-		?? vm.endpointsInfo.find((e) => (e.name ?? '') === item.name);
+		?? vm.endpointsInfo.find((e) => !!send.name && e.name === send.name);
 }
 
 /** Send what the failed send carried, whatever has been selected since. */
@@ -238,7 +239,7 @@ async function retrySend(vm: TauriVM, item: DisplayedItem) {
 	const target = retryTarget(vm, item);
 	if (!target || !canSendTo(vm, target.id)) return;
 
-	const payload: OutboundPayload = vm.sentPayloads[item.id];
+	const { payload } = vm.sends[item.id];
 	removeRequest(vm, item.id);
 	await sendInfo(vm, target.id, payload);
 }

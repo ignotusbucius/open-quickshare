@@ -90,7 +90,7 @@ impl MDnsDiscovery {
                                     let fullname = info.get_fullname().to_string();
                                     if TcpStream::connect(&ip_port).await.is_ok() {
                                         let ei = EndpointInfo {
-                                            fullname: fullname.clone(),
+                                            fullname,
                                             id: ip_port,
                                             name: Some(dn),
                                             ip: Some(ip.to_string()),
@@ -101,22 +101,16 @@ impl MDnsDiscovery {
                                             ble_psm: None,
                                         };
                                         info!("ServiceResolved: Resolved a new service: {:?}", ei);
-                                        cache.insert(fullname.clone(), ei.clone());
-                                        let _ = self.sender.send(ei);
+                                        for ei in announce(&mut cache, ei) {
+                                            let _ = self.sender.send(ei);
+                                        }
                                     }
                                 }
                                 ServiceEvent::ServiceRemoved(_, fullname) => {
                                     trace!("ServiceRemoved: checking if should remove {}", fullname);
-                                    // Only remove if it has not been seen in the last cleanup_threshold
-                                    let should_remove = cache.get(&fullname).map(|ei| ei.id.clone());
-
-                                    if let Some(id) = should_remove {
+                                    if let Some(ei) = cache.remove(&fullname) {
                                         info!("ServiceRemoved: Remove a previous service: {}", fullname);
-                                        cache.remove(&fullname);
-                                        let _ = self.sender.send(EndpointInfo {
-                                            id,
-                                            ..Default::default()
-                                        });
+                                        let _ = self.sender.send(removal(ei));
                                     }
                                 }
                                 ServiceEvent::SearchStarted(_) | ServiceEvent::SearchStopped(_) => {}
@@ -130,5 +124,55 @@ impl MDnsDiscovery {
         }
 
         Ok(())
+    }
+}
+
+/// What to send for a resolved service. A device that restarted without a
+/// goodbye (a crash) comes back under the same name but on another port: its
+/// old address has to go first, as no `ServiceRemoved` will follow for it.
+fn announce(
+    cache: &mut HashMap<String, EndpointInfo>,
+    ei: EndpointInfo,
+) -> impl Iterator<Item = EndpointInfo> + use<> {
+    let replaced = cache
+        .insert(ei.fullname.clone(), ei.clone())
+        .filter(|old| old.id != ei.id)
+        .map(removal);
+    replaced.into_iter().chain([ei])
+}
+
+fn removal(ei: EndpointInfo) -> EndpointInfo {
+    EndpointInfo {
+        id: ei.id,
+        ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_device_back_on_another_port_replaces_its_old_address() {
+        let mut cache = HashMap::new();
+        let mut resolve = |id: &str| -> Vec<_> {
+            let ei = EndpointInfo {
+                fullname: "pc._FC9F5ED42C8A._tcp.local.".into(),
+                id: id.into(),
+                present: Some(true),
+                ..Default::default()
+            };
+            announce(&mut cache, ei)
+                .map(|ei| (ei.id, ei.present.is_some()))
+                .collect()
+        };
+        let old = || "192.168.1.2:1000".to_string();
+        let new = || "192.168.1.2:2000".to_string();
+
+        assert_eq!(resolve(&old()), [(old(), true)]);
+        assert_eq!(resolve(&old()), [(old(), true)]);
+        assert_eq!(resolve(&new()), [(old(), false), (new(), true)]);
+        let left: Vec<_> = cache.into_values().map(|ei| removal(ei).id).collect();
+        assert_eq!(left, [new()]);
     }
 }

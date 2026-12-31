@@ -44,6 +44,7 @@ export const autostartKey = "autostart";
 export const realcloseKey = "realclose";
 export const startminimizedKey = "startminimized";
 export const filemanagerMenuKey = 'filemanager_menu';
+export const forceWifiDirectKey = 'force_wifi_direct';
 export const visibilityKey = "visibility";
 export const downloadPathKey = "download_path";
 export const deviceNameKey = "device_name";

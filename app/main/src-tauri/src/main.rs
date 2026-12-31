@@ -24,8 +24,8 @@ use tokio::sync::{broadcast, mpsc, watch};
 use crate::logger::set_up_logging;
 use crate::notification::{send_request_notification, send_temporarily_notification};
 use crate::store::{
-    get_bind, get_device_name, get_download_path, get_port, get_realclose, get_visibility,
-    init_default, set_visibility,
+    get_bind, get_device_name, get_download_path, get_force_wifi_direct, get_port, get_realclose,
+    get_visibility, init_default, set_visibility,
 };
 
 #[cfg(target_os = "linux")]
@@ -114,6 +114,7 @@ async fn run() -> Result<(), anyhow::Error> {
             cmds::open_path,
             cmds::get_device_name,
             cmds::set_device_name,
+            cmds::set_force_wifi_direct,
             cmds::resolve_paste,
             cmds::send_payload,
             cmds::send_to_rs,
@@ -210,6 +211,7 @@ async fn run() -> Result<(), anyhow::Error> {
             let bind = get_bind(app.app_handle());
             let download_path = get_download_path(app.app_handle());
             let device_name = get_device_name(app.app_handle());
+            let force_wifi_direct = get_force_wifi_direct(app.app_handle());
 
             let app_handle = app.app_handle().clone();
             // This is not optimal, but until I find a better way to init log
@@ -221,6 +223,7 @@ async fn run() -> Result<(), anyhow::Error> {
                     // Start the Quick Share service
                     let mut rqs = RQS::new(visibility, port_number, download_path, device_name);
                     rqs.set_bind(&bind);
+                    rqs.set_force_wifi_direct(force_wifi_direct);
                     let (sender_file, ble_receiver) = rqs.run().await.unwrap();
 
                     // Define state for tauri app

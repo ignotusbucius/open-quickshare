@@ -97,6 +97,8 @@
   "fm_added": "Ajouté aux menus des gestionnaires de fichiers",
   "fm_removed": "Retiré des menus des gestionnaires de fichiers",
   "fm_error": "Impossible de mettre à jour les menus des gestionnaires de fichiers",
+  "force_wifi_direct": "Toujours utiliser Wi-Fi Direct",
+  "force_wifi_direct_hint": "Envoie et reçoit les gros fichiers par une liaison directe, même sur un réseau commun. Cet ordinateur quitte son Wi-Fi pendant le transfert. Les appareils sans Bluetooth et les ordinateurs dont le Bluetooth est antérieur à la version 5.0 risquent de ne plus le trouver. L'envoi vers les appareils sans Bluetooth passe par le réseau",
   "keep_history": "Conserver l'historique des transferts",
   "keep_history_hint": "Garde sur cet ordinateur les transferts terminés, y compris le texte reçu",
   "download_folder": "Changer le dossier de téléchargement",

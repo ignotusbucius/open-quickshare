@@ -97,6 +97,8 @@
   "fm_added": "Added to file manager menus",
   "fm_removed": "Removed from file manager menus",
   "fm_error": "Couldn't update the file manager menus",
+  "force_wifi_direct": "Always use Wi-Fi Direct",
+  "force_wifi_direct_hint": "Sends and receives large files over a direct link, even on a shared network. This computer leaves its Wi-Fi during the transfer. Devices without Bluetooth, and computers with Bluetooth older than 5.0, may no longer find it. Devices without Bluetooth are sent to over the network",
   "keep_history": "Keep transfer history",
   "keep_history_hint": "Remembers finished transfers, including received text, on this computer",
   "download_folder": "Change download folder",

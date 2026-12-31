@@ -8,6 +8,16 @@ import { Visibility } from '@martichou/core_lib/bindings/Visibility';
 import { OutboundPayload } from '@martichou/core_lib/bindings/OutboundPayload';
 import { ChannelMessage } from '@martichou/core_lib/bindings/ChannelMessage';
 
+/** What a retry goes by. */
+export interface SentRecord {
+    name: string | null;
+    payload: OutboundPayload;
+    endpointId: string | null;
+    /** Only the device with that endpoint id will do: direct links were forced
+     *  for this send, or for the one it is a retry of. */
+    endpointRequired: boolean;
+}
+
 export interface TauriVM {
 	store: Store;
     isAppInForeground: boolean;
@@ -19,7 +29,7 @@ export interface TauriVM {
     outboundPayload: OutboundPayload | undefined;
     /** Each send, by the id of its card. That card may be gone by the time the
      *  send fails, and a failure to connect says nothing about the device. */
-    sends: Record<string, { name: string | null; payload: OutboundPayload }>;
+    sends: Record<string, SentRecord>;
     /** Sends the phone dropped before it asked its user. */
     handshakeDrops: Set<string>;
     rates: Record<string, { t: number; bytes: number; speed: number }>;
@@ -29,6 +39,7 @@ export interface TauriVM {
     realclose: boolean;
     startminimized: boolean;
     filemanagerMenu: boolean;
+    forceWifiDirect: boolean;
     visibility: Visibility;
     downloadPath: string | undefined;
     hostname: string | undefined;

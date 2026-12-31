@@ -215,6 +215,7 @@ import { Visibility } from '@martichou/core_lib/bindings/Visibility';
 
 import { t } from '../i18n';
 import { loadHistory } from '../vue_lib/history';
+import { SentRecord } from '../vue_lib/helper/ParamsHelper';
 import { ToastNotification, ToDelete, stateToDisplay, autostartKey, numberToVisibility, DisplayedItem, useToastStore, opt, ToastType, utils } from '../vue_lib';
 
 import SettingsModal from '../composables/SettingsModal.vue';
@@ -273,7 +274,7 @@ export default {
 			alwaysAccept: {} as Record<string, boolean>,
 			rates: {} as Record<string, { t: number; bytes: number; speed: number }>,
 			outboundPayload: ref<OutboundPayload | undefined>(),
-			sends: {} as Record<string, { name: string | null; payload: OutboundPayload }>,
+			sends: {} as Record<string, SentRecord>,
 
 			// eslint-disable-next-line no-undef
 			unlisten: Array<UnlistenFn>(),
@@ -284,6 +285,7 @@ export default {
 			realclose: ref<boolean>(false),
 			startminimized: ref<boolean>(false),
 			filemanagerMenu: ref<boolean>(true),
+			forceWifiDirect: ref<boolean>(false),
 			visibility: ref<Visibility>('Visible'),
 			downloadPath: ref<string | undefined>(),
 
@@ -317,6 +319,7 @@ export default {
 			await this.getRealclose(this);
 			await this.getStartMinimized(this);
 			await this.getFileManagerMenu(this);
+			await this.getForceWifiDirect(this);
 			await this.getDownloadPath(this);
 			await this.getKeepHistory(this);
 			await loadHistory();

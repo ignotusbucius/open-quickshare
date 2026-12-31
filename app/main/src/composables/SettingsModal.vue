@@ -153,6 +153,15 @@ function openDownloadPicker() {
 					</label>
 				</div>
 				<div class="form-control hover:bg-gray-500 hover:bg-opacity-10 rounded-xl p-3">
+					<label class="cursor-pointer flex flex-row justify-between items-center gap-3" @click="utils.setForceWifiDirect(vm, !vm.forceWifiDirect)">
+						<span class="flex flex-col">
+							<span class="label-text">{{ t('force_wifi_direct') }}</span>
+							<span class="text-xs opacity-60">{{ t('force_wifi_direct_hint') }}</span>
+						</span>
+						<input type="checkbox" :checked="vm.forceWifiDirect" class="checkbox focus:outline-none">
+					</label>
+				</div>
+				<div class="form-control hover:bg-gray-500 hover:bg-opacity-10 rounded-xl p-3">
 					<label class="cursor-pointer flex flex-row justify-between items-center gap-3" @click="utils.setKeepHistory(vm, !vm.keepHistory)">
 						<span class="flex flex-col">
 							<span class="label-text">{{ t('keep_history') }}</span>

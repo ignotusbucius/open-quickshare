@@ -1,6 +1,6 @@
 import { Visibility } from '@martichou/core_lib/bindings/Visibility';
 import { TauriVM } from './helper/ParamsHelper';
-import { autostartKey, deviceNameKey, finalStates, trustedKey, DisplayedItem, downloadPathKey, numberToVisibility, realcloseKey, startminimizedKey, filemanagerMenuKey, stateToDisplay, visibilityKey, visibilityToNumber } from './types';
+import { autostartKey, deviceNameKey, finalStates, trustedKey, DisplayedItem, downloadPathKey, numberToVisibility, realcloseKey, startminimizedKey, filemanagerMenuKey, forceWifiDirectKey, stateToDisplay, visibilityKey, visibilityToNumber } from './types';
 import { SendInfo } from '@martichou/core_lib/bindings/SendInfo';
 import { ChannelMessage } from '@martichou/core_lib/bindings/ChannelMessage';
 import { EndpointInfo } from '@martichou/core_lib/bindings/EndpointInfo';
@@ -136,6 +136,16 @@ async function getFileManagerMenu(vm: TauriVM) {
 	vm.filemanagerMenu = await vm.store.get(filemanagerMenuKey) ?? true;
 }
 
+/** Large files over a direct link, even if both devices share a network. */
+async function setForceWifiDirect(vm: TauriVM, enabled: boolean) {
+	await vm.invoke('set_force_wifi_direct', { enabled });
+	vm.forceWifiDirect = enabled;
+}
+
+async function getForceWifiDirect(vm: TauriVM) {
+	vm.forceWifiDirect = await vm.store.get(forceWifiDirectKey) ?? false;
+}
+
 async function setVisibility(vm: TauriVM, visibility: Visibility) {
 	await vm.invoke('change_visibility', { message: visibility });
 	await vm.store.set(visibilityKey, visibilityToNumber[visibility]);
@@ -191,7 +201,7 @@ function canSendTo(vm: TauriVM, id: string): boolean {
 	return !request || finalStates.includes(request.state ?? 'Initial');
 }
 
-async function sendInfo(vm: TauriVM, eid: string, payload = vm.outboundPayload) {
+async function sendInfo(vm: TauriVM, eid: string, payload = vm.outboundPayload, endpointRequired = false) {
 	if (payload === undefined || !canSendTo(vm, eid)) return;
 
 	const ei = vm.endpointsInfo.find((el) => el.id === eid);
@@ -209,6 +219,9 @@ async function sendInfo(vm: TauriVM, eid: string, payload = vm.outboundPayload) 
 		ob: payload,
 		ble: isBle,
 		endpoint_id: ei.endpoint_id ?? null,
+		// As it is now: the send may have to wait for an earlier one.
+		force_direct: vm.forceWifiDirect,
+		endpoint_required: endpointRequired,
 	} as SendInfo;
 
 	// An earlier transfer's result would hide the new one, and clearing it
@@ -218,7 +231,12 @@ async function sendInfo(vm: TauriVM, eid: string, payload = vm.outboundPayload) 
 	// Immediate feedback: a BLE connect can take seconds (scan + dial), and a
 	// click with no visible reaction reads as a dead button.
 	vm.connectingId = ei.id;
-	vm.sends[ei.id] = { name: ei.name, payload };
+	vm.sends[ei.id] = {
+		name: ei.name,
+		payload,
+		endpointId: msg.endpoint_id,
+		endpointRequired: msg.force_direct || endpointRequired,
+	};
 
 	try {
 		await vm.invoke('send_payload', { message: msg });
@@ -234,6 +252,11 @@ function retryTarget(vm: TauriVM, item: DisplayedItem): EndpointInfo | undefined
 	// A receive has nothing to send again.
 	const send = item.outbound ? vm.sends[item.id] : undefined;
 	if (!send) return undefined;
+	if (send.endpointRequired) {
+		// Not the same name, nor an address that another device may have by now.
+		const same = vm.endpointsInfo.filter((e) => !!e.endpoint_id && e.endpoint_id === send.endpointId);
+		return same.find((e) => e.id === item.id) ?? same[0];
+	}
 	return vm.endpointsInfo.find((e) => e.id === item.id)
 		?? vm.endpointsInfo.find((e) => !!send.name && e.name === send.name);
 }
@@ -243,9 +266,9 @@ async function retrySend(vm: TauriVM, item: DisplayedItem) {
 	const target = retryTarget(vm, item);
 	if (!target || !canSendTo(vm, target.id)) return;
 
-	const { payload } = vm.sends[item.id];
+	const { payload, endpointRequired } = vm.sends[item.id];
 	removeRequest(vm, item.id);
-	await sendInfo(vm, target.id, payload);
+	await sendInfo(vm, target.id, payload, endpointRequired);
 }
 
 /** Take an event of a transfer into the list. Never waits for anything: a
@@ -262,17 +285,20 @@ function storeMessage(vm: TauriVM, cm: ChannelMessage) {
 		// unassociated Wi-Fi radio is scanning and starving Bluetooth
 		// (it never even shows a consent prompt). Tag it so the card
 		// can explain instead of shrugging "unexpected". A non-BLE id
-		// is a network endpoint; its failures are reachability, not
-		// handshake, so it gets no such tag.
+		// is a network endpoint; unless Bluetooth was used all the same,
+		// its failures are reachability, not handshake, so it gets no
+		// such tag.
 		const prevState = idx !== -1 ? vm.requests.at(idx)?.state : undefined;
-		if (cm.rtype === 'Outbound' && cm.id.startsWith('ble://')
+		if (cm.rtype === 'Outbound' && (cm.id.startsWith('ble://') || cm.over_bluetooth)
 			&& prevState !== 'SendingFiles' && prevState !== 'Finished') {
 			vm.handshakeDrops.add(cm.id);
 		}
 		// A Wi-Fi endpoint that failed to connect is a stale mDNS
 		// card (the device left the network) — remove it so it can't
-		// be clicked again; the live BLE card stays.
-		const eidx = vm.endpointsInfo.findIndex((e) => e.id === cm.id && !e.ble_addr);
+		// be clicked again; the live BLE card stays. A failure over
+		// Bluetooth says nothing about the network, and a retry needs
+		// the card.
+		const eidx = vm.endpointsInfo.findIndex((e) => e.id === cm.id && !e.ble_addr && !cm.over_bluetooth);
 		if (eidx !== -1) vm.endpointsInfo.splice(eidx, 1);
 		vm.toDelete.push({
 			id: cm.id,
@@ -511,6 +537,8 @@ export const utils = {
 	getStartMinimized,
 	setFileManagerMenu,
 	getFileManagerMenu,
+	setForceWifiDirect,
+	getForceWifiDirect,
 	setDeviceName,
 	getDeviceName,
 	getTrusted,

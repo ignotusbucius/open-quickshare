@@ -97,6 +97,8 @@
   "fm_added": "Añadido a los menús de los gestores de archivos",
   "fm_removed": "Quitado de los menús de los gestores de archivos",
   "fm_error": "No se han podido actualizar los menús de los gestores de archivos",
+  "force_wifi_direct": "Usar siempre Wi-Fi Direct",
+  "force_wifi_direct_hint": "Envía y recibe los archivos grandes por un enlace directo, incluso en una red compartida. Este equipo deja su red Wi-Fi durante la transferencia. Es posible que los dispositivos sin Bluetooth y los equipos con un Bluetooth anterior al 5.0 dejen de encontrarlo. A los dispositivos sin Bluetooth se les envía por la red",
   "keep_history": "Guardar el historial de transferencias",
   "keep_history_hint": "Recuerda en este equipo las transferencias terminadas, incluido el texto recibido",
   "download_folder": "Cambiar la carpeta de descargas",

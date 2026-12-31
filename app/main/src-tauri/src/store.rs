@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -25,7 +26,7 @@ pub fn restore(app_handle: &AppHandle) -> bool {
             let _ = BACKUP.set(backup);
             restored
         }
-        // The backup is all there is now: this run must not overwrite it.
+        // This run must not overwrite the only good copy with its defaults.
         Err(e) => {
             eprintln!("couldn't restore the damaged settings: {e}");
             false
@@ -35,17 +36,25 @@ pub fn restore(app_handle: &AppHandle) -> bool {
 
 fn restore_damaged(path: &Path, backup: &Path) -> std::io::Result<bool> {
     let intact = |bytes: &[u8]| serde_json::from_slice::<Settings>(bytes).is_ok();
-    // No file at all is a first start, or the user's way to start over.
-    match std::fs::read(path) {
-        Ok(bytes) if !intact(&bytes) => {}
-        _ => return Ok(false),
-    }
+    let without_backup = match std::fs::read(path) {
+        Ok(bytes) if intact(&bytes) => return Ok(false),
+        // A first start, or the user's way to start over.
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Ok(_) => Ok(false),
+        // May well be intact.
+        Err(e) => Err(e),
+    };
     match std::fs::read(backup) {
-        // Replacing it also works if only the file itself is read-only.
+        // Replacing it also works if only the file itself is inaccessible.
         Ok(bytes) if intact(&bytes) => std::fs::write(path, &bytes)
             .or_else(|_| replace_file(path, &bytes))
             .map(|()| true),
-        _ => Ok(false),
+        Err(e) if e.kind() != ErrorKind::NotFound => {
+            // Out of the way of the next save, for the user to recover.
+            std::fs::rename(backup, backup.with_extension("unreadable"))?;
+            without_backup
+        }
+        _ => without_backup,
     }
 }
 
@@ -283,6 +292,16 @@ mod tests {
         std::fs::write(&path, "").unwrap();
         std::fs::write(&backup, "").unwrap();
         assert!(!restore_damaged(&path, &backup).unwrap());
+
+        // A directory stands for a file that can't be read, even by root.
+        std::fs::remove_file(&backup).unwrap();
+        std::fs::create_dir(&backup).unwrap();
+        assert!(!restore_damaged(&path, &backup).unwrap());
+        assert!(!backup.exists());
+        assert!(dir.join(".settings.json.unreadable").exists());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(restore_damaged(&path, &backup).is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

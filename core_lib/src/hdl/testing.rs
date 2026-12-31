@@ -51,7 +51,10 @@ pub(crate) async fn patiently<T>(work: impl Future<Output = T>) -> T {
 
 /// The next connection to a network the test hosts.
 pub(crate) async fn accepted(listener: &TcpListener) -> TcpStream {
-    patiently(listener.accept()).await.unwrap().0
+    let tcp = patiently(listener.accept()).await.unwrap().0;
+    // A paused clock doesn't wait for the acknowledgement of a small packet.
+    tcp.set_nodelay(true).unwrap();
+    tcp
 }
 
 /// Give a session the keys of a finished handshake. The two ends of one
@@ -69,6 +72,7 @@ pub(crate) struct Peer<S> {
     pub socket: S,
     rx_buf: Vec<u8>,
     sent: i32,
+    received: i32,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Peer<S> {
@@ -77,6 +81,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Peer<S> {
             socket,
             rx_buf: Vec::new(),
             sent: 0,
+            received: 0,
         }
     }
 
@@ -86,6 +91,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Peer<S> {
             socket,
             rx_buf: Vec::new(),
             sent: self.sent,
+            received: self.received,
         }
     }
 
@@ -140,6 +146,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Peer<S> {
         cipher.set_auto_padding(true);
         let message = cipher.cbc_decrypt(hb.header.iv(), &hb.body);
         let message = DeviceToDeviceMessage::decode(&*message).unwrap();
+        self.received += 1;
+        assert_eq!(message.sequence_number(), self.received);
         Some(OfflineFrame::decode(message.message()).unwrap())
     }
 
@@ -451,9 +459,9 @@ impl TestFile {
 
     /// The path only.
     pub fn missing() -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        Self(std::env::temp_dir().join(format!("oqs-test-{}-{n}.txt", std::process::id())))
+        // Not the process id: runs in containers can share it and the directory.
+        let name = format!("oqs-test-{:016x}.txt", rand::random::<u64>());
+        Self(std::env::temp_dir().join(name))
     }
 
     pub fn path(&self) -> String {

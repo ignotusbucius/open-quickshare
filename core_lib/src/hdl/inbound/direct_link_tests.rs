@@ -235,8 +235,14 @@ async fn an_ack_is_consumed_and_only_waited_for_if_announced() {
         r.peer
             .send(upgrade(EventType::SafeToClosePriorChannel, None))
             .await;
-        // The next frame on the new channel is read as what it is.
+        // The next frame on the new channel is read as what it is, and ours
+        // follow the last one the peer got.
         let mut peer = r.peer.on(tcp);
+        peer.send(keepalive(false)).await;
+        assert_eq!(
+            frame_type(&peer.recv().await.unwrap()),
+            FrameType::KeepAlive
+        );
         peer.send_sharing(&cancel()).await;
         let (ir, e) = ended(run).await;
         assert!(is_not_an_error(&e), "{e}");

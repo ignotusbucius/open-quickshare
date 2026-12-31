@@ -2404,9 +2404,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
             signature: result.into_bytes().to_vec(),
         };
 
-        self.send_frame(smsg.encode_to_vec()).await?;
-
-        Ok(())
+        let sent = self.send_frame(smsg.encode_to_vec()).await;
+        if sent.is_err() {
+            // The peer counts what it gets, and goes on counting on the next
+            // channel.
+            self.state.server_seq -= 1;
+        }
+        sent
     }
 
     /// Answer a ping, but not the answer to one of ours: two sides doing that

@@ -440,6 +440,42 @@ async fn the_users_cancel_is_seen_during_an_upgrade() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn both_users_cancelling_at_once_is_reported_once() {
+    let mut s = send();
+    let run = tokio::spawn(run(s.or));
+    introduced(&mut s.peer).await;
+    advance(&mut s.peer, &s.nm, Stage::OfferWait, 0).await;
+    s.peer.send_sharing(&cancel()).await;
+    reported(&mut s.ui, ID, TransferState::Cancelled).await;
+    command(&s.sender, ID, TransferAction::TransferCancel);
+    let (or, e) = ended(run).await;
+    assert!(is_not_an_error(&e));
+    assert!(or.commands.cancel.is_cancelled());
+    assert_eq!(states(&mut s.ui, ID), []);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_peer_that_stops_reading_cannot_keep_the_radio() {
+    for stage in [Stage::OfferWait, Stage::Join, Stage::HostedWait] {
+        let mut s = send();
+        let run = tokio::spawn(run(s.or));
+        introduced(&mut s.peer).await;
+        advance(&mut s.peer, &s.nm, stage, 13).await;
+        let start = Instant::now();
+        ping_without_reading(&mut s.peer).await;
+        let (or, e) = ended(run).await;
+        assert!(ends_session(&e) && !is_not_an_error(&e), "{stage:?}: {e}");
+        assert!(
+            start.elapsed() < WRITE_LIMIT + Duration::from_secs(1),
+            "{stage:?}"
+        );
+        drop(or);
+        s.radio.free().await;
+        assert_eq!(s.nm.active().as_deref(), Some("Home"));
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_cancel_that_waits_when_the_receiver_accepts_keeps_the_radio_alone() {
     // The very moment the session turns to the upgrade.
     let mut s = send();

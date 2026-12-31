@@ -17,6 +17,10 @@ use crate::utils::read_frame_resumable;
 
 /// How long a peer that no longer reads can hold up the end of a session.
 pub(crate) const GOODBYE_LIMIT: Duration = Duration::from_secs(2);
+/// A single frame that can't be written for this long means the peer stopped
+/// reading: end cleanly instead of hanging the transfer, the UI and, during an
+/// upgrade, the Wi-Fi radio.
+pub(crate) const WRITE_LIMIT: Duration = Duration::from_secs(20);
 /// Nearby drops a peer it has not heard from for 30 s.
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
 /// How long the introduction on a new channel, and its answer, may take.

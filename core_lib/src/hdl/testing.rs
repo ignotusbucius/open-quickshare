@@ -414,6 +414,29 @@ pub(crate) fn states(ui: &mut broadcast::Receiver<ChannelMessage>, id: &str) -> 
     }
 }
 
+/// Wait until `state` is reported for `id`.
+pub(crate) async fn reported(
+    ui: &mut broadcast::Receiver<ChannelMessage>,
+    id: &str,
+    state: TransferState,
+) {
+    loop {
+        let msg = patiently(ui.recv()).await.unwrap();
+        if msg.id == id && msg.msg.as_client().and_then(|c| c.state.as_ref()) == Some(&state) {
+            return;
+        }
+    }
+}
+
+/// Ping without reading the answers, until the session no longer reads either.
+pub(crate) async fn ping_without_reading<S: AsyncRead + AsyncWrite + Unpin>(peer: &mut Peer<S>) {
+    let second = std::time::Duration::from_secs(1);
+    while tokio::time::timeout(second, peer.send(keepalive(false)))
+        .await
+        .is_ok()
+    {}
+}
+
 /// A file of its own, removed afterwards.
 pub(crate) struct TestFile(pub PathBuf);
 

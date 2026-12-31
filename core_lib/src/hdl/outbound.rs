@@ -20,8 +20,8 @@ use tokio::sync::broadcast::Sender;
 
 use super::info::{InternalFileInfo, TransferMetadata, TransferPayload, TransferPayloadKind};
 use super::{
-    Commands, GOODBYE_LIMIT, InnerState, SessionLost, TransferState, UpgradeTimes, ends_session,
-    introduce_ourselves, keepalive_ticks, progress_due,
+    Commands, GOODBYE_LIMIT, InnerState, SessionLost, TransferState, UpgradeTimes, WRITE_LIMIT,
+    ends_session, introduce_ourselves, keepalive_ticks, progress_due,
 };
 #[cfg(all(feature = "experimental", target_os = "linux"))]
 use super::{Radio, accept_introduction, connect_to_host};
@@ -124,9 +124,6 @@ const BWU_LAN_OFF_SUBNET_TIMEOUT: Duration = Duration::from_millis(1500);
 /// Cap `UPGRADE_FAILURE` fallback rounds in one negotiation so a looping peer
 /// cannot keep us spinning indefinitely.
 const BWU_MAX_FALLBACKS: u8 = 4;
-/// A single chunk write that blocks this long means the peer stopped reading;
-/// abort cleanly instead of hanging the transfer (and the UI).
-const CHUNK_WRITE_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long the receiver gets to finish and hang up after the last file.
 const CLOSE_GRACE: Duration = Duration::from_secs(15);
 /// Payload chunk size over a pure-BLE link. Each file chunk becomes one
@@ -1965,9 +1962,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
 							}),
 						};
 
-                        tokio::time::timeout(CHUNK_WRITE_TIMEOUT, self.encrypt_and_send(&wrapper))
-                            .await
-                            .map_err(|_| anyhow!("chunk write stalled (peer stopped reading)"))??;
+                        self.encrypt_and_send(&wrapper).await?;
                         let complete = self
                             .state
                             .transfer_metadata
@@ -2022,12 +2017,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
 								}),
 							};
 
-                            tokio::time::timeout(
-                                CHUNK_WRITE_TIMEOUT,
-                                self.encrypt_and_send(&wrapper),
-                            )
-                            .await
-                            .map_err(|_| anyhow!("chunk write stalled (peer stopped reading)"))??;
+                            self.encrypt_and_send(&wrapper).await?;
                             break;
                         }
                     }
@@ -2056,8 +2046,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
 
     /// End the session in `state` and tell the peer. The peer may be gone
     /// already or no longer read, which must not change how the session ends.
+    /// Nor does a Cancel that interrupts the end: the first state stays.
     async fn end_session(&mut self, state: TransferState) -> anyhow::Error {
-        self.update_state(|e| e.state = state, true).await;
+        if !self.state.state.is_final() {
+            self.update_state(|e| e.state = state, true).await;
+        }
         let _ = tokio::time::timeout(GOODBYE_LIMIT, self.disconnection()).await;
         anyhow!(crate::errors::AppError::NotAnError)
     }
@@ -2472,9 +2465,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
             self.socket.write_all(&prefixed_length).await?;
             self.socket.flush().await
         };
-        write
-            .await
-            .map_err(|e| anyhow::Error::from(e).context(SessionLost))?;
+        match tokio::time::timeout(WRITE_LIMIT, write).await {
+            Ok(r) => r.map_err(|e| anyhow::Error::from(e).context(SessionLost))?,
+            Err(_) => return Err(anyhow!("the peer stopped reading").context(SessionLost)),
+        }
         self.writing = false;
 
         Ok(())

@@ -16,7 +16,9 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::broadcast::Sender;
 
-use super::{Commands, GOODBYE_LIMIT, InnerState, SessionLost, TransferState, progress_due};
+use super::{
+    Commands, GOODBYE_LIMIT, InnerState, SessionLost, TransferState, WRITE_LIMIT, progress_due,
+};
 #[cfg(all(feature = "experimental", target_os = "linux"))]
 use super::{
     Radio, RadioLease, UpgradeTimes, accept_introduction, connect_to_host, ends_session,
@@ -1555,8 +1557,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
 
     /// End the session in `state` and tell the peer. The peer may be gone
     /// already or no longer read, which must not change how the session ends.
+    /// Nor does a Cancel that interrupts the end: the first state stays.
     async fn end_session(&mut self, state: TransferState) -> anyhow::Error {
-        self.update_state(|e| e.state = state, true).await;
+        if !self.state.state.is_final() {
+            self.update_state(|e| e.state = state, true).await;
+        }
         let _ = tokio::time::timeout(GOODBYE_LIMIT, self.disconnection()).await;
         anyhow!(crate::errors::AppError::NotAnError)
     }
@@ -1894,9 +1899,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
             self.socket.write_all(&prefixed_length).await?;
             self.socket.flush().await
         };
-        write
-            .await
-            .map_err(|e| anyhow::Error::from(e).context(SessionLost))?;
+        match tokio::time::timeout(WRITE_LIMIT, write).await {
+            Ok(r) => r.map_err(|e| anyhow::Error::from(e).context(SessionLost))?,
+            Err(_) => return Err(anyhow!("the peer stopped reading").context(SessionLost)),
+        }
         self.writing = false;
 
         Ok(())
@@ -2036,10 +2042,13 @@ impl InboundRequest<crate::hdl::MigratableStream> {
                 _ = keepalive.tick() => self.send_keepalive(false).await?,
                 frame = self.read_encrypted_offline_frame() => {
                     let offline = frame?;
-                    if offline.v1.as_ref().map(|v| v.r#type())
-                        == Some(FrameType::BandwidthUpgradeNegotiation)
+                    if let Some(v1) = offline.v1.as_ref()
+                        && v1.r#type() == FrameType::BandwidthUpgradeNegotiation
                     {
-                        debug!("BWU: busy, ignoring {offline:?}");
+                        // Not the whole frame: an offer holds a password.
+                        let bwu = v1.bandwidth_upgrade_negotiation.as_ref();
+                        let event = bwu.map(|b| b.event_type());
+                        debug!("BWU: busy, ignoring event {event:?}");
                         continue;
                     }
                     self.during_upgrade(offline).await?;

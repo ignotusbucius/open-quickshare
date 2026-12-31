@@ -337,6 +337,42 @@ async fn the_users_cancel_is_seen_during_an_upgrade() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn both_users_cancelling_at_once_is_reported_once() {
+    let (ir, mut r) = receive();
+    let run = tokio::spawn(run(ir));
+    consent(&mut r, LARGE).await;
+    advance(&mut r, Stage::RoleSwitch, 0).await;
+    r.peer.send_sharing(&cancel()).await;
+    reported(&mut r.ui, ID, TransferState::Cancelled).await;
+    command(&r.sender, ID, TransferAction::TransferCancel);
+    let (ir, e) = ended(run).await;
+    assert!(is_not_an_error(&e));
+    assert!(ir.commands.cancel.is_cancelled());
+    assert_eq!(states(&mut r.ui, ID), []);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_peer_that_stops_reading_cannot_keep_the_radio() {
+    for stage in [Stage::RoleSwitch, Stage::Join, Stage::HostedWait] {
+        let (ir, mut r) = receive();
+        let run = tokio::spawn(run(ir));
+        consent(&mut r, LARGE).await;
+        advance(&mut r, stage, 23).await;
+        let start = Instant::now();
+        ping_without_reading(&mut r.peer).await;
+        let (ir, e) = ended(run).await;
+        assert!(ends_session(&e) && !is_not_an_error(&e), "{stage:?}: {e}");
+        assert!(
+            start.elapsed() < WRITE_LIMIT + Duration::from_secs(1),
+            "{stage:?}"
+        );
+        drop(ir);
+        r.radio.free().await;
+        assert_eq!(r.nm.active().as_deref(), Some("Home"));
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn the_last_chunk_during_the_drain_finishes_the_receive() {
     let (ir, mut r) = receive();
     let run = tokio::spawn(run(ir));

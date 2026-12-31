@@ -18,6 +18,9 @@ pub struct MessageClient {
     pub kind: TransferKind,
     pub state: Option<TransferState>,
     pub metadata: Option<TransferMetadata>,
+    /// A send that began over Bluetooth, though it may have moved to Wi-Fi
+    /// since. Its failure says nothing about the way over the network.
+    pub over_bluetooth: bool,
 }
 
 // TODO: This should be separate structs

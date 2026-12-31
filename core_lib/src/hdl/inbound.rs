@@ -1953,6 +1953,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
                 kind: TransferKind::Inbound,
                 state: Some(self.state.state.clone()),
                 metadata: self.state.transfer_metadata.clone(),
+                over_bluetooth: false,
             }),
         });
         // Add a small sleep timer to allow the Tokio runtime to have

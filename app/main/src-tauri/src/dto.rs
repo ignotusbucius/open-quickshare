@@ -104,6 +104,9 @@ pub struct FrontChannelMessage {
     pub state: Option<TransferState>,
     #[serde(default)]
     pub meta: Option<FrontMeta>,
+    /// A send that began over Bluetooth, though it may have moved to Wi-Fi since.
+    #[serde(default)]
+    pub over_bluetooth: bool,
 }
 
 impl FrontChannelMessage {
@@ -124,6 +127,7 @@ impl FrontChannelMessage {
             }),
             state: client.state,
             meta: client.metadata.map(FrontMeta::from_lib),
+            over_bluetooth: client.over_bluetooth,
         })
     }
 
@@ -159,5 +163,43 @@ pub fn to_lib_message(fm: FrontChannelMessage) -> ChannelMessage {
     ChannelMessage {
         id: fm.id,
         msg: Message::Lib { action },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failure_over_bluetooth_reaches_the_window() {
+        for over_bluetooth in [true, false] {
+            let message = ChannelMessage {
+                id: "192.168.1.7:4000".to_owned(),
+                msg: Message::Client(MessageClient {
+                    kind: TransferKind::Outbound,
+                    state: Some(TransferState::Disconnected),
+                    metadata: None,
+                    over_bluetooth,
+                }),
+            };
+            let front = FrontChannelMessage::from_lib(message).unwrap();
+            let json = serde_json::to_value(front).unwrap();
+            assert_eq!(json["over_bluetooth"], over_bluetooth);
+            assert_eq!(json["state"], "Disconnected");
+        }
+    }
+
+    #[test]
+    fn a_command_of_the_window_does_not_say_how() {
+        let command = r#"{"id":"a","direction":"FrontToLib","action":"AcceptTransfer",
+                          "rtype":null,"state":null,"meta":null}"#;
+        let command: FrontChannelMessage = serde_json::from_str(command).unwrap();
+        assert!(!command.over_bluetooth);
+        assert!(matches!(
+            to_lib_message(command).msg,
+            Message::Lib {
+                action: TransferAction::ConsentAccept
+            }
+        ));
     }
 }

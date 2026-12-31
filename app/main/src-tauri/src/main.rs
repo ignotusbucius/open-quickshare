@@ -486,6 +486,7 @@ mod tests {
                 kind: TransferKind::Outbound,
                 state: Some(state),
                 metadata: None,
+                over_bluetooth: false,
             }),
         }
     }

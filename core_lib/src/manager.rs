@@ -119,7 +119,7 @@ impl TcpServer {
                         error!("{INNER_NAME}: error sending: {}", e);
                         // Surface the failure -- a click that only dies in the
                         // log looks like a dead button in the UI.
-                        self.report_disconnected(report_id);
+                        self.report_disconnected(report_id, false);
                     }
                 }
                 _ = refresh.tick() => self.listeners.refresh().await,
@@ -159,7 +159,8 @@ impl TcpServer {
                                                 msg: channel::Message::Client(MessageClient {
                                                     kind: TransferKind::Inbound,
                                                     state: Some(TransferState::Disconnected),
-                                                    metadata: Default::default()
+                                                    metadata: Default::default(),
+                                                    over_bluetooth: false,
                                                 }),
                                             });
                                         }
@@ -452,16 +453,17 @@ impl TcpServer {
             "{INNER_NAME}: error while handling client: {e:#} ({:?})",
             or.state.state
         );
-        self.report_disconnected(report_id);
+        self.report_disconnected(report_id, or.over_bluetooth);
     }
 
-    fn report_disconnected(&self, id: String) {
+    fn report_disconnected(&self, id: String, over_bluetooth: bool) {
         let _ = self.sender.send(ChannelMessage {
             id,
             msg: channel::Message::Client(MessageClient {
                 kind: TransferKind::Outbound,
                 state: Some(TransferState::Disconnected),
                 metadata: Default::default(),
+                over_bluetooth,
             }),
         });
     }

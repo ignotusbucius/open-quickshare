@@ -178,6 +178,8 @@ pub struct OutboundRequest<S = TcpStream> {
     /// require the payload over a bandwidth-upgraded channel even when the
     /// initial connection is already TCP, so the upgrade wait runs for them.
     peer_os: Option<i32>,
+    /// Whether the session started over Bluetooth.
+    pub(crate) over_bluetooth: bool,
     /// Set once a Wi-Fi Direct/hotspot offer has been declined to nudge the
     /// phone into re-evaluating (the LAN-preference dance in
     /// [`Self::try_wifi_upgrade_client`]); the next offer is taken as-is.
@@ -218,6 +220,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
     ) -> Self {
         let commands = Commands::subscribe(&sender, id.clone());
         let OutboundPayload::Files(files) = &payload;
+        let over_bluetooth = socket.is_low_bandwidth();
 
         Self {
             endpoint_id,
@@ -250,6 +253,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
             mediums: vec![Medium::WifiLan.into()],
             pending_bwu: None,
             peer_os: None,
+            over_bluetooth,
             bwu_declined_direct: false,
             #[cfg(all(feature = "experimental", target_os = "linux"))]
             radio: Radio::shared(),
@@ -2528,6 +2532,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                 kind: TransferKind::Outbound,
                 state: Some(self.state.state.clone()),
                 metadata: self.state.transfer_metadata.clone(),
+                over_bluetooth: self.over_bluetooth,
             }),
         });
         // Add a small sleep timer to allow the Tokio runtime to have

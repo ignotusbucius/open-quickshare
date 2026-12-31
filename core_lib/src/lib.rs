@@ -310,6 +310,11 @@ impl RQS {
             .as_ref()
             .ok_or_else(|| anyhow!("The service wasn't first started"))?;
 
+        // A discovery still running would be out of reach afterwards, and keep
+        // the service from ever stopping.
+        if let Some(previous) = self.discovery_ctk.take() {
+            previous.cancel();
+        }
         let ctk = CancellationToken::new();
         self.discovery_ctk = Some(ctk.clone());
 

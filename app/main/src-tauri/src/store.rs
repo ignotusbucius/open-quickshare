@@ -7,13 +7,15 @@ use tauri_plugin_store::{Store, StoreExt};
 fn _get_store(app_handle: &AppHandle) -> Arc<Store<Wry>> {
     app_handle
         .store_builder(".settings.json")
-        .auto_save(Duration::from_millis(100))
+        // Saves within `set`: a delayed save could start just as we exit, and
+        // cut short it leaves the file empty.
+        .auto_save(Duration::ZERO)
         .build()
         .unwrap()
 }
 
-/// Finishes saving what was set, which otherwise happens some time later. To be
-/// called before exiting other than through Tauri, which does it by itself.
+/// Waits for a save under way, e.g. from the frontend. To be called before
+/// exiting other than through Tauri, which does it by itself.
 pub fn flush(app_handle: &AppHandle) {
     if let Err(e) = _get_store(app_handle).save() {
         warn!("couldn't save the settings: {e}");

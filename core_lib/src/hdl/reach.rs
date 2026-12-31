@@ -4,7 +4,7 @@
 //! that sees us there connects over the LAN, and can't be moved off it. Without
 //! that setting nothing here asks BlueZ for anything, except whether the adapter
 //! is on, once, to follow it from then on.
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::pin::pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -12,11 +12,11 @@ use std::time::Duration;
 
 use bluer::adv::{Advertisement, AdvertisementHandle};
 use bluer::{Adapter, AdapterEvent, AdapterProperty, Address, AddressType};
-use dbus::arg::{PropMap, prop_cast};
 use futures::{Stream, StreamExt};
 use tokio::sync::watch;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
+use zbus::zvariant::{OwnedValue, Type};
 
 use crate::hdl::{BleStatus, is_phone_address, receiving_from};
 
@@ -37,13 +37,25 @@ const LIST_LIMIT: Duration = Duration::from_secs(5);
 /// Hard cap on what we ask over the bus ourselves.
 const BUS_LIMIT: Duration = Duration::from_secs(2);
 
-/// Ask something over a bus connection of our own. The limit also covers opening
-/// that, which libdbus would wait 25 s for.
-async fn on_bus<T: Send + 'static>(
-    ask: impl FnOnce() -> Result<T, dbus::Error> + Send + 'static,
+/// Call a method that takes a string, over a bus connection of our own: bluer
+/// doesn't share its one. Nothing goes on after the limit, or once this is
+/// dropped. With libdbus, opening the connection would hold up every other one,
+/// and our exit, for 25 s or longer if the bus doesn't answer.
+async fn ask_bus<T: serde::de::DeserializeOwned + Type>(
+    service: &str,
+    path: &str,
+    interface: &str,
+    method: &str,
+    arg: &str,
 ) -> Result<T, anyhow::Error> {
-    let asked = tokio::task::spawn_blocking(ask);
-    Ok(tokio::time::timeout(BUS_LIMIT, asked).await???)
+    let asked = async {
+        let bus = zbus::Connection::system().await?;
+        let reply = bus
+            .call_method(Some(service), path, Some(interface), method, &(arg,))
+            .await?;
+        reply.body().deserialize()
+    };
+    Ok(tokio::time::timeout(BUS_LIMIT, asked).await??)
 }
 
 /// A device that BlueZ is connected to.
@@ -75,14 +87,11 @@ pub(crate) trait BleAdapter: Send + Sync + 'static {
     fn is_connected(&self, peer: Address) -> impl Future<Output = bool> + Send;
 }
 
-/// The unique bus name of BlueZ. bluer doesn't tell, so this takes a connection
-/// of its own.
-fn bluez_owner() -> Result<String, dbus::Error> {
-    let bus = dbus::blocking::Connection::new_system()?;
-    let name = "org.freedesktop.DBus";
-    let proxy = bus.with_proxy(name, "/org/freedesktop/DBus", BUS_LIMIT);
-    let (owner,) = proxy.method_call(name, "GetNameOwner", ("org.bluez",))?;
-    Ok(owner)
+/// The unique bus name of BlueZ.
+async fn bluez_owner() -> Result<String, anyhow::Error> {
+    let bus = "org.freedesktop.DBus";
+    let path = "/org/freedesktop/DBus";
+    ask_bus(bus, path, bus, "GetNameOwner", "org.bluez").await
 }
 
 /// The LE side of a connection. The device itself also counts as connected if
@@ -96,25 +105,26 @@ struct LeLink {
 
 impl LeLink {
     /// Nothing if BlueZ is too old to tell. bluer doesn't know of this.
-    fn ask(adapter: &str, peer: Address) -> Result<Option<Self>, dbus::Error> {
-        let bus = dbus::blocking::Connection::new_system()?;
+    async fn of(adapter: &str, peer: Address) -> Option<Self> {
         let device = peer.to_string().replace(':', "_");
         let path = format!("/org/bluez/{adapter}/dev_{device}");
-        let proxy = bus.with_proxy("org.bluez", path, BUS_LIMIT);
-        let (link,): (PropMap,) = proxy.method_call(
-            "org.freedesktop.DBus.Properties",
+        let properties = "org.freedesktop.DBus.Properties";
+        let link: HashMap<String, OwnedValue> = ask_bus(
+            "org.bluez",
+            &path,
+            properties,
             "GetAll",
-            ("org.bluez.Bearer.LE1",),
-        )?;
-        Ok(prop_cast(&link, "Connected").map(|connected| Self {
-            connected: *connected,
-            came_in: prop_cast::<String>(&link, "Role").map(|role| role == "central"),
-        }))
-    }
-
-    async fn of(adapter: &Adapter, peer: Address) -> Option<Self> {
-        let adapter = adapter.name().to_owned();
-        on_bus(move || Self::ask(&adapter, peer)).await.ok()?
+            "org.bluez.Bearer.LE1",
+        )
+        .await
+        .ok()?;
+        Some(Self {
+            connected: link.get("Connected")?.downcast_ref().ok()?,
+            came_in: link
+                .get("Role")
+                .and_then(|role| role.downcast_ref::<&str>().ok())
+                .map(|role| role == "central"),
+        })
     }
 }
 
@@ -134,7 +144,7 @@ impl BleAdapter for Adapter {
     }
 
     async fn daemon(&self) -> Option<String> {
-        on_bus(bluez_owner)
+        bluez_owner()
             .await
             .inspect_err(|e| warn!("{INNER_NAME}: can't tell which bluetoothd is running: {e}"))
             .ok()
@@ -149,7 +159,7 @@ impl BleAdapter for Adapter {
             if matches!(device.is_connected().await, Ok(true))
                 && let Ok(kind) = device.address_type().await
             {
-                let link = LeLink::of(self, peer).await;
+                let link = LeLink::of(self.name(), peer).await;
                 connected.push(Connection {
                     peer,
                     random: kind == AddressType::LeRandom,
@@ -172,7 +182,7 @@ impl BleAdapter for Adapter {
             return true;
         }
         // That can be Classic Bluetooth, for as long as the phone is around.
-        match LeLink::of(self, peer).await {
+        match LeLink::of(self.name(), peer).await {
             Some(link) => link.connected,
             None => receiving_from(peer),
         }

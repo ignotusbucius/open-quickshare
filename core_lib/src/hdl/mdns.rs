@@ -200,6 +200,9 @@ impl<D: Daemon> MDnsServer<D> {
                         *self.forced_receiver.borrow(),
                         &self.ble_status_receiver.borrow(),
                     );
+                    if ctk.is_cancelled() || self.visibility_receiver.has_changed().unwrap_or(false) {
+                        continue;
+                    }
                     if visibility == Visibility::Invisible || withdrawn {
                         self.daemon.unregister(self.service_info.get_fullname())?;
                     } else {
@@ -215,6 +218,11 @@ impl<D: Daemon> MDnsServer<D> {
                         *self.forced_receiver.borrow(),
                         &self.ble_status_receiver.borrow(),
                     );
+                    // Bluetooth can be down because we quit or got hidden just
+                    // now, after this branch was picked.
+                    if ctk.is_cancelled() || self.visibility_receiver.has_changed().unwrap_or(false) {
+                        continue;
+                    }
                     if withdraw == withdrawn {
                         continue;
                     }
@@ -491,5 +499,48 @@ mod tests {
         ctk.cancel();
         run.await.unwrap().unwrap();
         assert_eq!(daemon.log().await, ["unregister"]);
+    }
+
+    /// The same with the other tasks on other threads, at any moment.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn is_not_announced_while_everything_stops() {
+        let service_info = MDnsServer::build_service(*b"HFMo", 1, DeviceType::Laptop).unwrap();
+        for i in 0..4000 {
+            let daemon = FakeDaemon::default();
+            let (_nudge, ble_receiver) = tokio::sync::broadcast::channel(5);
+            let visibility = watch::Sender::new(Visibility::Invisible);
+            let forced = watch::Sender::new(true);
+            let ble = watch::Sender::new(complete());
+            let mut server = MDnsServer {
+                daemon: daemon.clone(),
+                service_info: service_info.clone(),
+                ble_receiver,
+                visibility_receiver: visibility.subscribe(),
+                visibility_sender: Arc::new(Mutex::new(watch::Sender::new(Visibility::Visible))),
+                forced_receiver: forced.subscribe(),
+                ble_status_receiver: ble.subscribe(),
+            };
+            visibility.send_replace(Visibility::Visible);
+            let ctk = CancellationToken::new();
+            let stop = ctk.clone();
+            let run = tokio::spawn(async move { server.run(stop).await });
+            while daemon.0.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+            // Something ordinary wakes it up.
+            ble.send_modify(|s| s.registrations += 1);
+            for _ in 0..i % 200 {
+                std::hint::spin_loop();
+            }
+            if i % 2 == 0 {
+                visibility.send_replace(Visibility::Invisible);
+            } else {
+                ctk.cancel();
+            }
+            ble.send_modify(|s| s.gatt = None);
+            ctk.cancel();
+            run.await.unwrap().unwrap();
+            assert!(!daemon.0.lock().unwrap().contains(&"register"), "{i}");
+        }
     }
 }

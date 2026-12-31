@@ -11,8 +11,9 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::channel::{self, ChannelMessage, TransferAction};
 use crate::errors::AppError;
-use crate::location_nearby_connections::OfflineFrame;
 use crate::location_nearby_connections::bandwidth_upgrade_negotiation_frame::EventType;
+use crate::location_nearby_connections::v1_frame::FrameType;
+use crate::location_nearby_connections::{BandwidthUpgradeNegotiationFrame, OfflineFrame};
 use crate::utils::read_frame_resumable;
 
 /// How long a peer that no longer reads can hold up the end of a session.
@@ -149,10 +150,23 @@ async fn send_plain_frame<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-/// The bandwidth-upgrade event of an encoded `OfflineFrame`, if it is one.
-fn upgrade_event(data: &[u8]) -> Option<EventType> {
+/// The bandwidth-upgrade frame in an encoded `OfflineFrame`, if it is one.
+fn upgrade_frame(data: &[u8]) -> Option<BandwidthUpgradeNegotiationFrame> {
     let v1 = OfflineFrame::decode(data).ok()?.v1?;
-    Some(v1.bandwidth_upgrade_negotiation?.event_type())
+    if v1.r#type() != FrameType::BandwidthUpgradeNegotiation {
+        return None;
+    }
+    v1.bandwidth_upgrade_negotiation
+}
+
+/// Whether this is a peer saying who it is.
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+fn is_introduction(data: &[u8]) -> bool {
+    upgrade_frame(data).is_some_and(|f| {
+        f.event_type() == EventType::ClientIntroduction
+            && f.client_introduction
+                .is_some_and(|i| !i.endpoint_id().is_empty())
+    })
 }
 
 /// Introduce ourselves on a new channel the peer listens on. From here on the
@@ -169,7 +183,9 @@ pub(crate) async fn introduce_ourselves<S: AsyncRead + AsyncWrite + Unpin>(
         // for the first frame of the session on this channel.
         if wants_ack {
             let answer = read_plain_frame(stream).await?;
-            if upgrade_event(&answer) != Some(EventType::ClientIntroductionAck) {
+            // Google's has no body.
+            let event = upgrade_frame(&answer).map(|f| f.event_type());
+            if event != Some(EventType::ClientIntroductionAck) {
                 return Err(anyhow!("not a CLIENT_INTRODUCTION_ACK"));
             }
         }
@@ -191,7 +207,7 @@ pub(crate) async fn accept_introduction<S: AsyncRead + AsyncWrite + Unpin>(
     ack: &OfflineFrame,
 ) -> Result<bool, anyhow::Error> {
     match tokio::time::timeout(INTRODUCTION_LIMIT, read_plain_frame(stream)).await {
-        Ok(Ok(f)) if upgrade_event(&f) == Some(EventType::ClientIntroduction) => {}
+        Ok(Ok(f)) if is_introduction(&f) => {}
         Ok(Ok(_)) => {
             warn!("BWU: the peer sent something else than its introduction");
             return Ok(false);

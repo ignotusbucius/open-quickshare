@@ -641,18 +641,18 @@ async fn a_frame_cut_in_two_by_the_phones_arrival_is_read_whole() {
 
 #[tokio::test(start_paused = true)]
 async fn a_hosted_link_needs_an_introduction() {
-    for wrong in [false, true] {
+    for wrong in [None, Some(keepalive(false)), Some(empty_introduction())] {
         let mut s = send();
         let run = tokio::spawn(run(s.or));
         introduced(&mut s.peer).await;
         advance(&mut s.peer, &s.nm, Stage::HostedWait, 15).await;
         let mut tcp = join_hotspot(15).await;
         let start = Instant::now();
-        if wrong {
-            write_plain(&mut tcp, &keepalive(false)).await;
+        if let Some(wrong) = &wrong {
+            write_plain(&mut tcp, wrong).await;
         }
         let (or, _) = ended(run).await;
-        let limit = if wrong { 2 } else { 13 };
+        let limit = if wrong.is_some() { 2 } else { 13 };
         assert!(start.elapsed() < Duration::from_secs(limit));
         assert_eq!(or.state.state, TransferState::Cancelled); // too large for BLE
         drop(or);
@@ -723,6 +723,24 @@ async fn a_finished_send_ends_though_the_peer_stays_connected() {
             .iter()
             .filter(|f| frame_type(f) == FrameType::Disconnection);
         assert_eq!(goodbyes.count(), usize::from(os.is_none()));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unknown_send_queue_confirms_nothing() {
+    for (hangs_up, state) in [
+        (true, TransferState::Finished),
+        (false, TransferState::Disconnected),
+    ] {
+        let file = TestFile::new(100);
+        let (mut or, mut peer, control, _ui) = over_line(vec![file.path()]);
+        or.peer_os = Some(WINDOWS);
+        control.unsent.store(usize::MAX, Ordering::Relaxed);
+        let run = tokio::spawn(run(or));
+        consent(&mut peer).await;
+        take_file(&mut peer).await;
+        let _open = (!hangs_up).then_some(peer);
+        assert_eq!(ended(run).await.0.state.state, state);
     }
 }
 

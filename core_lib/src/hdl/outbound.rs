@@ -2106,7 +2106,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
         // the file must have arrived by then.
         if peer_is_windows {
             debug!("windows peer: closing quietly, no disconnection frame");
-            return sent;
+            // Other systems have neither a view of the queue nor direct links.
+            return sent || cfg!(not(target_os = "linux"));
         }
         // Android peers keep the announced disconnection (proven behavior).
         // They confirm by hanging up within a second or two of the last byte.
@@ -2120,33 +2121,31 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
     }
 
     /// Wait (bounded) until the transport's send queue is empty, i.e. the peer's
-    /// TCP stack has acknowledged every byte. Gives up if the queue stops
-    /// shrinking for 10 s, and returns `false` then. No-op where the transport
-    /// can't tell (BLE).
+    /// TCP stack has acknowledged every byte. Returns `false` if the queue stops
+    /// shrinking for 10 s, and at once where the transport can't tell (BLE).
     async fn wait_until_sent(&mut self) -> bool {
-        let Some(mut last) = self.socket.unsent_bytes() else {
-            return true;
-        };
+        let mut last = usize::MAX;
         let mut last_progress = tokio::time::Instant::now();
-        while last > 0 {
-            if last_progress.elapsed() > Duration::from_secs(10) {
+        while let Some(now) = self.socket.unsent_bytes() {
+            if now == 0 {
+                debug!("send queue drained");
+                return true;
+            }
+            if now < last {
+                last = now;
+                last_progress = tokio::time::Instant::now();
+            } else if last_progress.elapsed() > Duration::from_secs(10) {
                 warn!("send queue stuck at {last} unsent bytes; continuing");
                 return false;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
-            let now = self.socket.unsent_bytes().unwrap_or(0);
-            if now < last {
-                last_progress = tokio::time::Instant::now();
-            }
-            last = now;
         }
-        debug!("send queue drained");
-        true
+        false
     }
 
-    /// Whether the peer's TCP stack has all we wrote, as far as we can tell.
+    /// Whether the peer's TCP stack is known to have all we wrote.
     fn all_sent(&self) -> bool {
-        self.socket.unsent_bytes().unwrap_or(0) == 0
+        self.socket.unsent_bytes() == Some(0)
     }
 
     /// Drain incoming frames until the peer closes the connection or `grace`

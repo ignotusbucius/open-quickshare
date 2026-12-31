@@ -541,16 +541,16 @@ async fn a_radio_in_use_is_left_alone() {
 
 #[tokio::test(start_paused = true)]
 async fn a_hosted_link_needs_an_introduction() {
-    for wrong in [false, true] {
+    for wrong in [None, Some(keepalive(false)), Some(empty_introduction())] {
         let (ir, mut r) = receive();
         let run = tokio::spawn(run(ir));
         consent(&mut r, LARGE).await;
         advance(&mut r, Stage::HostedWait, 23).await;
         let mut tcp = join_hotspot(23).await;
-        if wrong {
-            write_plain(&mut tcp, &keepalive(false)).await;
+        if let Some(wrong) = &wrong {
+            write_plain(&mut tcp, wrong).await;
         }
-        sleep(Duration::from_secs(if wrong { 1 } else { 11 })).await;
+        sleep(Duration::from_secs(if wrong.is_some() { 1 } else { 11 })).await;
         assert!(Peer::new(tcp).recv().await.is_none());
         assert_eq!(r.nm.active().as_deref(), Some("Home"));
         // The phone is still on Bluetooth, and so are we.

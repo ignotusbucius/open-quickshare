@@ -206,6 +206,15 @@ pub(crate) fn upgrade(event: EventType, info: Option<UpgradePathInfo>) -> Offlin
     })
 }
 
+/// An introduction that doesn't say of whom.
+pub(crate) fn empty_introduction() -> OfflineFrame {
+    let mut frame = upgrade(EventType::ClientIntroduction, None);
+    let v1 = frame.v1.as_mut().unwrap();
+    let negotiation = v1.bandwidth_upgrade_negotiation.as_mut().unwrap();
+    negotiation.client_introduction = None;
+    frame
+}
+
 /// "Join my network": the fake one, where 127.0.0.1 is this test.
 pub(crate) fn hotspot_offer(port: u16, ack: bool) -> OfflineFrame {
     upgrade(
@@ -488,6 +497,7 @@ pub(crate) struct Line {
 
 #[derive(Debug, Default)]
 pub(crate) struct LineControl {
+    /// `usize::MAX`: can't tell, as over Bluetooth.
     pub unsent: AtomicUsize,
     /// The peer no longer reads.
     pub blocked: AtomicBool,
@@ -513,7 +523,7 @@ impl WifiUpgradable for Line {
         false
     }
     fn unsent_bytes(&self) -> Option<usize> {
-        Some(self.control.unsent.load(Ordering::Relaxed))
+        Some(self.control.unsent.load(Ordering::Relaxed)).filter(|n| *n != usize::MAX)
     }
 }
 

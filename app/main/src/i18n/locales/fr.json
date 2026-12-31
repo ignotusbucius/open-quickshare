@@ -104,6 +104,8 @@
   "download_folder_hint": "Où les fichiers reçus sont enregistrés",
   "download_folder_default": "Votre dossier Téléchargements",
   "pick_download_title": "Sélectionnez la destination des fichiers",
+  "receive_subfolders": "Créer un sous-dossier pour chaque transfert",
+  "receive_subfolders_hint": "Les fichiers reçus vont dans un nouveau dossier nommé d'après la date et l'heure",
 
   "history": "Historique",
   "history_empty": "Aucun transfert pour l'instant",

@@ -1,6 +1,8 @@
 use std::fs::File;
+use std::io::ErrorKind;
 use std::os::unix::fs::FileExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use anyhow::{Context, anyhow};
@@ -39,7 +41,7 @@ use crate::utils::{
     DeviceType, RemoteDeviceInfo, encode_point, gen_ecdsa_keypair, gen_random, get_download_dir,
     hkdf_extract_expand, p256_public_key, stream_read_exact, to_four_digit_string,
 };
-use crate::{location_nearby_connections, sharing_nearby};
+use crate::{SESSION_SUBFOLDERS, location_nearby_connections, sharing_nearby};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -90,6 +92,57 @@ fn dest_file_name(name: &str, mime_type: &str) -> String {
         Some(good) => path.with_extension(good).to_string_lossy().into_owned(),
         None => name.to_string(),
     }
+}
+
+/// Create the folder of one receive session. Never reuses anything that
+/// exists: a taken name becomes "name (1)", "name (2)", ...
+fn create_session_dir(base: &Path, name: &str) -> std::io::Result<PathBuf> {
+    let mut dir = base.join(name);
+    let mut counter = 1;
+    loop {
+        match std::fs::create_dir(&dir) {
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                dir = base.join(format!("{name} ({counter})"));
+                counter += 1;
+            }
+            res => return res.map(|()| dir),
+        }
+    }
+}
+
+/// Create a new file called `name` in `dir`, numbered if the filesystem says
+/// the name is taken. `next` is shared by all files of a transfer, so that no
+/// number is tried twice and many clashing names stay cheap.
+fn create_unique(dir: &Path, name: &str, next: &mut u32) -> std::io::Result<(PathBuf, File)> {
+    let mut path = dir.join(name);
+    loop {
+        match File::create_new(&path) {
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                path = dir.join(numbered_name(name, *next));
+                *next += 1;
+            }
+            res => return res.map(|file| (path, file)),
+        }
+    }
+}
+
+/// "lorem.txt" -> "lorem (1).txt", with the stem shortened if the result would
+/// be longer than a file name can be.
+fn numbered_name(name: &str, number: u32) -> String {
+    const MAX_BYTES: usize = 255;
+
+    let number = format!(" ({number})");
+    let (mut stem, mut ext) = match name.rfind('.') {
+        Some(dot) if dot > 0 => name.split_at(dot),
+        _ => (name, ""),
+    };
+    let mut end = stem.floor_char_boundary(MAX_BYTES.saturating_sub(number.len() + ext.len()));
+    if end == 0 {
+        // The extension leaves no room for a stem.
+        (stem, ext) = (name, "");
+        end = stem.floor_char_boundary(MAX_BYTES - number.len());
+    }
+    format!("{}{number}{ext}", &stem[..end])
 }
 
 /// If `buf` begins with a complete `[len][OfflineFrame]` that is a bandwidth-upgrade
@@ -196,6 +249,15 @@ async fn read_frame_resumable<S: AsyncRead + Unpin>(
     }
 }
 
+/// The files of a transfer that gets its own folder once it is accepted.
+#[derive(Debug)]
+struct SessionFiles {
+    /// The folder to create the session folder in.
+    base: PathBuf,
+    /// Payload id and file name, in introduction order.
+    names: Vec<(i64, String)>,
+}
+
 #[derive(Debug)]
 pub struct InboundRequest<S = TcpStream> {
     socket: S,
@@ -237,6 +299,9 @@ pub struct InboundRequest<S = TcpStream> {
     /// throttle UI updates (~20 Hz) instead of broadcasting + sleeping on
     /// every 64 KiB chunk.
     last_progress_emit: Option<tokio::time::Instant>,
+    /// Set while a file transfer that gets its own folder waits for consent;
+    /// None = files go straight into the download folder.
+    session: Option<SessionFiles>,
     /// Keeps a hotspot we host for the upgrade alive for the length of the
     /// transfer; torn down (and Wi-Fi restored) on drop.
     #[cfg(all(feature = "experimental", target_os = "linux"))]
@@ -275,6 +340,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
             local_endpoint_id: None,
             plaintext_channel: false,
             last_progress_emit: None,
+            session: None,
             #[cfg(all(feature = "experimental", target_os = "linux"))]
             hotspot_guard: None,
             #[cfg(all(feature = "experimental", target_os = "linux"))]
@@ -1349,7 +1415,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
                 // Newer senders (Pixel) may interleave extra frames before the
                 // introduction; wait for the actual introduction instead of erroring.
                 if v1_frame.introduction.is_some() {
-                    self.process_introduction(v1_frame).await?;
+                    self.process_introduction(
+                        v1_frame,
+                        get_download_dir(),
+                        SESSION_SUBFOLDERS.load(Ordering::Relaxed),
+                    )
+                    .await?;
                 } else {
                     debug!(
                         "Awaiting introduction; ignoring frame type={:?}",
@@ -1406,6 +1477,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
     async fn process_introduction(
         &mut self,
         v1_frame: &sharing_nearby::V1Frame,
+        download_dir: PathBuf,
+        session_subfolder: bool,
     ) -> Result<(), anyhow::Error> {
         let introduction = v1_frame
             .introduction
@@ -1425,17 +1498,27 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
             trace!("process_introduction: handling file_metadata");
             let mut files_name = Vec::with_capacity(introduction.file_metadata.len());
             let mut saved_paths = Vec::with_capacity(introduction.file_metadata.len());
+            let mut session_names = Vec::new();
             let mut total_bytes: u64 = 0;
 
             for file in &introduction.file_metadata {
                 let resolved_name = dest_file_name(file.name(), file.mime_type());
                 info!("File name: {} (as {})", file.name(), resolved_name);
 
-                let mut dest = get_download_dir();
-                dest.push(&resolved_name);
+                let mut dest = download_dir.clone();
+                if session_subfolder {
+                    let name = Path::new(&resolved_name)
+                        .file_name()
+                        .map_or("unnamed".into(), |it| it.to_string_lossy());
+                    // Only a placeholder, the real path is known on accept
+                    dest.push(&*name);
+                    session_names.push((file.payload_id(), name.into_owned()));
+                } else {
+                    dest.push(&resolved_name);
+                }
 
                 info!("Destination: {:?}", dest);
-                if dest.exists() {
+                if !session_subfolder && dest.exists() {
                     let mut counter = 1;
                     dest.pop();
 
@@ -1494,12 +1577,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
                 payload_kind: TransferPayloadKind::Files,
                 payload_preview: Default::default(),
                 payload: Some(TransferPayload::Files(files_name)),
-                destination: Some(get_download_dir().to_string_lossy().into_owned()),
-                saved_paths: Some(saved_paths),
+                destination: (!session_subfolder)
+                    .then(|| download_dir.to_string_lossy().into_owned()),
+                saved_paths: (!session_subfolder).then_some(saved_paths),
                 pin_code: self.state.pin_code.clone(),
                 total_bytes,
                 ack_bytes: Default::default(),
             };
+
+            self.session = session_subfolder.then_some(SessionFiles {
+                base: download_dir,
+                names: session_names,
+            });
 
             info!("Asking for user consent: {:?}", metadata);
             self.update_state(
@@ -1633,15 +1722,54 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
         }
     }
 
-    async fn accept_transfer(&mut self) -> Result<(), anyhow::Error> {
-        let ids: Vec<i64> = self.state.transferred_files.keys().cloned().collect();
+    /// Create the session folder and every file in it, and point the transfer
+    /// at them.
+    fn create_session_files(&mut self, session: SessionFiles) -> Result<(), anyhow::Error> {
+        let now = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
+        let dir = create_session_dir(&session.base, &now)?;
+        info!("Created session folder: {:?}", dir);
 
-        for id in ids {
-            let mfi = self.state.transferred_files.get_mut(&id).unwrap();
+        let mut saved_paths = Vec::with_capacity(session.names.len());
+        let mut next = 1;
+        for (id, name) in session.names {
+            // Gone if its last chunk came before consent
+            let Some(mfi) = self.state.transferred_files.get_mut(&id) else {
+                continue;
+            };
 
-            let file = File::create(&mfi.file_url)?;
+            let (path, file) = create_unique(&dir, &name, &mut next)?;
             info!("Created file: {:?}", file);
+            saved_paths.push(path.to_string_lossy().into_owned());
+            mfi.file_url = path;
             mfi.file = Some(file);
+        }
+
+        if let Some(tmd) = self.state.transfer_metadata.as_mut() {
+            tmd.destination = Some(dir.to_string_lossy().into_owned());
+            tmd.saved_paths = Some(saved_paths);
+        }
+
+        Ok(())
+    }
+
+    async fn accept_transfer(&mut self) -> Result<(), anyhow::Error> {
+        if self.state.state != TransferState::WaitingForUserConsent {
+            warn!("Ignoring accept in state {:?}", self.state.state);
+            return Ok(());
+        }
+
+        if let Some(session) = self.session.take() {
+            self.create_session_files(session)?;
+        } else {
+            let ids: Vec<i64> = self.state.transferred_files.keys().cloned().collect();
+
+            for id in ids {
+                let mfi = self.state.transferred_files.get_mut(&id).unwrap();
+
+                let file = File::create(&mfi.file_url)?;
+                info!("Created file: {:?}", file);
+                mfi.file = Some(file);
+            }
         }
 
         let frame = sharing_nearby::Frame {
@@ -2615,5 +2743,391 @@ mod read_frame_tests {
 
         drop(tx);
         assert!(read_frame_resumable(&mut rx, &mut buf).await.is_err());
+    }
+}
+
+#[cfg(test)]
+mod session_folder_tests {
+    use std::io::ErrorKind;
+    use std::path::{Path, PathBuf};
+
+    use prost::Message;
+    use tokio::io::DuplexStream;
+    use tokio::sync::broadcast::{self, Receiver};
+
+    use super::{InboundRequest, create_session_dir, create_unique};
+    use crate::channel::{self, ChannelMessage, TransferAction};
+    use crate::hdl::TransferState;
+    use crate::hdl::info::TransferMetadata;
+    use crate::location_nearby_connections::payload_transfer_frame::{
+        PacketType, PayloadChunk, PayloadHeader, payload_header::PayloadType,
+    };
+    use crate::location_nearby_connections::{
+        OfflineFrame, PayloadTransferFrame, V1Frame, v1_frame::FrameType,
+    };
+    use crate::sharing_nearby::{self, FileMetadata, IntroductionFrame};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let prefix =
+                std::env::temp_dir().join(format!("oqs-session-{name}-{}", std::process::id()));
+            let mut n = 0;
+            loop {
+                let dir = PathBuf::from(format!("{}-{n}", prefix.display()));
+                match std::fs::create_dir(&dir) {
+                    Err(e) if e.kind() == ErrorKind::AlreadyExists => n += 1,
+                    res => return res.map(|()| Self(dir)).unwrap(),
+                }
+            }
+        }
+
+        fn entries(&self) -> Vec<PathBuf> {
+            entries(&self.0)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn entries(dir: &Path) -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect()
+    }
+
+    struct Session {
+        ir: InboundRequest<DuplexStream>,
+        messages: Receiver<ChannelMessage>,
+        _peer: DuplexStream,
+    }
+
+    impl Session {
+        /// A request waiting for consent; payload ids are the indexes of `names`.
+        async fn introduced(base: &Path, names: &[&str], subfolder: bool) -> Self {
+            let (socket, _peer) = tokio::io::duplex(64 * 1024);
+            let (sender, messages) = broadcast::channel(256);
+            let mut ir = InboundRequest::new(socket, "test".into(), sender);
+            ir.plaintext_channel = true;
+
+            let frame = sharing_nearby::V1Frame {
+                introduction: Some(IntroductionFrame {
+                    file_metadata: names
+                        .iter()
+                        .enumerate()
+                        .map(|(id, name)| FileMetadata {
+                            name: Some(name.to_string()),
+                            payload_id: Some(id as i64),
+                            size: Some(100),
+                            ..Default::default()
+                        })
+                        .collect(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            ir.process_introduction(&frame, base.to_path_buf(), subfolder)
+                .await
+                .unwrap();
+
+            Self {
+                ir,
+                messages,
+                _peer,
+            }
+        }
+
+        /// Send `action` the way the app does and let the request handle it.
+        async fn act(&mut self, action: TransferAction) -> Result<(), anyhow::Error> {
+            self.ir
+                .sender
+                .send(ChannelMessage {
+                    id: "test".into(),
+                    msg: channel::Message::Lib { action },
+                })
+                .unwrap();
+            while !self.ir.receiver.is_empty() {
+                self.ir.handle().await?;
+            }
+            Ok(())
+        }
+
+        async fn chunk(
+            &mut self,
+            id: i64,
+            offset: usize,
+            body: &[u8],
+            last: bool,
+        ) -> Result<(), anyhow::Error> {
+            let frame = OfflineFrame {
+                v1: Some(V1Frame {
+                    r#type: Some(FrameType::PayloadTransfer.into()),
+                    payload_transfer: Some(PayloadTransferFrame {
+                        packet_type: Some(PacketType::Data.into()),
+                        payload_header: Some(PayloadHeader {
+                            id: Some(id),
+                            r#type: Some(PayloadType::File.into()),
+                            ..Default::default()
+                        }),
+                        payload_chunk: Some(PayloadChunk {
+                            offset: Some(offset as i64),
+                            flags: Some(last.into()),
+                            body: Some(body.to_vec()),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            self.ir._handle(frame.encode_to_vec()).await
+        }
+
+        /// The metadata of the next message that announced `state`.
+        fn published(&mut self, state: TransferState) -> TransferMetadata {
+            loop {
+                if let channel::Message::Client(m) = self.messages.try_recv().unwrap().msg
+                    && m.state.as_ref() == Some(&state)
+                {
+                    return m.metadata.unwrap();
+                }
+            }
+        }
+    }
+
+    /// Accept `names`, receive different bytes for each and return the folder
+    /// and the file names in it, in introduction order.
+    async fn receive(base: &Path, names: &[&str]) -> (PathBuf, Vec<String>) {
+        let mut s = Session::introduced(base, names, true).await;
+        s.act(TransferAction::ConsentAccept).await.unwrap();
+        let meta = s.published(TransferState::ReceivingFiles);
+
+        for id in 0..names.len() {
+            let body = format!("payload {id}");
+            s.chunk(id as i64, 0, body.as_bytes(), false).await.unwrap();
+            // The very last one ends the session with NotAnError.
+            let _ = s.chunk(id as i64, body.len(), &[], true).await;
+        }
+        assert_eq!(s.ir.state.state, TransferState::Finished);
+        let finished = s.published(TransferState::Finished);
+        assert_eq!(finished.destination, meta.destination);
+        assert_eq!(finished.saved_paths, meta.saved_paths);
+
+        let dir = PathBuf::from(meta.destination.unwrap());
+        assert_eq!(dir.parent().unwrap(), base);
+        let saved = meta.saved_paths.unwrap();
+        assert_eq!(saved.len(), names.len());
+        assert_eq!(entries(&dir).len(), names.len());
+        for (id, path) in saved.iter().enumerate() {
+            assert_eq!(Path::new(path).parent().unwrap(), dir);
+            assert_eq!(
+                std::fs::read_to_string(path).unwrap(),
+                format!("payload {id}")
+            );
+        }
+
+        let saved = saved
+            .iter()
+            .map(|p| Path::new(p).file_name().unwrap().to_str().unwrap().into())
+            .collect();
+        (dir, saved)
+    }
+
+    #[test]
+    fn session_dirs_are_always_new() {
+        let base = TempDir::new("dirs");
+        std::fs::write(base.0.join("now"), "").unwrap();
+        std::os::unix::fs::symlink(base.0.join("missing"), base.0.join("now (1)")).unwrap();
+
+        for expected in ["now (2)", "now (3)"] {
+            let dir = create_session_dir(&base.0, "now").unwrap();
+            assert_eq!(dir, base.0.join(expected));
+            assert!(dir.is_dir());
+        }
+        assert!(!base.0.join("missing").exists());
+
+        assert!(create_session_dir(&base.0.join("missing"), "now").is_err());
+    }
+
+    #[tokio::test]
+    async fn accepted_files_land_in_the_session_folder() {
+        let base = TempDir::new("accept");
+        std::fs::write(base.0.join("photo.jpg"), "old").unwrap();
+
+        let (dir, saved) = receive(&base.0, &["photo.jpg", "b.txt"]).await;
+        assert_eq!(saved, ["photo.jpg", "b.txt"]);
+        let mut expected = vec![base.0.join("photo.jpg"), dir];
+        let mut found = base.entries();
+        expected.sort();
+        found.sort();
+        assert_eq!(found, expected);
+        assert_eq!(
+            std::fs::read_to_string(base.0.join("photo.jpg")).unwrap(),
+            "old"
+        );
+    }
+
+    #[tokio::test]
+    async fn every_file_of_a_session_is_kept() {
+        let base = TempDir::new("names");
+
+        // `receive` checks count, folder and bytes. The case of "X" only
+        // matters to some filesystems, so its name is not checked.
+        receive(&base.0, &["A/x", "B/x", "../X", "/abs/x"]).await;
+        assert_eq!(base.entries().len(), 1);
+
+        let (_, saved) = receive(&base.0, &["x", "x (1)", "x", "x"]).await;
+        assert_eq!(saved, ["x", "x (1)", "x (2)", "x (3)"]);
+
+        let (_, saved) = receive(
+            &base.0,
+            &[
+                "a.tar.gz", "a.tar.gz", "README", "README", ".rc", ".rc", "..",
+            ],
+        )
+        .await;
+        assert_eq!(
+            saved,
+            [
+                "a.tar.gz",
+                "a.tar (1).gz",
+                "README",
+                "README (2)",
+                ".rc",
+                ".rc (3)",
+                "unnamed"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn long_names_are_shortened_only_when_numbered() {
+        let base = TempDir::new("long");
+        let plain = format!("{}a", "é".repeat(127));
+        let with_ext = format!("{}a.txt", "é".repeat(125));
+        let only_ext = format!("a.{}", "b".repeat(253));
+        let single = format!("{}c", "é".repeat(127));
+        let names = [
+            &plain, &plain, &with_ext, &with_ext, &only_ext, &only_ext, &single,
+        ];
+        assert!(names.iter().all(|n| n.len() == 255));
+
+        let (_, saved) = receive(&base.0, &names.map(|n| n.as_str())).await;
+        assert_eq!(saved[0], plain);
+        assert_eq!(saved[1], format!("{} (1)", "é".repeat(125)));
+        assert_eq!(saved[2], with_ext);
+        assert_eq!(saved[3], format!("{} (2).txt", "é".repeat(123)));
+        assert_eq!(saved[4], only_ext);
+        assert_eq!(saved[5], format!("a.{} (3)", "b".repeat(249)));
+        assert_eq!(saved[6], single);
+    }
+
+    #[test]
+    fn numbering_many_clashes_stays_linear() {
+        let base = TempDir::new("linear");
+        // Numbers below the start are free, so a search that restarts shows.
+        let mut next = 1000;
+        for number in 1000..1512 {
+            let name = format!("{}{number}", "p".repeat(251));
+            let (path, _) = create_unique(&base.0, &name, &mut next).unwrap();
+            assert_eq!(path, base.0.join(&name));
+            let (path, _) = create_unique(&base.0, &name, &mut next).unwrap();
+            let numbered = format!("{} ({number})", "p".repeat(248));
+            assert_eq!(path, base.0.join(numbered));
+            assert_eq!(next, number + 1);
+        }
+        assert_eq!(base.entries().len(), 1024);
+    }
+
+    #[tokio::test]
+    async fn introduction_publishes_no_paths_with_a_session_folder() {
+        let base = TempDir::new("introduction");
+        std::fs::write(base.0.join("a.txt"), "old").unwrap();
+
+        let mut s = Session::introduced(&base.0, &["a.txt"], true).await;
+        let meta = s.published(TransferState::WaitingForUserConsent);
+        assert_eq!(meta.destination, None);
+        assert_eq!(meta.saved_paths, None);
+        assert_eq!(base.entries().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_file_completed_before_consent_is_skipped() {
+        let base = TempDir::new("early");
+        let mut s = Session::introduced(&base.0, &["empty", "b.txt"], true).await;
+        s.chunk(0, 0, &[], true).await.unwrap();
+
+        s.act(TransferAction::ConsentAccept).await.unwrap();
+        let meta = s.published(TransferState::ReceivingFiles);
+        s.chunk(1, 0, b"bytes", false).await.unwrap();
+
+        let file = Path::new(&meta.destination.unwrap()).join("b.txt");
+        assert_eq!(
+            meta.saved_paths.unwrap(),
+            [file.to_string_lossy().into_owned()]
+        );
+        assert_eq!(entries(file.parent().unwrap()), [file.clone()]);
+        assert_eq!(std::fs::read(file).unwrap(), b"bytes");
+    }
+
+    #[tokio::test]
+    async fn without_a_session_folder_files_go_into_the_base() {
+        let base = TempDir::new("flat");
+        std::fs::write(base.0.join("a.txt"), "old").unwrap();
+
+        let mut s = Session::introduced(&base.0, &["a.txt", "b.txt"], false).await;
+        let asked = s.published(TransferState::WaitingForUserConsent);
+        s.act(TransferAction::ConsentAccept).await.unwrap();
+        let accepted = s.published(TransferState::ReceivingFiles);
+
+        let paths = ["a (1).txt", "b.txt"].map(|n| base.0.join(n).to_string_lossy().into_owned());
+        for meta in [asked, accepted] {
+            assert_eq!(
+                meta.destination.as_deref(),
+                Some(&*base.0.to_string_lossy())
+            );
+            assert_eq!(meta.saved_paths.unwrap(), paths);
+        }
+        assert_eq!(base.entries().len(), 3);
+        assert!(base.entries().iter().all(|p| p.is_file()));
+    }
+
+    #[tokio::test]
+    async fn only_a_waiting_request_can_be_accepted() {
+        let base = TempDir::new("states");
+
+        let mut s = Session::introduced(&base.0, &["a.txt"], true).await;
+        s.act(TransferAction::ConsentAccept).await.unwrap();
+        s.chunk(0, 0, b"bytes", false).await.unwrap();
+        s.act(TransferAction::ConsentAccept).await.unwrap();
+        let folders = base.entries();
+        assert_eq!(folders.len(), 1);
+        assert_eq!(std::fs::read(folders[0].join("a.txt")).unwrap(), b"bytes");
+
+        for action in [
+            TransferAction::TransferCancel,
+            TransferAction::ConsentDecline,
+        ] {
+            let mut s = Session::introduced(&base.0, &["a.txt"], true).await;
+            assert!(s.act(action).await.is_err());
+            s.act(TransferAction::ConsentAccept).await.unwrap();
+            assert_eq!(base.entries(), folders);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_second_accept_keeps_received_bytes_without_a_session_folder() {
+        let base = TempDir::new("flat-twice");
+        let mut s = Session::introduced(&base.0, &["a.txt"], false).await;
+        s.act(TransferAction::ConsentAccept).await.unwrap();
+        s.chunk(0, 0, b"bytes", false).await.unwrap();
+        s.act(TransferAction::ConsentAccept).await.unwrap();
+        assert_eq!(std::fs::read(base.0.join("a.txt")).unwrap(), b"bytes");
     }
 }

@@ -2,6 +2,8 @@ mod autostart;
 pub use autostart::*;
 mod change_download_path;
 pub use change_download_path::*;
+mod change_receive_subfolders;
+pub use change_receive_subfolders::*;
 mod clipboard;
 pub use clipboard::*;
 mod change_visibility;

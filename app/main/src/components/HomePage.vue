@@ -215,7 +215,7 @@ import { Visibility } from '@martichou/core_lib/bindings/Visibility';
 
 import { t } from '../i18n';
 import { addHistory, entryFor, loadHistory } from '../vue_lib/history';
-import { ToastNotification, ToDelete, stateToDisplay, autostartKey, numberToVisibility, DisplayedItem, useToastStore, opt, ToastType, utils } from '../vue_lib';
+import { ToastNotification, ToDelete, stateToDisplay, autostartKey, receiveSubfoldersKey, numberToVisibility, DisplayedItem, useToastStore, opt, ToastType, utils } from '../vue_lib';
 
 import SettingsModal from '../composables/SettingsModal.vue';
 import Heading from '../composables/Heading.vue';
@@ -243,6 +243,9 @@ export default {
 
 		const dialogOpen = tauriDialog;
 
+		// Read before the first render, so that it can't undo a click in the settings.
+		const receiveSubfolders = ref<boolean>(await store.get(receiveSubfoldersKey) === true);
+
 		return {
 			stateToDisplay,
 			t,
@@ -255,6 +258,7 @@ export default {
 			enable: () => invoke('set_autostart', { enabled: true }) as Promise<void>,
 			disable: () => invoke('set_autostart', { enabled: false }) as Promise<void>,
 			dialogOpen,
+			receiveSubfolders,
 			...utils
 		};
 	},

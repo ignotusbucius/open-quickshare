@@ -34,6 +34,10 @@ pub fn init_default(app_handle: &AppHandle) {
     if !store.has("filemanager_menu") {
         store.set("filemanager_menu", true);
     }
+
+    if !store.has("receive_subfolders") {
+        store.set("receive_subfolders", false);
+    }
 }
 
 pub fn get_file_manager_menu(app_handle: &AppHandle) -> bool {
@@ -112,6 +116,15 @@ pub fn get_download_path(app_handle: &AppHandle) -> Option<PathBuf> {
     store
         .get("download_path")
         .and_then(|json| json.as_str().map(PathBuf::from))
+}
+
+pub fn get_receive_subfolders(app_handle: &AppHandle) -> bool {
+    let store = _get_store(app_handle);
+
+    store
+        .get("receive_subfolders")
+        .and_then(|json| json.as_bool())
+        .unwrap_or_default()
 }
 
 /// The language picked in Settings: a tag such as "de", or "system".

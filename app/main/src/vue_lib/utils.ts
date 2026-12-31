@@ -1,6 +1,6 @@
 import { Visibility } from '@martichou/core_lib/bindings/Visibility';
 import { TauriVM } from './helper/ParamsHelper';
-import { autostartKey, deviceNameKey, trustedKey, DisplayedItem, downloadPathKey, numberToVisibility, realcloseKey, startminimizedKey, filemanagerMenuKey, stateToDisplay, visibilityKey, visibilityToNumber } from './types';
+import { autostartKey, deviceNameKey, trustedKey, DisplayedItem, downloadPathKey, receiveSubfoldersKey, numberToVisibility, realcloseKey, startminimizedKey, filemanagerMenuKey, stateToDisplay, visibilityKey, visibilityToNumber } from './types';
 import { SendInfo } from '@martichou/core_lib/bindings/SendInfo';
 import { ChannelMessage } from '@martichou/core_lib/bindings/ChannelMessage';
 import { ChannelAction } from '@martichou/core_lib';
@@ -269,6 +269,19 @@ async function getDownloadPath(vm: TauriVM) {
 	vm.downloadPath = await vm.store.get(downloadPathKey) ?? undefined;
 }
 
+let receiveSubfoldersSaved: Promise<void> = Promise.resolve();
+
+async function setReceiveSubfolders(vm: TauriVM, enabled: boolean) {
+	vm.receiveSubfolders = enabled;
+	// One at a time: replies can overtake each other, and the last click must win.
+	receiveSubfoldersSaved = receiveSubfoldersSaved.catch(() => {}).then(async () => {
+		await vm.invoke('change_receive_subfolders', { enabled });
+		await vm.store.set(receiveSubfoldersKey, enabled);
+		await vm.store.save();
+	});
+	await receiveSubfoldersSaved;
+}
+
 async function setDeviceName(vm: TauriVM, name: string) {
 	const trimmed = name.trim();
 	// An empty name resets to the OS hostname.
@@ -377,6 +390,7 @@ export const utils = {
 	getProgress,
 	setDownloadPath,
 	getDownloadPath,
+	setReceiveSubfolders,
 	getLatestVersion,
 	setStartMinimized,
 	getStartMinimized,

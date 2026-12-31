@@ -49,7 +49,6 @@
   "copy_error": "Unknown error while copying text",
   "opening": "Opening…",
   "open_error": "Couldn't open that",
-  "nothing_to_retry": "Nothing to retry — paste or drop the files again",
 
   "ready_receive": "Ready to receive",
   "ready_receive_send": "Ready to receive / send",

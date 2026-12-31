@@ -138,7 +138,7 @@
 							</p>
 							<div class="flex flex-row justify-end gap-4 mt-1">
 								<p
-									v-if="canRetry(item)" @click.stop="retrySend(item)" class="btn px-3
+									v-if="retryTarget(vm, item)" @click.stop="retrySend(vm, item)" class="btn px-3
 									rounded-xl active:scale-95 transition duration-150 ease-in-out shadow-none">
 									{{ t('retry') }}
 								</p>
@@ -159,7 +159,7 @@
 							</p>
 							<div class="flex flex-row justify-end gap-4 mt-1">
 								<p
-									v-if="canRetry(item)" @click.stop="retrySend(item)" class="btn px-3
+									v-if="retryTarget(vm, item)" @click.stop="retrySend(vm, item)" class="btn px-3
 									rounded-xl active:scale-95 transition duration-150 ease-in-out shadow-none">
 									{{ t('retry') }}
 								</p>
@@ -180,7 +180,7 @@
 							</p>
 							<div class="flex flex-row justify-end gap-4 mt-1">
 								<p
-									v-if="canRetry(item)" @click.stop="retrySend(item)" class="btn px-3
+									v-if="retryTarget(vm, item)" @click.stop="retrySend(vm, item)" class="btn px-3
 									rounded-xl active:scale-95 transition duration-150 ease-in-out shadow-none">
 									{{ t('retry') }}
 								</p>
@@ -273,6 +273,7 @@ export default {
 			alwaysAccept: {} as Record<string, boolean>,
 			rates: {} as Record<string, { t: number; bytes: number; speed: number }>,
 			outboundPayload: ref<OutboundPayload | undefined>(),
+			sentPayloads: {} as Record<string, OutboundPayload>,
 
 			// eslint-disable-next-line no-undef
 			unlisten: Array<UnlistenFn>(),
@@ -523,20 +524,6 @@ export default {
 				this.toastStore.addToast(t('will_auto_accept', { name: item.name }), ToastType.Info);
 			}
 			utils.sendCmd(this.vm, item.id, 'AcceptTransfer');
-		},
-		canRetry: function(item: DisplayedItem): boolean {
-			return !!this.outboundPayload
-				&& this.endpointsInfo.some((e) => e.id === item.id || (e.name ?? '') === item.name);
-		},
-		retrySend: async function(item: DisplayedItem) {
-			const ei = this.endpointsInfo.find((e) => e.id === item.id)
-				?? this.endpointsInfo.find((e) => (e.name ?? '') === item.name);
-			if (!ei || !this.outboundPayload) {
-				this.toastStore.addToast(t('nothing_to_retry'), ToastType.Error);
-				return;
-			}
-			utils.removeRequest(this.vm, item.id);
-			await utils.sendInfo(this.vm, ei.id);
 		},
 	},
 }

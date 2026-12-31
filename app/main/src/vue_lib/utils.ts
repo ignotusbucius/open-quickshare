@@ -3,6 +3,8 @@ import { TauriVM } from './helper/ParamsHelper';
 import { autostartKey, deviceNameKey, finalStates, trustedKey, DisplayedItem, downloadPathKey, numberToVisibility, realcloseKey, startminimizedKey, filemanagerMenuKey, stateToDisplay, visibilityKey, visibilityToNumber } from './types';
 import { SendInfo } from '@martichou/core_lib/bindings/SendInfo';
 import { ChannelMessage } from '@martichou/core_lib/bindings/ChannelMessage';
+import { EndpointInfo } from '@martichou/core_lib/bindings/EndpointInfo';
+import { OutboundPayload } from '@martichou/core_lib/bindings/OutboundPayload';
 import { ChannelAction } from '@martichou/core_lib';
 import { gt } from 'semver';
 import { setLanguage as applyLanguage } from '../i18n';
@@ -162,7 +164,8 @@ async function clearSending(vm: TauriVM, ) {
 	vm.outboundPayload = undefined;
 	vm.discoveryRunning = false;
 	vm.endpointsInfo = [];
-	vm.connectingId = null;
+	// Not connectingId: that send is still queued or connecting, and its first
+	// event clears it.
 }
 
 function removeRequest(vm: TauriVM, id: string) {
@@ -171,16 +174,25 @@ function removeRequest(vm: TauriVM, id: string) {
 	if (idx !== -1) {
 		vm.requests.splice(idx, 1);
 	}
+	delete vm.sentPayloads[id];
 }
 
-async function sendInfo(vm: TauriVM, eid: string) {
-	if (vm.outboundPayload === undefined) return;
-
+/** Whether a send to this card can start now. */
+function canSendTo(vm: TauriVM, id: string): boolean {
 	// One outbound at a time: a second click while a connect/handshake is in
 	// flight launches a parallel session that wedges the phone's Nearby stack
 	// (drops right after paired-key until it recovers). connectingId clears
 	// on the transfer's first state event or its failure.
-	if (vm.connectingId !== null) return;
+	if (vm.connectingId !== null) return false;
+
+	// Events carry the id of the card only, so those of an unfinished send
+	// would be taken for the new one's.
+	const request = vm.requests.find((el) => el.id === id);
+	return !request || finalStates.includes(request.state ?? 'Initial');
+}
+
+async function sendInfo(vm: TauriVM, eid: string, payload = vm.outboundPayload) {
+	if (payload === undefined || !canSendTo(vm, eid)) return;
 
 	const ei = vm.endpointsInfo.find((el) => el.id === eid);
 	if (!ei) return;
@@ -194,7 +206,7 @@ async function sendInfo(vm: TauriVM, eid: string) {
 		id: ei.id,
 		name: ei.name ?? 'Unknown',
 		addr: (ei.ip && ei.port) ? (ei.ip + ":" + ei.port) : "",
-		ob: vm.outboundPayload,
+		ob: payload,
 		ble: isBle,
 		endpoint_id: ei.endpoint_id ?? null,
 	} as SendInfo;
@@ -202,8 +214,33 @@ async function sendInfo(vm: TauriVM, eid: string) {
 	// Immediate feedback: a BLE connect can take seconds (scan + dial), and a
 	// click with no visible reaction reads as a dead button.
 	vm.connectingId = ei.id;
+	vm.sentPayloads[ei.id] = payload;
 
-	await vm.invoke('send_payload', { message: msg });
+	try {
+		await vm.invoke('send_payload', { message: msg });
+	} catch (e) {
+		// It never started, so no event will say that it ended.
+		vm.connectingId = null;
+		throw e;
+	}
+}
+
+/** The card a failed send can go to again: its own, or one of the same name. */
+function retryTarget(vm: TauriVM, item: DisplayedItem): EndpointInfo | undefined {
+	// A receive has nothing to send again.
+	if (!item.outbound || !vm.sentPayloads[item.id]) return undefined;
+	return vm.endpointsInfo.find((e) => e.id === item.id)
+		?? vm.endpointsInfo.find((e) => (e.name ?? '') === item.name);
+}
+
+/** Send what the failed send carried, whatever has been selected since. */
+async function retrySend(vm: TauriVM, item: DisplayedItem) {
+	const target = retryTarget(vm, item);
+	if (!target || !canSendTo(vm, target.id)) return;
+
+	const payload: OutboundPayload = vm.sentPayloads[item.id];
+	removeRequest(vm, item.id);
+	await sendInfo(vm, target.id, payload);
 }
 
 /** Take an event of a transfer into the list. Never waits for anything: a
@@ -455,6 +492,8 @@ export const utils = {
 	clearSending,
 	removeRequest,
 	sendInfo,
+	retryTarget,
+	retrySend,
 	storeMessage,
 	acceptIfTrusted,
 	sendCmd,

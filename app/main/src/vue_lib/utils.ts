@@ -211,6 +211,10 @@ async function sendInfo(vm: TauriVM, eid: string, payload = vm.outboundPayload) 
 		endpoint_id: ei.endpoint_id ?? null,
 	} as SendInfo;
 
+	// An earlier transfer's result would hide the new one, and clearing it
+	// would take what the new one needs for a retry.
+	removeRequest(vm, ei.id);
+
 	// Immediate feedback: a BLE connect can take seconds (scan + dial), and a
 	// click with no visible reaction reads as a dead button.
 	vm.connectingId = ei.id;

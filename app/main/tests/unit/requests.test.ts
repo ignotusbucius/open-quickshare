@@ -125,6 +125,25 @@ describe('retry', () => {
 		}
 	});
 
+	it('takes the place of an earlier result on the Bluetooth card', async () => {
+		await utils.sendInfo(vm, BLE);
+		event(BLE, 'Finished');
+
+		vm.endpointsInfo = [lanCard, bleCard];
+		vm.outboundPayload = files('b.jpg');
+		await utils.sendInfo(vm, LAN);
+		event(LAN, 'Disconnected');
+		await utils.retrySend(vm, item(LAN));
+		// Nothing of the first send is left to be cleared.
+		expect(utils._displayedItems(vm)).toEqual([expect.objectContaining({ id: BLE, endpoint: true, connecting: true })]);
+
+		utils.storeMessage(vm, {
+			id: BLE, state: 'Disconnected', rtype: 'Outbound', direction: 'LibToFront', action: null, meta: null,
+		} as unknown as ChannelMessage);
+		await utils.retrySend(vm, item(BLE));
+		expect(sent().slice(2)).toEqual(Array(2).fill({ id: BLE, ob: files('b.jpg') }));
+	});
+
 	it('knows the device although the connect failed before any other event', async () => {
 		const failed = { id: LAN, state: 'Disconnected', rtype: 'Outbound', direction: 'LibToFront', action: null, meta: null };
 		const unnamed = { ...bleCard, id: 'ble://other', name: 'Unknown' };

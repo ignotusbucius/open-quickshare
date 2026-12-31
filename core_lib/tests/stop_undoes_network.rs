@@ -10,16 +10,18 @@ use rqs_lib::RQS;
 use rqs_lib::hdl::{allow_network_changes, join_wifi, start_hotspot};
 
 /// Keeps the profiles as files, and is as slow as the real one: a profile only
-/// exists some time after the command creating it started.
+/// exists some time after the command creating it started. The user's own only
+/// comes back when asked for by UUID, as if it didn't autoconnect.
 const FAKE_NMCLI: &str = r#"#!/bin/sh
 PATH=/usr/bin:/bin
 cd "$(dirname "$0")"
 echo "$*" >> log
 case "$*" in
   "-t -f DEVICE,TYPE device") echo "wlan0:wifi" ;;
-  *"--active") echo "Home:wlan0" ;;
+  "-t -f UUID,DEVICE connection show --active")
+    echo "11111111-aaaa:eth0"; echo "22222222-bbbb:wlan0" ;;
   "-g IP4.ADDRESS"*) echo "192.168.49.2/24" ;;
-  "connection up Home") sleep 0.3; echo "restored" >> log ;;
+  "connection up uuid 22222222-bbbb") sleep 0.3; echo "restored" >> log ;;
   "connection add"*) sleep 0.6; touch packet-qs-join ;;
   "device wifi hotspot"*) sleep 0.6; touch packet-qs-hotspot ;;
   "connection delete"*) sleep 0.1; rm "$3" ;;
@@ -64,9 +66,22 @@ fn stopping_restores_the_previous_wifi() {
         assert!(!left_behind());
         assert_eq!(
             take_log(),
-            "connection delete packet-qs-join\nconnection up Home\nrestored\n"
+            "connection delete packet-qs-join\nconnection up uuid 22222222-bbbb\nrestored\n"
         );
         drop(joined);
+
+        // Same over a network of our own.
+        allow_network_changes();
+        let hosted = start_hotspot().await.unwrap();
+        assert!(left_behind());
+        take_log();
+        RQS::default().begin_stop().await;
+        assert!(!left_behind());
+        assert_eq!(
+            take_log(),
+            "connection delete packet-qs-hotspot\nconnection up uuid 22222222-bbbb\nrestored\n"
+        );
+        drop(hosted);
 
         // A session still running must not take the PC off its Wi-Fi again.
         assert!(join_wifi("DIRECT-phone", "password").await.is_err());
@@ -87,7 +102,7 @@ fn stopping_restores_the_previous_wifi() {
         assert!(!left_behind());
         assert_eq!(
             take_log(),
-            "connection delete packet-qs-join\nconnection up Home\nrestored\n"
+            "connection delete packet-qs-join\nconnection up uuid 22222222-bbbb\nrestored\n"
         );
 
         // The network is only being set up; cancelled or not, nmcli goes on.
@@ -115,6 +130,7 @@ fn stopping_restores_the_previous_wifi() {
             RQS::default().begin_stop().await;
             pause(700).await;
             assert!(!left_behind(), "cancelled: {cancelled}");
+            assert!(take_log().ends_with("restored\n"));
             drop(session);
         }
 

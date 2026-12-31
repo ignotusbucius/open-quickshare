@@ -38,7 +38,8 @@ fn changes() -> MutexGuard<'static, Changes> {
 struct Change {
     /// The NetworkManager profile to delete, which also deactivates it.
     con_name: &'static str,
-    /// The connection to bring back up afterwards.
+    /// UUID of the connection to bring back up afterwards. NetworkManager only
+    /// does that by itself for profiles that autoconnect.
     prior: Option<String>,
     /// To be undone: no further setup command may start.
     ended: AtomicBool,
@@ -70,7 +71,7 @@ impl Change {
             }
         }
         if let Some(prior) = &self.prior
-            && let Err(e) = nmcli(&["connection", "up", prior]).await
+            && let Err(e) = nmcli(&["connection", "up", "uuid", prior]).await
         {
             warn!("Network: couldn't go back to '{prior}': {e}");
         }
@@ -177,8 +178,8 @@ pub fn undo_network_changes() -> impl Future<Output = ()> + use<> {
     }
 }
 
-/// A live hotspot; dropping it tears the network down (and NetworkManager
-/// then reconnects the interface to its previous network).
+/// A live hotspot; dropping it tears the network down and restores the previous
+/// Wi-Fi connection.
 pub struct HotspotGuard {
     pub ssid: String,
     pub password: String,
@@ -216,29 +217,34 @@ impl std::fmt::Debug for JoinGuard {
     }
 }
 
-/// Joins a peer-hosted Wi-Fi network (the phone's Wi-Fi Direct group appears
-/// as a WPA2 AP) and waits for an address. Takes the Wi-Fi interface off its
-/// current network for the duration; the guard restores it on drop.
-pub async fn join_wifi(ssid: &str, password: &str) -> Result<JoinGuard, anyhow::Error> {
-    previous_changes_undone().await;
-
+/// The Wi-Fi interface, and the UUID of the connection active on it. Not its
+/// name: that needn't be unique, and nmcli escapes some characters in it.
+async fn wifi_interface() -> Result<(String, Option<String>), anyhow::Error> {
     let devs = nmcli(&["-t", "-f", "DEVICE,TYPE", "device"]).await?;
     let ifname = devs
         .lines()
         .find_map(|l| l.strip_suffix(":wifi").map(str::to_owned))
         .ok_or_else(|| anyhow::anyhow!("no Wi-Fi interface"))?;
 
-    // Remember the current Wi-Fi connection so it can be restored afterwards.
-    let suffix = format!(":{ifname}");
-    let prior = nmcli(&["-t", "-f", "NAME,DEVICE", "connection", "show", "--active"])
+    let active = nmcli(&["-t", "-f", "UUID,DEVICE", "connection", "show", "--active"])
         .await
-        .ok()
-        .and_then(|out| {
-            out.lines()
-                .find_map(|l| l.strip_suffix(suffix.as_str()).map(str::to_owned))
-        });
+        .unwrap_or_default();
+    let uuid = active
+        .lines()
+        .filter_map(|l| l.split_once(':'))
+        .find_map(|(uuid, device)| (device == ifname).then(|| uuid.to_owned()));
+    Ok((ifname, uuid))
+}
 
+/// Joins a peer-hosted Wi-Fi network (the phone's Wi-Fi Direct group appears
+/// as a WPA2 AP) and waits for an address. Takes the Wi-Fi interface off its
+/// current network for the duration; the guard restores it on drop.
+pub async fn join_wifi(ssid: &str, password: &str) -> Result<JoinGuard, anyhow::Error> {
+    previous_changes_undone().await;
+
+    // Drop any stale instance first, so that it isn't what gets restored.
     let _ = nmcli(&["connection", "delete", JOIN_CON_NAME]).await;
+    let (ifname, prior) = wifi_interface().await?;
 
     let guard = JoinGuard {
         ssid: ssid.to_string(),
@@ -357,15 +363,13 @@ async fn nmcli(args: &[&str]) -> Result<String, anyhow::Error> {
 
 /// Brings up a WPA2 hotspot on the Wi-Fi interface and returns its live
 /// credentials. Single-channel radios are taken off their current network for
-/// the duration; NetworkManager reconnects them after teardown.
+/// the duration; the guard restores it on drop.
 pub async fn start_hotspot() -> Result<HotspotGuard, anyhow::Error> {
     previous_changes_undone().await;
 
-    let devs = nmcli(&["-t", "-f", "DEVICE,TYPE", "device"]).await?;
-    let ifname = devs
-        .lines()
-        .find_map(|l| l.strip_suffix(":wifi").map(str::to_owned))
-        .ok_or_else(|| anyhow::anyhow!("no Wi-Fi interface"))?;
+    // Drop any stale instance first, so that it isn't what gets restored.
+    let _ = nmcli(&["connection", "delete", CON_NAME]).await;
+    let (ifname, prior) = wifi_interface().await?;
 
     // Scoped: ThreadRng is !Send and must not live across an await.
     let (ssid, password) = {
@@ -380,10 +384,8 @@ pub async fn start_hotspot() -> Result<HotspotGuard, anyhow::Error> {
         (format!("DIRECT-{suffix}-packet"), password)
     };
 
-    // Drop any stale instance, then bring the hotspot up. 2.4GHz for reach and
-    // because every client supports it.
-    let _ = nmcli(&["connection", "delete", CON_NAME]).await;
-    let change = NetworkChange::begin(CON_NAME, None)?;
+    // 2.4GHz for reach and because every client supports it.
+    let change = NetworkChange::begin(CON_NAME, prior)?;
     change
         .setup(&[
             "device", "wifi", "hotspot", "ifname", &ifname, "con-name", CON_NAME, "ssid", &ssid,

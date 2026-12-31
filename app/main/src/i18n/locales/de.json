@@ -49,7 +49,6 @@
   "copy_error": "Unbekannter Fehler beim Kopieren",
   "opening": "Wird geöffnet…",
   "open_error": "Konnte nicht geöffnet werden",
-  "nothing_to_retry": "Nichts zum Wiederholen – Dateien erneut einfügen oder ablegen",
 
   "ready_receive": "Bereit zum Empfangen",
   "ready_receive_send": "Bereit zum Empfangen / Senden",

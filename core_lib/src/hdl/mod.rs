@@ -35,6 +35,10 @@ pub use ble_client::*;
 mod hotspot;
 #[cfg(all(feature = "experimental", target_os = "linux"))]
 pub use hotspot::*;
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+mod radio;
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+pub use radio::*;
 mod inbound;
 pub use inbound::*;
 pub mod info;
@@ -44,6 +48,51 @@ mod mdns;
 pub use mdns::*;
 mod outbound;
 pub use outbound::*;
+mod session;
+pub(crate) use session::*;
+#[cfg(all(test, feature = "experimental", target_os = "linux"))]
+pub(crate) mod testing;
+#[cfg(all(test, feature = "experimental", target_os = "linux"))]
+pub(crate) use radio::testing::FakeNm;
+
+/// An id for a transfer arriving over BLE, which has no address to name it.
+/// Unique, so that answering an old request can't accept a newer one.
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+pub(crate) fn ble_session_id(kind: &str) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    format!("{kind}-{}", NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
+/// What the Bluetooth servers need to turn a connection into a receive.
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+#[derive(Debug, Clone)]
+pub struct BleReceives {
+    pub sender: tokio::sync::broadcast::Sender<crate::channel::ChannelMessage>,
+    pub tcp_port: u16,
+    /// The service's: it waits for the receives, which may have to take a
+    /// direct link down, and tells them to stop.
+    pub tracker: tokio_util::task::TaskTracker,
+    pub ctk: tokio_util::sync::CancellationToken,
+}
+
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+impl BleReceives {
+    /// Run the transport-generic inbound handshake over `socket`.
+    pub(crate) fn start(
+        &self,
+        socket: MigratableStream,
+        id: String,
+        local_eid: Option<[u8; 4]>,
+    ) -> tokio::task::JoinHandle<()> {
+        let mut ir = InboundRequest::new(socket, id, self.sender.clone());
+        ir.set_bwu_tcp_port(self.tcp_port);
+        if let Some(eid) = local_eid {
+            ir.set_local_endpoint_id(eid);
+        }
+        self.tracker.spawn(ir.run(self.ctk.clone()))
+    }
+}
 
 #[allow(dead_code)]
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -67,6 +116,16 @@ pub enum TransferState {
     Rejected,
     Cancelled,
     Finished,
+}
+
+impl TransferState {
+    /// Whether the transfer is over. A session reports one such state only.
+    pub fn is_final(&self) -> bool {
+        matches!(
+            self,
+            Self::Disconnected | Self::Rejected | Self::Cancelled | Self::Finished
+        )
+    }
 }
 
 #[derive(Debug, Default)]

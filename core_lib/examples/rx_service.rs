@@ -93,7 +93,9 @@ async fn main() -> Result<(), anyhow::Error> {
     let _ = tokio::signal::ctrl_c().await;
     info!("Stopping service.");
     // Bounded teardown + hard exit: mdns/bluer shutdown can wedge, which would
-    // leave the process (and anything `wait`ing on it) hanging forever.
+    // leave the process (and anything `wait`ing on it) hanging forever. Leaving
+    // a phone's network can't be cut short, or this machine would stay on it.
     let _ = tokio::time::timeout(std::time::Duration::from_secs(8), rqs.stop()).await;
+    rqs_lib::wait_for_radio().await;
     std::process::exit(0);
 }

@@ -12,11 +12,18 @@ use p256::elliptic_curve::sec1::ToSec1Point;
 use prost::Message;
 use rand::RngExt;
 use sha2::{Digest, Sha256, Sha512};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::broadcast::{Receiver, Sender};
+use tokio::sync::broadcast::Sender;
 
-use super::{InnerState, TransferState};
+use super::{
+    Commands, GOODBYE_LIMIT, InnerState, SessionLost, TransferState, WRITE_LIMIT, progress_due,
+};
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+use super::{
+    Radio, RadioLease, UpgradeTimes, accept_introduction, connect_to_host, ends_session,
+    introduce_ourselves, introduction_acknowledged, is_not_an_error, keepalive_ticks, peer_closed,
+};
 use crate::channel::{self, ChannelMessage, MessageClient, TransferAction, TransferKind};
 use crate::hdl::TextPayloadInfo;
 use crate::hdl::info::{InternalFileInfo, TransferMetadata, TransferPayload, TransferPayloadKind};
@@ -36,14 +43,14 @@ use crate::securemessage::{
 use crate::sharing_nearby::wifi_credentials_metadata::SecurityType;
 use crate::sharing_nearby::{paired_key_result_frame, text_metadata};
 use crate::utils::{
-    DeviceType, RemoteDeviceInfo, encode_point, gen_ecdsa_keypair, gen_random, get_download_dir,
-    hkdf_extract_expand, p256_public_key, stream_read_exact, to_four_digit_string,
+    DeviceType, RemoteDeviceInfo, SANE_FRAME_LENGTH, encode_point, gen_ecdsa_keypair, gen_random,
+    get_download_dir, hkdf_extract_expand, p256_public_key, read_frame_resumable,
+    to_four_digit_string,
 };
 use crate::{location_nearby_connections, sharing_nearby};
 
 type HmacSha256 = Hmac<Sha256>;
 
-const SANE_FRAME_LENGTH: i32 = 5 * 1024 * 1024;
 const SANITY_DURATION: Duration = Duration::from_micros(10);
 
 #[cfg(test)]
@@ -118,36 +125,6 @@ pub fn peek_client_introduction(buf: &[u8]) -> Option<String> {
     Some(bwu.client_introduction?.endpoint_id().to_string())
 }
 
-/// Read one length-prefixed `[4-byte len][frame]` message from a stream (plaintext).
-#[cfg(all(feature = "experimental", target_os = "linux"))]
-pub(crate) async fn read_frame_from<R: AsyncRead + Unpin>(
-    stream: &mut R,
-) -> Result<Vec<u8>, anyhow::Error> {
-    let mut len_buf = [0u8; 4];
-    stream_read_exact(stream, &mut len_buf).await?;
-    let len = u32::from_be_bytes(len_buf) as usize;
-    if len == 0 || len > SANE_FRAME_LENGTH as usize {
-        return Err(anyhow!("bad frame length {len}"));
-    }
-    let mut data = vec![0u8; len];
-    stream_read_exact(stream, &mut data).await?;
-    Ok(data)
-}
-
-/// Write a length-prefixed `[4-byte len][frame]` message to a stream (plaintext).
-#[cfg(all(feature = "experimental", target_os = "linux"))]
-async fn send_frame_on<W: AsyncWrite + Unpin>(
-    stream: &mut W,
-    data: &[u8],
-) -> Result<(), anyhow::Error> {
-    let mut buf = Vec::with_capacity(4 + data.len());
-    buf.extend_from_slice(&(data.len() as u32).to_be_bytes());
-    buf.extend_from_slice(data);
-    stream.write_all(&buf).await?;
-    stream.flush().await?;
-    Ok(())
-}
-
 /// Payloads at or below this finish over Bluetooth without a hotspot upgrade
 /// (the receive-side twin of the send path's pure-Bluetooth size guard).
 const SMALL_RECEIVE_BYTES: u64 = 1024 * 1024;
@@ -155,45 +132,15 @@ const SMALL_RECEIVE_BYTES: u64 = 1024 * 1024;
 /// How long the sender gets to answer a role-switch request with its hotspot.
 const ROLE_SWITCH_OFFER_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Read one `[u32 BE len][frame]` off `socket`, accumulating in `rx_buf`.
-///
-/// Cancel-safe: a partly received frame stays in `rx_buf`, so dropping this
-/// future (a `select!` branch losing, a timeout firing) and calling it again
-/// later resumes the same frame. The bandwidth-upgrade waits rely on that --
-/// they time out and then carry on over the same channel.
-async fn read_frame_resumable<S: AsyncRead + Unpin>(
-    socket: &mut S,
-    rx_buf: &mut Vec<u8>,
-) -> Result<Vec<u8>, anyhow::Error> {
-    loop {
-        let have = rx_buf.len();
-        let want = if have < 4 {
-            4
-        } else {
-            let len = u32::from_be_bytes(rx_buf[..4].try_into()?) as usize;
-            // Not unreasonably big, to avoid allocation attacks.
-            if len > SANE_FRAME_LENGTH as usize {
-                error!("Message length too big");
-                return Err(anyhow!("bad frame length {len}"));
-            }
-            if have == 4 + len {
-                let mut frame = std::mem::take(rx_buf);
-                frame.drain(..4);
-                return Ok(frame);
-            }
-            4 + len
-        };
-
-        // Never read past the current frame: nothing of the next one may be
-        // left behind in `rx_buf` when the socket is swapped.
-        let n = (&mut *socket)
-            .take((want - have) as u64)
-            .read_buf(rx_buf)
-            .await?;
-        if n == 0 {
-            return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
-        }
-    }
+/// What came of asking the sender to host the network.
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+enum RoleSwitch {
+    Upgraded,
+    /// It doesn't, or doesn't answer: we may host our own.
+    NoOffer(RadioLease),
+    /// It does, but we couldn't use it. Hosting our own right after that is
+    /// fatal to the session.
+    Failed,
 }
 
 #[derive(Debug)]
@@ -201,9 +148,12 @@ pub struct InboundRequest<S = TcpStream> {
     socket: S,
     /// The frame currently being read off `socket` (see `read_frame`).
     rx_buf: Vec<u8>,
+    /// Set while a frame is being written. Still set afterwards, the frame was
+    /// cut off, and nothing may follow it.
+    writing: bool,
     pub state: InnerState,
     sender: Sender<ChannelMessage>,
-    receiver: Receiver<ChannelMessage>,
+    commands: Commands,
     /// Set (BLE sessions) to enable offering a Wi-Fi bandwidth upgrade once the
     /// encrypted connection is established.
     bwu_tcp_port: Option<u16>,
@@ -237,6 +187,9 @@ pub struct InboundRequest<S = TcpStream> {
     /// throttle UI updates (~20 Hz) instead of broadcasting + sleeping on
     /// every 64 KiB chunk.
     last_progress_emit: Option<tokio::time::Instant>,
+    /// The Wi-Fi radio, shared with all other transfers.
+    #[cfg(all(feature = "experimental", target_os = "linux"))]
+    radio: std::sync::Arc<Radio>,
     /// Keeps a hotspot we host for the upgrade alive for the length of the
     /// transfer; torn down (and Wi-Fi restored) on drop.
     #[cfg(all(feature = "experimental", target_os = "linux"))]
@@ -249,7 +202,7 @@ pub struct InboundRequest<S = TcpStream> {
 
 impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
     pub fn new(socket: S, id: String, sender: Sender<ChannelMessage>) -> Self {
-        let receiver = sender.subscribe();
+        let commands = Commands::subscribe(&sender, id.clone());
 
         Self {
             socket,
@@ -263,7 +216,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
             },
             sender,
             rx_buf: Vec::new(),
-            receiver,
+            writing: false,
+            commands,
             bwu_tcp_port: None,
             bwu_pending: false,
             bwu_attempts: 0,
@@ -275,6 +229,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
             local_endpoint_id: None,
             plaintext_channel: false,
             last_progress_emit: None,
+            #[cfg(all(feature = "experimental", target_os = "linux"))]
+            radio: Radio::shared(),
             #[cfg(all(feature = "experimental", target_os = "linux"))]
             hotspot_guard: None,
             #[cfg(all(feature = "experimental", target_os = "linux"))]
@@ -416,6 +372,24 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
         self.encrypt_and_send(&frame).await
     }
 
+    /// Tell the sender that its offer came to nothing. While that is open, it
+    /// ignores a new request and takes an offer of ours as fatal.
+    async fn decline_offer(&mut self, medium: Option<i32>) -> Result<(), anyhow::Error> {
+        use location_nearby_connections::bandwidth_upgrade_negotiation_frame::{
+            EventType, UpgradePathInfo,
+        };
+        let failure = UpgradePathInfo {
+            medium,
+            ..Default::default()
+        };
+        self.encrypt_and_send(&Self::bwu_frame(
+            EventType::UpgradeFailure,
+            Some(failure),
+            None,
+        ))
+        .await
+    }
+
     /// Build a plaintext CLIENT_INTRODUCTION_ACK (sent over the new TCP channel).
     fn bwu_ack_frame() -> OfflineFrame {
         use location_nearby_connections::BandwidthUpgradeNegotiationFrame;
@@ -440,7 +414,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
     }
 
     async fn read_frame(&mut self) -> Result<Vec<u8>, anyhow::Error> {
-        read_frame_resumable(&mut self.socket, &mut self.rx_buf).await
+        read_frame_resumable(&mut self.socket, &mut self.rx_buf)
+            .await
+            .map_err(|e| e.context(SessionLost))
     }
 
     /// Read one encrypted frame from the current channel and return the decrypted
@@ -480,52 +456,35 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
     }
 
     pub async fn handle(&mut self) -> Result<(), anyhow::Error> {
+        let retry_at = self.bwu_retry_at;
         tokio::select! {
-            i = self.receiver.recv() => {
-                match i {
-                    Ok(channel_msg) => {
-                        if channel_msg.id != self.state.id {
-                            return Ok(());
-                        }
-
-                        if let channel::Message::Lib { action } = &channel_msg.msg {
-                            debug!("inbound: got: {:?}", channel_msg);
-                            match action {
-                                TransferAction::ConsentAccept => {
-                                    self.accept_transfer().await?;
-                                },
-                                TransferAction::ConsentDecline => {
-                                    self.update_state(
-                                        |e| {
-                                            e.state = TransferState::Rejected;
-                                        },
-                                        true,
-                                    ).await;
-
-                                    self.reject_transfer(Some(
-                                        sharing_nearby::connection_response_frame::Status::Reject
-                                    )).await?;
-                                    return Err(anyhow!(crate::errors::AppError::NotAnError));
-                                },
-                                TransferAction::TransferCancel => {
-                                    self.update_state(
-                                        |e| {
-                                            e.state = TransferState::Cancelled;
-                                        },
-                                        true,
-                                    ).await;
-                                    self.disconnection().await?;
-                                    return Err(anyhow!(crate::errors::AppError::NotAnError));
-                                },
-                            }
-                        }
-
-                    }
-                    Err(e) => {
-                        error!("inbound: channel error: {}", e);
-                    }
+            biased;
+            _ = self.commands.cancel.cancelled() => {
+                return Err(self.end_session(TransferState::Cancelled).await);
+            },
+            Some(answer) = self.commands.answers.recv() => {
+                // The window and the notification both offer Accept; a second
+                // one would truncate the files already being written.
+                if self.state.state != TransferState::WaitingForUserConsent {
+                    debug!("ignoring {answer:?} in {:?}", self.state.state);
+                    return Ok(());
+                }
+                if answer == TransferAction::ConsentAccept {
+                    self.accept_transfer().await?;
+                } else {
+                    self.update_state(|e| e.state = TransferState::Rejected, true)
+                        .await;
+                    let reject = self.reject_transfer(Some(
+                        sharing_nearby::connection_response_frame::Status::Reject,
+                    ));
+                    let _ = tokio::time::timeout(GOODBYE_LIMIT, reject).await;
+                    return Err(anyhow!(crate::errors::AppError::NotAnError));
                 }
             },
+            // The session loop looks for a due upgrade after every step. With
+            // the peer waiting as well, nothing else would wake it.
+            _ = tokio::time::sleep_until(retry_at.unwrap_or_else(tokio::time::Instant::now)),
+                if retry_at.is_some() => {}
             frame = read_frame_resumable(&mut self.socket, &mut self.rx_buf) => {
                 self._handle(frame?).await?
             }
@@ -1122,15 +1081,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
                                     }
                                 }
 
-                                self.update_state(
-                                    |e| {
-                                        e.state = TransferState::Finished;
-                                    },
-                                    true,
-                                )
-                                .await;
-                                self.disconnection().await?;
-                                return Err(anyhow!(crate::errors::AppError::NotAnError));
+                                return Err(self.end_session(TransferState::Finished).await);
                             } else {
                                 let inner_frame = sharing_nearby::Frame::decode(buffer.as_slice())?;
                                 self.process_transfer_setup(&inner_frame).await?;
@@ -1174,17 +1125,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
                                 .unwrap()
                                 .write_all_at(chunk.body(), current_offset as u64)?;
                             file_internal.bytes_transferred += chunk_size as i64;
-                            let file_done =
-                                file_internal.bytes_transferred >= file_internal.total_size;
 
-                            let now = tokio::time::Instant::now();
-                            let should_emit = file_done
-                                || self.last_progress_emit.is_none_or(|t| {
-                                    now.duration_since(t) >= Duration::from_millis(50)
+                            let complete =
+                                self.state.transfer_metadata.as_ref().is_some_and(|t| {
+                                    t.ack_bytes + chunk_size as u64 >= t.total_bytes
                                 });
-                            if should_emit {
-                                self.last_progress_emit = Some(now);
-                            }
+                            let should_emit = progress_due(&mut self.last_progress_emit, complete);
 
                             self.update_state(
                                 |e| {
@@ -1199,15 +1145,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
                             self.state.transferred_files.remove(&payload_id);
                             if self.state.transferred_files.is_empty() {
                                 info!("Transfer finished");
-                                self.update_state(
-                                    |e| {
-                                        e.state = TransferState::Finished;
-                                    },
-                                    true,
-                                )
-                                .await;
-                                self.disconnection().await?;
-                                return Err(anyhow!(crate::errors::AppError::NotAnError));
+                                return Err(self.end_session(TransferState::Finished).await);
                             }
                         }
                     }
@@ -1223,8 +1161,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
                 }
             }
             location_nearby_connections::v1_frame::FrameType::KeepAlive => {
-                trace!("Sending keepalive");
-                self.send_keepalive(true).await?;
+                // Not the answer to one of ours: two sides answering those
+                // would never stop.
+                if !v1_frame.keep_alive.as_ref().is_some_and(|k| k.ack()) {
+                    trace!("Sending keepalive");
+                    self.send_keepalive(true).await?;
+                }
             }
             location_nearby_connections::v1_frame::FrameType::BandwidthUpgradeNegotiation => {
                 // A BWU frame outside do_bwu: the phone finishing (or retrying)
@@ -1236,6 +1178,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
                     .as_ref()
                     .map(|b| b.event_type());
                 debug!("Late BWU frame: {event:?}");
+                if event == Some(EventType::UpgradePathAvailable) {
+                    // Nobody waits for this one any more.
+                    let medium = v1_frame
+                        .bandwidth_upgrade_negotiation
+                        .as_ref()
+                        .and_then(|b| b.upgrade_path_info.as_ref())
+                        .and_then(|u| u.medium);
+                    self.decline_offer(medium).await?;
+                }
                 if event == Some(EventType::LastWriteToPriorChannel) {
                     let frame = Self::bwu_frame(EventType::SafeToClosePriorChannel, None, None);
                     let _ = self.encrypt_and_send(&frame).await;
@@ -1310,15 +1261,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
 
         if v1_frame.r#type() == sharing_nearby::v1_frame::FrameType::Cancel {
             info!("Transfer canceled");
-            self.update_state(
-                |e| {
-                    e.state = TransferState::Cancelled;
-                },
-                true,
-            )
-            .await;
-            self.disconnection().await?;
-            return Err(anyhow!(crate::errors::AppError::NotAnError));
+            return Err(self.end_session(TransferState::Cancelled).await);
         }
 
         match self.state.state {
@@ -1612,7 +1555,32 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
         Ok(())
     }
 
+    /// End the session in `state` and tell the peer. The peer may be gone
+    /// already or no longer read, which must not change how the session ends.
+    /// Nor does a Cancel that interrupts the end: the first state stays.
+    async fn end_session(&mut self, state: TransferState) -> anyhow::Error {
+        if !self.state.state.is_final() {
+            self.update_state(|e| e.state = state, true).await;
+        }
+        let _ = tokio::time::timeout(GOODBYE_LIMIT, self.disconnection()).await;
+        anyhow!(crate::errors::AppError::NotAnError)
+    }
+
+    /// Tell the user that a transfer they were shown is gone. Without this a BLE
+    /// session that drops keeps its Accept button, or its progress bar, forever.
+    #[cfg(all(feature = "experimental", target_os = "linux"))]
+    pub async fn report_connection_lost(&mut self) {
+        if self.state.state != TransferState::Initial && !self.state.state.is_final() {
+            self.update_state(|e| e.state = TransferState::Disconnected, true)
+                .await;
+        }
+    }
+
     async fn disconnection(&mut self) -> Result<(), anyhow::Error> {
+        // The peer expects a handshake message until the keys exist.
+        if self.state.encrypt_key.is_none() {
+            return Ok(());
+        }
         let frame = location_nearby_connections::OfflineFrame {
             version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
             v1: Some(location_nearby_connections::V1Frame {
@@ -1885,9 +1853,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
             signature: result.into_bytes().to_vec(),
         };
 
-        self.send_frame(smsg.encode_to_vec()).await?;
-
-        Ok(())
+        let sent = self.send_frame(smsg.encode_to_vec()).await;
+        if sent.is_err() {
+            // The peer counts what it gets, and goes on counting on the next
+            // channel.
+            self.state.server_seq -= 1;
+        }
+        sent
     }
 
     async fn send_keepalive(&mut self, ack: bool) -> Result<(), anyhow::Error> {
@@ -1922,8 +1894,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
         prefixed_length.extend_from_slice(&length_bytes);
         prefixed_length.extend_from_slice(&data);
 
-        self.socket.write_all(&prefixed_length).await?;
-        self.socket.flush().await?;
+        // The peer would read whatever follows a frame that was cut off, by a
+        // time limit or a cancelled upgrade, as the rest of it.
+        if std::mem::replace(&mut self.writing, true) {
+            return Err(anyhow!("an earlier frame was cut off").context(SessionLost));
+        }
+        let write = async {
+            self.socket.write_all(&prefixed_length).await?;
+            self.socket.flush().await
+        };
+        match tokio::time::timeout(WRITE_LIMIT, write).await {
+            Ok(r) => r.map_err(|e| anyhow::Error::from(e).context(SessionLost))?,
+            Err(_) => return Err(anyhow!("the peer stopped reading").context(SessionLost)),
+        }
+        self.writing = false;
 
         Ok(())
     }
@@ -1980,6 +1964,123 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
 
 #[cfg(all(feature = "experimental", target_os = "linux"))]
 impl InboundRequest<crate::hdl::MigratableStream> {
+    /// Run a receive that came in over Bluetooth until it ends or the service
+    /// stops.
+    pub(crate) async fn run(mut self, ctk: tokio_util::sync::CancellationToken) {
+        loop {
+            let step = tokio::select! {
+                biased;
+                _ = ctk.cancelled() => Err(anyhow!("the service is stopping")),
+                step = self.step() => step,
+            };
+            let Err(e) = step else { continue };
+            if !is_not_an_error(&e) {
+                debug!("{}: inbound ended: {e:#}", self.state.id);
+                self.report_connection_lost().await;
+            }
+            break;
+        }
+    }
+
+    async fn step(&mut self) -> Result<(), anyhow::Error> {
+        self.handle().await?;
+        // Once the encrypted connection is up, upgrade the payload to Wi-Fi.
+        if !self.take_bwu_pending() && !self.bwu_retry_due() {
+            return Ok(());
+        }
+        let cancel = self.commands.cancel.clone();
+        let upgrade = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => None,
+            r = self.do_bwu() => Some(r),
+        };
+        match upgrade {
+            None => Err(self.end_session(TransferState::Cancelled).await),
+            Some(Err(e)) if ends_session(&e) => Err(e),
+            Some(Err(e)) => {
+                warn!("{}: BWU failed, staying on BLE: {e:#}", self.state.id);
+                Ok(())
+            }
+            Some(Ok(())) => Ok(()),
+        }
+    }
+
+    /// Process a frame that arrives while an upgrade is under way. An error
+    /// means that the session is over, not just the frame.
+    async fn during_upgrade(&mut self, offline: OfflineFrame) -> Result<(), anyhow::Error> {
+        if offline.v1.as_ref().map(|v| v.r#type())
+            == Some(location_nearby_connections::v1_frame::FrameType::Disconnection)
+        {
+            // The channel's normal end after a switch is not encrypted and
+            // doesn't get here: this is the sender hanging up.
+            info!("The sender hung up during the upgrade");
+            self.update_state(|e| e.state = TransferState::Disconnected, true)
+                .await;
+            return Err(anyhow!(crate::errors::AppError::NotAnError));
+        }
+        match self.process_offline_frame(offline).await {
+            Err(e) if ends_session(&e) => Err(e),
+            Err(e) => {
+                debug!("BWU: error processing frame: {e}");
+                Ok(())
+            }
+            Ok(()) => Ok(()),
+        }
+    }
+
+    /// Wait for `work`, which has nothing to do with the session's channel,
+    /// without neglecting that channel: the peer keeps hearing from us, and what
+    /// it sends doesn't pile up in the Bluetooth bridge, which would then no
+    /// longer pass on our keep-alives either.
+    async fn while_serving<T>(
+        &mut self,
+        work: impl Future<Output = T>,
+    ) -> Result<T, anyhow::Error> {
+        use location_nearby_connections::v1_frame::FrameType;
+
+        let mut work = std::pin::pin!(work);
+        let mut keepalive = keepalive_ticks();
+        loop {
+            tokio::select! {
+                done = &mut work => return Ok(done),
+                _ = keepalive.tick() => self.send_keepalive(false).await?,
+                frame = self.read_encrypted_offline_frame() => {
+                    let offline = frame?;
+                    if let Some(v1) = offline.v1.as_ref()
+                        && v1.r#type() == FrameType::BandwidthUpgradeNegotiation
+                    {
+                        // Not the whole frame: an offer holds a password.
+                        let bwu = v1.bandwidth_upgrade_negotiation.as_ref();
+                        let event = bwu.map(|b| b.event_type());
+                        debug!("BWU: busy, ignoring event {event:?}");
+                        continue;
+                    }
+                    self.during_upgrade(offline).await?;
+                }
+            }
+        }
+    }
+
+    /// Wait until the radio can be used again after a link of ours failed.
+    async fn wait_for_clean_up(&mut self) -> Result<(), anyhow::Error> {
+        let radio = self.radio.clone();
+        self.while_serving(radio.clean_up_done()).await
+    }
+
+    /// Carry on over Bluetooth after a direct link failed, and try again later.
+    fn hotspot_failed(&mut self) {
+        // Only fall back to the LAN offer if we actually have a LAN.
+        self.bwu_try_hotspot = crate::utils::listen_ipv4().is_none();
+        self.schedule_bwu_retry();
+    }
+
+    /// Swap the socket; nothing of the old channel carries over.
+    fn switch_to(&mut self, tcp: TcpStream) {
+        self.rx_buf.clear();
+        self.writing = false;
+        self.socket = crate::hdl::MigratableStream::Tcp(tcp);
+    }
+
     /// Fully drain the prior (BLE) channel after the peer has connected on the
     /// new one. The peer keeps streaming payload over BLE until it sends
     /// LAST_WRITE_TO_PRIOR_CHANNEL, so the drain must be uncapped: process every
@@ -2030,13 +2131,12 @@ impl InboundRequest<crate::hdl::MigratableStream> {
                         Some(EventType::LastWriteToPriorChannel) => {
                             debug!("BWU drain: peer LAST_WRITE → sending SAFE_TO_CLOSE");
                             peer_last_write = true;
-                            let _ = self
-                                .encrypt_and_send(&Self::bwu_frame(
-                                    EventType::SafeToClosePriorChannel,
-                                    None,
-                                    None,
-                                ))
-                                .await;
+                            let safe =
+                                Self::bwu_frame(EventType::SafeToClosePriorChannel, None, None);
+                            match self.encrypt_and_send(&safe).await {
+                                Err(e) if !peer_closed(&e) => return Err(e),
+                                _ => {}
+                            }
                         }
                         Some(EventType::SafeToClosePriorChannel) => {
                             debug!("BWU drain: peer SAFE_TO_CLOSE");
@@ -2051,8 +2151,9 @@ impl InboundRequest<crate::hdl::MigratableStream> {
                 _ => {
                     // In-flight payload (and any late handshake frames): process
                     // so nothing is lost across the switch.
-                    if let Err(e) = self.process_offline_frame(offline).await {
-                        debug!("BWU drain: error processing frame: {e}");
+                    match self.during_upgrade(offline).await {
+                        Err(e) if !peer_closed(&e) => return Err(e),
+                        _ => {}
                     }
                 }
             }
@@ -2149,6 +2250,7 @@ impl InboundRequest<crate::hdl::MigratableStream> {
         // UPGRADE_FAILURE over BLE and then waits for the session to carry
         // on. Blocking deaf in accept() here stalled exactly those transfers
         // to death. Generous deadline: rejoining Wi-Fi can take beyond 15s.
+        let mut times = UpgradeTimes::start();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         let mut tcp = loop {
             tokio::select! {
@@ -2182,9 +2284,7 @@ impl InboundRequest<crate::hdl::MigratableStream> {
                     }
                     // Keep the handshake moving (paired-key frames, keep-alives,
                     // even the consent response arrive here).
-                    if let Err(e) = self.process_offline_frame(offline).await {
-                        debug!("BWU wait: error processing frame: {e}");
-                    }
+                    self.during_upgrade(offline).await?;
                 }
                 _ = tokio::time::sleep_until(deadline) => {
                     warn!("BWU: no TCP upgrade within timeout; staying on BLE");
@@ -2194,25 +2294,24 @@ impl InboundRequest<crate::hdl::MigratableStream> {
             }
         };
 
+        times.connect = times.lap();
+
         // Plaintext CLIENT_INTRODUCTION → CLIENT_INTRODUCTION_ACK on the new socket.
-        let intro = read_frame_from(&mut tcp).await?;
-        if let Ok(f) = OfflineFrame::decode(&*intro) {
-            debug!(
-                "BWU: TCP intro frame type={:?}",
-                f.v1.as_ref().map(|v| v.r#type())
-            );
+        if !accept_introduction(&mut tcp, &Self::bwu_ack_frame()).await? {
+            self.bwu_failure_fallback();
+            return Ok(());
         }
-        send_frame_on(&mut tcp, &Self::bwu_ack_frame().encode_to_vec()).await?;
+        times.introduction = times.lap();
 
         let _ = tcp.set_nodelay(true);
         // Drain the BLE channel completely, then close & swap.
         self.drain_prior_channel().await?;
         self.close_prior_channel().await;
+        times.drain = times.lap();
 
         // Swap to the TCP channel; the payload loop resumes over Wi-Fi.
-        self.rx_buf.clear();
-        self.socket = crate::hdl::MigratableStream::Tcp(tcp);
-        info!("BWU: upgraded to Wi-Fi-LAN; payload continues over TCP");
+        self.switch_to(tcp);
+        info!("BWU: upgraded to Wi-Fi-LAN ({times}); payload continues over TCP");
         // Announce ourselves on the new channel (both sides restart keep-alives
         // after a channel switch); also un-sticks a sender waiting to see the
         // receiver's traffic before resuming the payload.
@@ -2227,8 +2326,10 @@ impl InboundRequest<crate::hdl::MigratableStream> {
     /// Letting the phone host avoids Linux client-card SoftAP limits (Intel LAR
     /// `no IR`, EU channel restrictions, 2.4 GHz ceiling) and needs zero
     /// incoming firewall rules on Linux because the TCP connection is outbound.
-    /// Returns `Ok(true)` if upgraded, `Ok(false)` to fall back to a local AP.
-    async fn try_role_switch_join(&mut self) -> Result<bool, anyhow::Error> {
+    async fn try_role_switch_join(
+        &mut self,
+        lease: RadioLease,
+    ) -> Result<RoleSwitch, anyhow::Error> {
         use location_nearby_connections::bandwidth_upgrade_negotiation_frame::upgrade_path_info::{
             Medium as UpMedium, UpgradePathRequest,
         };
@@ -2240,11 +2341,11 @@ impl InboundRequest<crate::hdl::MigratableStream> {
         use location_nearby_connections::{MediumMetadata, MediumRole};
 
         let Some(local_eid) = self.local_endpoint_id else {
-            return Ok(false);
+            return Ok(RoleSwitch::NoOffer(lease));
         };
         if !self.peer_can_host_wifi {
             info!("BWU: sender didn't advertise Wi-Fi host role; skipping role switch");
-            return Ok(false);
+            return Ok(RoleSwitch::NoOffer(lease));
         }
 
         // Request WIFI_HOTSPOT specifically: when the receiver presents as
@@ -2304,7 +2405,7 @@ impl InboundRequest<crate::hdl::MigratableStream> {
                     info!(
                         "BWU: phone didn't answer UPGRADE_PATH_REQUEST in time; falling back to local hotspot"
                     );
-                    return Ok(false);
+                    return Ok(RoleSwitch::NoOffer(lease));
                 }
             };
             let frame_type = offline.v1.as_ref().map(|v| v.r#type());
@@ -2316,17 +2417,13 @@ impl InboundRequest<crate::hdl::MigratableStream> {
                 {
                     match bwu.event_type() {
                         EventType::UpgradePathAvailable => {
-                            if let Some(upi) = bwu.upgrade_path_info.clone() {
-                                break upi;
-                            }
-                            info!("BWU: role-switch offer had no UpgradePathInfo; falling back");
-                            return Ok(false);
+                            break bwu.upgrade_path_info.clone().unwrap_or_default();
                         }
                         EventType::UpgradeFailure => {
                             info!(
                                 "BWU: phone declined UPGRADE_PATH_REQUEST (UPGRADE_FAILURE); falling back to local hotspot"
                             );
-                            return Ok(false);
+                            return Ok(RoleSwitch::NoOffer(lease));
                         }
                         other => {
                             debug!("BWU: role-switch wait: ignoring BWU event {other:?}");
@@ -2335,11 +2432,10 @@ impl InboundRequest<crate::hdl::MigratableStream> {
                     }
                 }
             }
-            if let Err(e) = self.process_offline_frame(offline).await {
-                debug!("BWU: role-switch wait: error processing frame: {e}");
-            }
+            self.during_upgrade(offline).await?;
         };
 
+        let mut times = UpgradeTimes::start();
         let medium = offer.medium();
         let offer_disables_enc = offer.supports_disabling_encryption == Some(true);
         let wants_ack = offer.supports_client_introduction_ack == Some(true);
@@ -2366,54 +2462,22 @@ impl InboundRequest<crate::hdl::MigratableStream> {
                     )
                 })
             });
-        let Some((ssid, password, gateway, port, freq)) = creds else {
-            info!("BWU: role-switch {medium:?} offer had no Wi-Fi credentials; falling back");
-            return Ok(false);
+        let (ssid, password, gateway, port, freq) = creds.unwrap_or_default();
+        let gw = gateway.parse::<std::net::Ipv4Addr>();
+        let (Ok(gw), Ok(port), false, false) = (
+            gw,
+            u16::try_from(port),
+            ssid.is_empty(),
+            password.is_empty(),
+        ) else {
+            info!("BWU: role-switch {medium:?} offer had no usable Wi-Fi credentials");
+            self.decline_offer(offer.medium).await?;
+            return Ok(RoleSwitch::Failed);
         };
-        if ssid.is_empty() || password.is_empty() {
-            info!("BWU: role-switch {medium:?} offer had empty SSID/password; falling back");
-            return Ok(false);
-        }
 
         info!(
             "BWU: phone hosts {medium:?} '{ssid}' (gateway {gateway}:{port}, freq {freq} MHz, unencrypted={offer_disables_enc}); joining"
         );
-        let guard = match crate::hdl::join_wifi(&ssid, &password).await {
-            Ok(g) => g,
-            Err(e) => {
-                warn!("BWU: couldn't join phone's '{ssid}' ({e}); falling back to local hotspot");
-                return Ok(false);
-            }
-        };
-        let gw: std::net::Ipv4Addr = match gateway.parse() {
-            Ok(ip) => ip,
-            Err(_) => {
-                warn!("BWU: unusable phone gateway '{gateway}'; falling back to local hotspot");
-                return Ok(false);
-            }
-        };
-
-        let conn_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-        let mut tcp = loop {
-            match tokio::time::timeout(
-                Duration::from_secs(5),
-                tokio::net::TcpStream::connect((gw, port as u16)),
-            )
-            .await
-            {
-                Ok(Ok(s)) => break s,
-                _ if tokio::time::Instant::now() < conn_deadline => {
-                    tokio::time::sleep(Duration::from_millis(700)).await;
-                }
-                _ => {
-                    warn!("BWU: couldn't reach phone at {gw}:{port} on '{ssid}'; falling back");
-                    return Ok(false);
-                }
-            }
-        };
-        let _ = tcp.set_nodelay(true);
-        info!("BWU: connected outbound to phone at {gw}:{port} over '{ssid}'");
-
         let intro = Self::bwu_frame(
             EventType::ClientIntroduction,
             None,
@@ -2422,25 +2486,47 @@ impl InboundRequest<crate::hdl::MigratableStream> {
                 supports_disabling_encryption: Some(offer_disables_enc),
             }),
         );
-        send_frame_on(&mut tcp, &intro.encode_to_vec()).await?;
+        let connect = async {
+            let guard = crate::hdl::join_wifi(lease, &ssid, &password).await?;
+            times.join = times.lap();
+            let mut tcp = connect_to_host(gw, port, &guard.ifname).await?;
+            times.connect = times.lap();
+            introduce_ourselves(&mut tcp, &intro).await?;
+            Ok::<_, anyhow::Error>((guard, tcp))
+        };
+        let (guard, mut tcp) = match self.while_serving(connect).await? {
+            Ok(link) => link,
+            Err(e) => {
+                warn!("BWU: couldn't connect over the phone's '{ssid}' ({e}); staying on BLE");
+                self.wait_for_clean_up().await?;
+                self.decline_offer(offer.medium).await?;
+                return Ok(RoleSwitch::Failed);
+            }
+        };
+        let _ = tcp.set_nodelay(true);
+        info!("BWU: connected outbound to phone at {gw}:{port} over '{ssid}'");
+
         if wants_ack {
-            let _ = tokio::time::timeout(Duration::from_secs(3), read_frame_from(&mut tcp)).await;
+            introduction_acknowledged(&mut tcp).await?;
         }
+        times.introduction = times.lap();
 
         // Drain the BLE channel while it's still encrypted, then close & swap.
         self.drain_prior_channel().await?;
         self.close_prior_channel().await;
+        times.drain = times.lap();
 
         self.join_guard = Some(guard);
-        self.rx_buf.clear();
-        self.socket = crate::hdl::MigratableStream::Tcp(tcp);
+        self.switch_to(tcp);
         if offer_disables_enc {
             self.plaintext_channel = true;
             info!("BWU: new channel is unencrypted (phone's choice; the link is WPA2)");
         }
-        info!("BWU: upgraded via phone-hosted {medium:?} ({freq} MHz); payload continues over TCP");
+        info!(
+            "BWU: upgraded via phone-hosted {medium:?} ({freq} MHz, {times}); payload continues over TCP"
+        );
         let _ = self.send_keepalive(false).await;
-        Ok(true)
+        Ok(RoleSwitch::Upgraded)
     }
 
     /// Host a hotspot and offer it to the sender (no shared LAN): tries
@@ -2453,24 +2539,38 @@ impl InboundRequest<crate::hdl::MigratableStream> {
             Medium as UpMedium, WifiHotspotCredentials,
         };
 
-        match self.try_role_switch_join().await {
-            Ok(true) => return Ok(()),
-            Ok(false) => {}
-            Err(e) => warn!("BWU: role switch error ({e}); falling back to local hotspot"),
-        }
-
-        let guard = match crate::hdl::start_hotspot().await {
-            Ok(g) => g,
-            Err(e) => {
-                warn!("BWU: couldn't host a hotspot ({e}); staying on BLE");
-                // Only fall back to the LAN offer if we actually have a LAN.
-                self.bwu_try_hotspot = crate::utils::listen_ipv4().is_none();
-                self.schedule_bwu_retry();
+        // Before asking the phone: it would bring up a network for nothing.
+        let Some(lease) = self.radio.lease() else {
+            warn!("BWU: another transfer is using the Wi-Fi; staying on BLE");
+            self.hotspot_failed();
+            return Ok(());
+        };
+        let lease = match self.try_role_switch_join(lease).await? {
+            RoleSwitch::Upgraded => return Ok(()),
+            RoleSwitch::NoOffer(lease) => lease,
+            RoleSwitch::Failed => {
+                self.hotspot_failed();
                 return Ok(());
             }
         };
-        let listener =
-            tokio::net::TcpListener::bind((guard.gateway, crate::hdl::HOTSPOT_TCP_PORT)).await?;
+
+        let mut times = UpgradeTimes::start();
+        let start = async {
+            let guard = crate::hdl::start_hotspot(lease).await?;
+            let address = (guard.gateway, crate::hdl::HOTSPOT_TCP_PORT);
+            let listener = tokio::net::TcpListener::bind(address).await?;
+            Ok::<_, anyhow::Error>((guard, listener))
+        };
+        let (guard, listener) = match self.while_serving(start).await? {
+            Ok(hotspot) => hotspot,
+            Err(e) => {
+                warn!("BWU: couldn't host a hotspot ({e}); staying on BLE");
+                self.wait_for_clean_up().await?;
+                self.hotspot_failed();
+                return Ok(());
+            }
+        };
+        times.join = times.lap();
         let port = listener.local_addr()?.port();
         info!(
             "BWU: hosting hotspot '{}' (gateway {}:{port}) for the sender to join",
@@ -2499,18 +2599,16 @@ impl InboundRequest<crate::hdl::MigratableStream> {
         // The phone must enable its radio, join our network and get DHCP —
         // allow generously, while keeping the BLE channel read.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
-        let mut tcp = loop {
+        let joined = loop {
             tokio::select! {
                 accepted = listener.accept() => match accepted {
                     Ok((s, peer)) => {
                         info!("BWU: sender joined our hotspot and connected from {peer}");
-                        break s;
+                        break Some(s);
                     }
                     Err(e) => {
                         warn!("BWU: accept on the hotspot failed ({e}); staying on BLE");
-                        self.bwu_try_hotspot = crate::utils::listen_ipv4().is_none();
-                        self.schedule_bwu_retry();
-                        return Ok(());
+                        break None;
                     }
                 },
                 frame = self.read_encrypted_offline_frame() => {
@@ -2527,42 +2625,42 @@ impl InboundRequest<crate::hdl::MigratableStream> {
                         .unwrap_or(false);
                     if is_upgrade_failure {
                         warn!("BWU: sender couldn't join our hotspot (UPGRADE_FAILURE); staying on BLE");
-                        self.bwu_try_hotspot = crate::utils::listen_ipv4().is_none();
-                        self.schedule_bwu_retry();
-                        return Ok(());
+                        break None;
                     }
-                    if let Err(e) = self.process_offline_frame(offline).await {
-                        debug!("BWU hotspot wait: error processing frame: {e}");
-                    }
+                    self.during_upgrade(offline).await?;
                 }
                 _ = tokio::time::sleep_until(deadline) => {
                     warn!("BWU: sender never joined our hotspot; staying on BLE");
-                    self.bwu_try_hotspot = crate::utils::listen_ipv4().is_none();
-                    self.schedule_bwu_retry();
-                    return Ok(());
+                    break None;
                 }
             }
         };
+        times.connect = times.lap();
 
         // Plaintext CLIENT_INTRODUCTION → CLIENT_INTRODUCTION_ACK on the new socket.
-        let intro = read_frame_from(&mut tcp).await?;
-        if let Ok(f) = OfflineFrame::decode(&*intro) {
-            debug!(
-                "BWU: hotspot intro frame type={:?}",
-                f.v1.as_ref().map(|v| v.r#type())
-            );
-        }
-        send_frame_on(&mut tcp, &Self::bwu_ack_frame().encode_to_vec()).await?;
+        let introduced = match joined {
+            Some(mut tcp) => accept_introduction(&mut tcp, &Self::bwu_ack_frame())
+                .await?
+                .then_some(tcp),
+            None => None,
+        };
+        let Some(tcp) = introduced else {
+            drop(guard);
+            self.wait_for_clean_up().await?;
+            self.hotspot_failed();
+            return Ok(());
+        };
+        times.introduction = times.lap();
 
         let _ = tcp.set_nodelay(true);
         // Drain the BLE channel completely, then close & swap.
         self.drain_prior_channel().await?;
         self.close_prior_channel().await;
+        times.drain = times.lap();
 
         self.hotspot_guard = Some(guard);
-        self.rx_buf.clear();
-        self.socket = crate::hdl::MigratableStream::Tcp(tcp);
-        info!("BWU: upgraded to our hosted hotspot; payload continues over TCP");
+        self.switch_to(tcp);
+        info!("BWU: upgraded to our hosted hotspot ({times}); payload continues over TCP");
         // Announce ourselves on the new channel (both sides restart keep-alives
         // after a channel switch); also un-sticks a sender waiting to see the
         // receiver's traffic before resuming the payload.
@@ -2571,49 +2669,5 @@ impl InboundRequest<crate::hdl::MigratableStream> {
     }
 }
 
-#[cfg(test)]
-mod read_frame_tests {
-    use tokio::io::AsyncWriteExt;
-
-    use super::read_frame_resumable;
-
-    #[tokio::test]
-    async fn a_cancelled_read_resumes_the_same_frame() {
-        let (mut tx, mut rx) = tokio::io::duplex(64);
-        let mut buf = Vec::new();
-
-        // Half a header, then give up waiting.
-        tx.write_all(&[0, 0]).await.unwrap();
-        let timed_out = tokio::time::timeout(
-            std::time::Duration::from_millis(20),
-            read_frame_resumable(&mut rx, &mut buf),
-        )
-        .await;
-        assert!(timed_out.is_err());
-
-        // Rest of the header and half the body, give up again.
-        tx.write_all(&[0, 5, b'h', b'e']).await.unwrap();
-        let timed_out = tokio::time::timeout(
-            std::time::Duration::from_millis(20),
-            read_frame_resumable(&mut rx, &mut buf),
-        )
-        .await;
-        assert!(timed_out.is_err());
-
-        // The rest, with the next frame right behind it.
-        tx.write_all(b"llo\x00\x00\x00\x02ok").await.unwrap();
-        assert_eq!(
-            read_frame_resumable(&mut rx, &mut buf).await.unwrap(),
-            b"hello"
-        );
-        // Nothing of the next frame was swallowed.
-        assert!(buf.is_empty());
-        assert_eq!(
-            read_frame_resumable(&mut rx, &mut buf).await.unwrap(),
-            b"ok"
-        );
-
-        drop(tx);
-        assert!(read_frame_resumable(&mut rx, &mut buf).await.is_err());
-    }
-}
+#[cfg(all(test, feature = "experimental", target_os = "linux"))]
+mod direct_link_tests;

@@ -49,7 +49,6 @@
   "copy_error": "Error desconocido al copiar el texto",
   "opening": "Abriendo…",
   "open_error": "No se ha podido abrir",
-  "nothing_to_retry": "Nada que reintentar: pega o suelta los archivos de nuevo",
 
   "ready_receive": "Listo para recibir",
   "ready_receive_send": "Listo para recibir / enviar",

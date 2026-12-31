@@ -55,7 +55,6 @@
   "copy_error": "Nieznany błąd podczas kopiowania tekstu",
   "opening": "Otwieranie…",
   "open_error": "Nie udało się otworzyć",
-  "nothing_to_retry": "Nie ma czego ponawiać – wklej lub upuść pliki ponownie",
 
   "ready_receive": "Gotowe do odbierania",
   "ready_receive_send": "Gotowe do odbierania / wysyłania",

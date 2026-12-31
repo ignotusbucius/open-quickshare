@@ -13,9 +13,11 @@ use p256::{PublicKey, SecretKey};
 use rand::{Rng, RngExt};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::CUSTOM_DOWNLOAD;
+
+pub(crate) const SANE_FRAME_LENGTH: i32 = 5 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[allow(dead_code)]
@@ -124,13 +126,44 @@ pub fn parse_mdns_endpoint_info(encoded_str: &str) -> Result<(DeviceType, String
     Ok((DeviceType::from_raw_value(device_type), device_name))
 }
 
-pub async fn stream_read_exact<S: tokio::io::AsyncRead + Unpin>(
+/// Read one `[u32 BE len][frame]` off `socket`, accumulating in `rx_buf`.
+///
+/// Cancel-safe: a partly received frame stays in `rx_buf`, so dropping this
+/// future (a `select!` branch losing, a timeout firing) and calling it again
+/// later resumes the same frame. The bandwidth-upgrade waits rely on that --
+/// they time out and then carry on over the same channel.
+pub(crate) async fn read_frame_resumable<S: AsyncRead + Unpin>(
     socket: &mut S,
-    buf: &mut [u8],
-) -> Result<(), anyhow::Error> {
-    match socket.read_exact(buf).await {
-        Ok(_) => Ok(()),
-        Err(e) => Err(e.into()),
+    rx_buf: &mut Vec<u8>,
+) -> Result<Vec<u8>, anyhow::Error> {
+    loop {
+        let have = rx_buf.len();
+        let want = if have < 4 {
+            4
+        } else {
+            let len = u32::from_be_bytes(rx_buf[..4].try_into()?) as usize;
+            // Not unreasonably big, to avoid allocation attacks.
+            if len > SANE_FRAME_LENGTH as usize {
+                error!("Message length too big");
+                return Err(anyhow!("bad frame length {len}"));
+            }
+            if have == 4 + len {
+                let mut frame = std::mem::take(rx_buf);
+                frame.drain(..4);
+                return Ok(frame);
+            }
+            4 + len
+        };
+
+        // Never read past the current frame: nothing of the next one may be
+        // left behind in `rx_buf` when the socket is swapped.
+        let n = (&mut *socket)
+            .take((want - have) as u64)
+            .read_buf(rx_buf)
+            .await?;
+        if n == 0 {
+            return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+        }
     }
 }
 
@@ -407,5 +440,52 @@ mod tests {
         assert!(p256_public_key(&[0xffu8; 33], &[1u8; 32]).is_err());
         // Empty input must not panic.
         assert!(p256_public_key(&[], &[]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod read_frame_tests {
+    use tokio::io::AsyncWriteExt;
+
+    use super::read_frame_resumable;
+
+    #[tokio::test]
+    async fn a_cancelled_read_resumes_the_same_frame() {
+        let (mut tx, mut rx) = tokio::io::duplex(64);
+        let mut buf = Vec::new();
+
+        // Half a header, then give up waiting.
+        tx.write_all(&[0, 0]).await.unwrap();
+        let timed_out = tokio::time::timeout(
+            std::time::Duration::from_millis(20),
+            read_frame_resumable(&mut rx, &mut buf),
+        )
+        .await;
+        assert!(timed_out.is_err());
+
+        // Rest of the header and half the body, give up again.
+        tx.write_all(&[0, 5, b'h', b'e']).await.unwrap();
+        let timed_out = tokio::time::timeout(
+            std::time::Duration::from_millis(20),
+            read_frame_resumable(&mut rx, &mut buf),
+        )
+        .await;
+        assert!(timed_out.is_err());
+
+        // The rest, with the next frame right behind it.
+        tx.write_all(b"llo\x00\x00\x00\x02ok").await.unwrap();
+        assert_eq!(
+            read_frame_resumable(&mut rx, &mut buf).await.unwrap(),
+            b"hello"
+        );
+        // Nothing of the next frame was swallowed.
+        assert!(buf.is_empty());
+        assert_eq!(
+            read_frame_resumable(&mut rx, &mut buf).await.unwrap(),
+            b"ok"
+        );
+
+        drop(tx);
+        assert!(read_frame_resumable(&mut rx, &mut buf).await.is_err());
     }
 }

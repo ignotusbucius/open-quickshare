@@ -51,6 +51,9 @@ export const trustedKey = "trusted_devices";
 export const stateToDisplay: Array<Partial<State>> = ["SentUkeyClientInit", "ReceivedPairedKeyResult", "WaitingForUserConsent", "ReceivingFiles", "Disconnected",
 	"Finished", "SentIntroduction", "SendingFiles", "Cancelled", "Rejected"]
 
+/** The states a transfer ends in. */
+export const finalStates: Array<Partial<State>> = ['Finished', 'Cancelled', 'Rejected', 'Disconnected'];
+
 export interface Toast {
 	id: number;
 	type: ToastType;

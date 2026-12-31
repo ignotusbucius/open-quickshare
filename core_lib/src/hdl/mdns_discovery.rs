@@ -23,6 +23,10 @@ pub struct EndpointInfo {
     /// a hint and the marker that this endpoint is reachable over BLE.
     pub ble_addr: Option<String>,
     pub ble_psm: Option<u16>,
+    /// The endpoint id (hex) of a recipient discovered over BLE. Tells apart two
+    /// devices with the same name.
+    #[serde(default)]
+    pub endpoint_id: Option<String>,
 }
 
 pub struct MDnsDiscovery {
@@ -99,6 +103,7 @@ impl MDnsDiscovery {
                                             present: Some(true),
                                             ble_addr: None,
                                             ble_psm: None,
+                                            endpoint_id: None,
                                         };
                                         info!("ServiceResolved: Resolved a new service: {:?}", ei);
                                         cache.insert(fullname.clone(), ei.clone());

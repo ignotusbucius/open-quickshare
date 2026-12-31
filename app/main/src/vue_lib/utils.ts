@@ -196,6 +196,7 @@ async function sendInfo(vm: TauriVM, eid: string) {
 		addr: (ei.ip && ei.port) ? (ei.ip + ":" + ei.port) : "",
 		ob: vm.outboundPayload,
 		ble: isBle,
+		endpoint_id: ei.endpoint_id ?? null,
 	} as SendInfo;
 
 	// Immediate feedback: a BLE connect can take seconds (scan + dial), and a

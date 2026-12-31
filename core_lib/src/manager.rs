@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use tokio::net::TcpStream;
 use tokio::sync::broadcast::Sender;
 use tokio::sync::mpsc::Receiver;
@@ -5,6 +7,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::channel::{self, ChannelMessage, MessageClient, TransferKind};
 use crate::errors::AppError;
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+use crate::hdl::{BleTarget, MigratableStream};
 use crate::hdl::{InboundRequest, OutboundPayload, OutboundRequest, TransferState};
 use crate::listen::{Listeners, REFRESH_INTERVAL};
 use crate::utils::RemoteDeviceInfo;
@@ -15,6 +19,33 @@ const INNER_NAME: &str = "TcpServer";
 /// send path's own pure-BLE size guard in `outbound.rs`).
 #[cfg(all(feature = "experimental", target_os = "linux"))]
 const SMALL_SEND_BYTES: u64 = 1024 * 1024;
+
+/// The Bluetooth side of finding and dialling a receiver.
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+trait Dialler {
+    /// What to dial to reach the device, best first.
+    async fn scan(
+        &self,
+        name: &str,
+        endpoint_id: Option<[u8; 4]>,
+    ) -> Result<Vec<BleTarget>, anyhow::Error>;
+    async fn dial(&self, target: &BleTarget) -> Result<MigratableStream, anyhow::Error>;
+}
+
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+impl Dialler for bluer::Adapter {
+    async fn scan(
+        &self,
+        name: &str,
+        endpoint_id: Option<[u8; 4]>,
+    ) -> Result<Vec<BleTarget>, anyhow::Error> {
+        crate::hdl::scan_for(self, Duration::from_secs(20), name, endpoint_id).await
+    }
+
+    async fn dial(&self, target: &BleTarget) -> Result<MigratableStream, anyhow::Error> {
+        crate::hdl::dial(self, target).await
+    }
+}
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SendInfo {
@@ -28,6 +59,10 @@ pub struct SendInfo {
     /// placeholder in this case. Ignored on non-Linux / non-experimental builds.
     #[serde(default)]
     pub ble: bool,
+    /// The endpoint id (hex) of the picked device, if discovery knew it. Over
+    /// BLE, preferred to other devices with the same `name`.
+    #[serde(default)]
+    pub endpoint_id: Option<String>,
 }
 
 pub struct TcpServer {
@@ -160,17 +195,15 @@ impl TcpServer {
         debug!("{INNER_NAME}: Connecting to: {}", si.addr);
         // A stale mDNS endpoint (device left the network) otherwise spins for
         // the OS's full connect timeout (~40s) with the UI stuck on it.
-        let socket = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            TcpStream::connect(si.addr.clone()),
-        )
-        .await
-        .map_err(|_| {
-            anyhow::anyhow!(
-                "connect to {} timed out — the device may have left the network",
-                si.addr
-            )
-        })??;
+        let socket =
+            tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(si.addr.clone()))
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!(
+                        "connect to {} timed out — the device may have left the network",
+                        si.addr
+                    )
+                })??;
         let _ = socket.set_nodelay(true);
 
         // Wrap in the migratable stream so a bandwidth upgrade can swap the
@@ -205,28 +238,58 @@ impl TcpServer {
     /// drives the same outbound handshake over the L2CAP-backed stream.
     #[cfg(all(feature = "experimental", target_os = "linux"))]
     async fn connect_ble(&self, ctk: CancellationToken, si: SendInfo) -> Result<(), anyhow::Error> {
-        use crate::hdl::{dial, scan_once};
-        use std::time::Duration;
-
         debug!("{INNER_NAME}: BLE send to {:?}", si.name);
-        let session = bluer::Session::new().await?;
-        let adapter = session.default_adapter().await?;
-        adapter.set_powered(true).await?;
 
         // Airtime for the scan/connect/transfer; stops both the receiver
         // scanner and the outbound BLE recipient discovery loop.
         let _disc_suppressor = crate::hdl::BleDiscoverySuppressor::new();
         let _suppressor = crate::hdl::BleScanSuppressor::new();
 
+        let adapter = async {
+            let session = bluer::Session::new().await?;
+            let adapter = session.default_adapter().await?;
+            adapter.set_powered(true).await?;
+            Ok(adapter)
+        };
+        self.send_to_nearby(adapter, ctk, si).await
+    }
+
+    /// Reach the picked device, which can take minutes, and send to it.
+    #[cfg(all(feature = "experimental", target_os = "linux"))]
+    async fn send_to_nearby<D: Dialler>(
+        &self,
+        ble: impl Future<Output = Result<D, anyhow::Error>>,
+        ctk: CancellationToken,
+        si: SendInfo,
+    ) -> Result<(), anyhow::Error> {
+        let dialled = async { Self::dial_patiently(&ble.await?, &si).await };
+        let Some(dialled) = ctk.run_until_cancelled(dialled).await else {
+            info!("{INNER_NAME}: tracker cancelled, no longer dialling");
+            return Ok(());
+        };
+        let (stream, rdi) = dialled?;
+        self.send_over_ble(ctk, si, stream, rdi).await
+    }
+
+    #[cfg(all(feature = "experimental", target_os = "linux"))]
+    async fn dial_patiently(
+        ble: &impl Dialler,
+        si: &SendInfo,
+    ) -> Result<(MigratableStream, RemoteDeviceInfo), anyhow::Error> {
+        let mut endpoint_id = [0u8; 4];
+        let endpoint_id = si
+            .endpoint_id
+            .as_ref()
+            .filter(|id| hex::decode_to_slice(id, &mut endpoint_id).is_ok())
+            .map(|_| endpoint_id);
+
         // The phone rotates its LE address (and PSM) every few minutes, and a
         // scan can still surface the pre-rotation address from BlueZ's cache.
-        // A failed dial retries with a fresh scan. Addresses that already
-        // failed are deprioritized but NOT banned: a dial failure is usually
-        // transient (BlueZ mid-wind-down after the scan), not proof the
-        // address is dead -- the very same address often connects on the
+        // A failed dial goes on to the next candidate, then retries with a
+        // fresh scan. An address that failed is NOT banned: a dial failure is
+        // usually transient (BlueZ mid-wind-down after the scan), not proof
+        // the address is dead -- the very same address often connects on the
         // next, settled attempt.
-        let mut tried: Vec<bluer::Address> = Vec::new();
-        let mut connected = None;
         let mut last_err: Option<anyhow::Error> = None;
         for round in 1..=3u8 {
             if round > 1 {
@@ -235,7 +298,7 @@ impl TcpServer {
                 // already in progress".
                 tokio::time::sleep(Duration::from_secs(3)).await;
             }
-            let targets = match scan_once(&adapter, Duration::from_secs(20), Some(&si.name)).await {
+            let targets = match ble.scan(&si.name, endpoint_id).await {
                 Ok(t) => t,
                 Err(e) => {
                     warn!("{INNER_NAME}: scan round {round} failed ({e}); retrying");
@@ -243,38 +306,37 @@ impl TcpServer {
                     continue;
                 }
             };
-            let (fresh, retry): (Vec<_>, Vec<_>) =
-                targets.into_iter().partition(|t| !tried.contains(&t.addr));
-            let Some(target) = fresh
-                .into_iter()
-                .next()
-                .or_else(|| retry.into_iter().next())
-            else {
+            if targets.is_empty() {
                 last_err = Some(anyhow::anyhow!(
                     "{} is no longer advertising over BLE",
                     si.name
                 ));
-                continue;
-            };
-            match dial(&adapter, &target).await {
-                Ok(stream) => {
-                    connected = Some((stream, target.rdi));
-                    break;
-                }
-                Err(e) => {
-                    warn!(
-                        "{INNER_NAME}: dial {} failed on round {round} ({e}); re-scanning",
-                        target.addr
-                    );
-                    tried.push(target.addr);
-                    last_err = Some(e);
+            }
+            for target in targets {
+                match ble.dial(&target).await {
+                    Ok(stream) => return Ok((stream, target.rdi)),
+                    Err(e) => {
+                        warn!(
+                            "{INNER_NAME}: dial {} failed on round {round}: {e}",
+                            target.addr
+                        );
+                        last_err = Some(e);
+                    }
                 }
             }
         }
-        let Some((stream, rdi)) = connected else {
-            return Err(last_err.unwrap_or_else(|| anyhow::anyhow!("BLE connect failed")));
-        };
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("BLE connect failed")))
+    }
 
+    /// Run a send over a Bluetooth link that is up.
+    #[cfg(all(feature = "experimental", target_os = "linux"))]
+    async fn send_over_ble(
+        &self,
+        ctk: CancellationToken,
+        si: SendInfo,
+        stream: MigratableStream,
+        rdi: RemoteDeviceInfo,
+    ) -> Result<(), anyhow::Error> {
         // A payload that fits comfortably over BLE never needs a Wi-Fi
         // upgrade: a few bytes of pasted text shouldn't cost a multi-second
         // Wi-Fi Direct join that also drops this machine off its own network.

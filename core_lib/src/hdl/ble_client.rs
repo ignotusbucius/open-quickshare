@@ -27,7 +27,7 @@ use bluer::l2cap::{Security, SecurityLevel, Socket, SocketAddr, Stream};
 use bluer::{
     Adapter, AdapterEvent, Address, AddressType, DiscoveryFilter, DiscoveryTransport, Uuid, UuidExt,
 };
-use futures::StreamExt;
+use futures::{Stream as Events, StreamExt};
 use once_cell::sync::Lazy;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::Notify;
@@ -51,9 +51,10 @@ const RECV_MTU: u16 = 4096;
 /// Hard cap on the CoC connect itself (Stage 0 measured ~0.5s; a phone that
 /// wandered out of range should fail fast, not hang the send).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
-/// How much longer a scan keeps hoping for a live advert once a cached
-/// candidate is already in hand -- the cache entry is usually still valid,
-/// so waiting out the whole window before trying it just burns seconds.
+/// How much longer a scan keeps hoping for the live advert of the very device
+/// that was asked for once another candidate is already in hand -- a cache entry
+/// is usually still valid, so waiting out the whole window before trying it just
+/// burns seconds.
 const GHOST_WAIT: Duration = Duration::from_secs(6);
 /// How long to wait for the phone's `DataConnectionReady` after we ask.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -208,18 +209,66 @@ impl Drop for OpenReceive {
     }
 }
 
+/// The receivers a scan is after.
+#[derive(Debug, Clone, Copy)]
+enum Wanted<'a> {
+    /// Any, or any whose name contains this: a distinctive fragment is enough
+    /// to select among several phones on the command line.
+    Like(Option<&'a str>),
+    /// The device with this name, and preferably with this endpoint id. Two
+    /// devices can share a name, but the id changes whenever the phone's
+    /// receive screen is reopened.
+    Device(&'a str, Option<[u8; 4]>),
+}
+
+impl Wanted<'_> {
+    fn matches(&self, t: &BleTarget) -> bool {
+        match self {
+            Self::Like(None) => true,
+            Self::Like(Some(w)) => t.rdi.name.to_lowercase().contains(&w.to_lowercase()),
+            Self::Device(name, _) => t.rdi.name == *name,
+        }
+    }
+
+    /// Whether there is nothing better to wait for.
+    fn is_exactly(&self, t: &BleTarget) -> bool {
+        match self {
+            Self::Device(_, Some(id)) => t.endpoint_id == *id,
+            _ => true,
+        }
+    }
+}
+
 /// Scans (up to `timeout`) for visible receivers advertising a PSM.
 ///
-/// Returns as soon as it has a usable target: the one whose device name equals
-/// `want_name` if given (essential when several phones are in receive mode at
-/// once — the phone's LE address rotates, so name is the stable selector), else
-/// the first receiver seen. Each address is logged once so the duplicate-data
-/// stream doesn't flood the log. The caller owns the adapter, so discovery is
-/// stopped (the event stream dropped) before it connects.
+/// Returns as soon as it has a usable target: the one whose device name
+/// contains `want_name` if given (essential when several phones are in receive
+/// mode at once — the phone's LE address rotates, so name is the stable
+/// selector), else the first receiver seen. The caller owns the adapter, so
+/// discovery is stopped (the event stream dropped) before it connects.
 pub async fn scan_once(
     adapter: &Adapter,
     timeout: Duration,
     want_name: Option<&str>,
+) -> Result<Vec<BleTarget>, anyhow::Error> {
+    scan(adapter, timeout, Wanted::Like(want_name)).await
+}
+
+/// Scans (up to `timeout`) for the device called `name`, preferably under
+/// `endpoint_id`. Returns what to dial, in that order.
+pub async fn scan_for(
+    adapter: &Adapter,
+    timeout: Duration,
+    name: &str,
+    endpoint_id: Option<[u8; 4]>,
+) -> Result<Vec<BleTarget>, anyhow::Error> {
+    scan(adapter, timeout, Wanted::Device(name, endpoint_id)).await
+}
+
+async fn scan(
+    adapter: &Adapter,
+    timeout: Duration,
+    wanted: Wanted<'_>,
 ) -> Result<Vec<BleTarget>, anyhow::Error> {
     // Best-effort: BlueZ rejects a filter change while a previous discovery is
     // still winding down (rapid re-scans). The prior filter is already LE, so
@@ -234,82 +283,81 @@ pub async fn scan_once(
     {
         debug!("{INNER_NAME}: set_discovery_filter: {e} (proceeding)");
     }
-    let mut events = adapter.discover_devices_with_changes().await?;
-    let uuid = Uuid::from_u16(QS_SERVICE_UUID);
-    let deadline = Instant::now() + timeout;
-    // Pulled in when a cached candidate shows up: keep scanning for a live
-    // advert only [`GHOST_WAIT`] longer, then settle for the cache entry.
-    let mut wake = deadline;
-    let mut targets: HashMap<Address, BleTarget> = HashMap::new();
+    let events = adapter.discover_devices_with_changes().await?;
+    let seen = events.filter_map(|ev| async move {
+        let AdapterEvent::DeviceAdded(addr) = ev else {
+            return None;
+        };
+        let dev = adapter.device(addr).ok()?;
+        let sd = dev.service_data().await.ok()??;
+        let advert = decode_receiver_advert(sd.get(&Uuid::from_u16(QS_SERVICE_UUID))?)?;
+        if !advert.visible {
+            return None;
+        }
+        let addr_type = dev.address_type().await.unwrap_or(AddressType::LeRandom);
+        let target = advert.into_target(addr, addr_type)?;
+        // A DeviceAdded served straight from BlueZ's cache can carry a
+        // pre-rotation address/PSM the phone no longer answers on. A device
+        // with a live RSSI is currently on the air.
+        let live = dev.rssi().await.ok().flatten().is_some();
+        Some((target, live))
+    });
+    Ok(pick_targets(std::pin::pin!(seen), timeout, wanted).await)
+}
+
+/// Picks what to dial from the receivers `seen`, each either live or from
+/// BlueZ's cache: exactly the device we want if it is live, else a live one that
+/// also fits and then a cached one, whichever came first.
+///
+/// Each address is logged once so the duplicate-data stream doesn't flood the
+/// log.
+async fn pick_targets(
+    mut seen: impl Events<Item = (BleTarget, bool)> + Unpin,
+    timeout: Duration,
+    wanted: Wanted<'_>,
+) -> Vec<BleTarget> {
+    let mut wake = Instant::now() + timeout;
     let mut logged: std::collections::HashSet<Address> = std::collections::HashSet::new();
-    // A DeviceAdded served straight from BlueZ's cache can carry a
-    // pre-rotation address/PSM the phone no longer answers on. A device with
-    // a live RSSI is currently on the air; cache ghosts are kept only as a
-    // deadline fallback when nothing live shows up.
+    let mut other: Option<BleTarget> = None;
     let mut ghost: Option<BleTarget> = None;
 
     loop {
-        let ev = tokio::select! {
+        let (t, live) = tokio::select! {
             _ = tokio::time::sleep_until(wake) => break,
-            ev = events.next() => match ev { Some(e) => e, None => break },
+            t = seen.next() => match t { Some(t) => t, None => break },
         };
-        let addr = match ev {
-            AdapterEvent::DeviceAdded(a) => a,
-            _ => continue,
-        };
-        let Ok(dev) = adapter.device(addr) else {
-            continue;
-        };
-        let Ok(Some(sd)) = dev.service_data().await else {
-            continue;
-        };
-        let Some(bytes) = sd.get(&uuid) else { continue };
-        let Some(advert) = decode_receiver_advert(bytes) else {
-            continue;
-        };
-        if !advert.visible {
+        if !wanted.matches(&t) {
             continue;
         }
-        let addr_type = dev.address_type().await.unwrap_or(AddressType::LeRandom);
-        if let Some(t) = advert.into_target(addr, addr_type) {
-            // Skip phones other than the one we're after (name is stable across
-            // the LE address rotation; the address is not). Case-insensitive
-            // substring so a distinctive fragment selects among several phones.
-            if want_name.is_some_and(|w| !t.rdi.name.to_lowercase().contains(&w.to_lowercase())) {
-                continue;
-            }
-            let live = dev.rssi().await.ok().flatten().is_some();
-            if logged.insert(addr) {
-                info!(
-                    "{INNER_NAME}: receiver {} ({}) psm={:?} bt_mac={:?} name {:?}{}",
-                    addr,
-                    addr_type,
-                    t.psm,
-                    t.bt_mac,
-                    t.rdi.name,
-                    if live { "" } else { " (cached)" }
-                );
-            }
-            if !live {
-                if ghost.is_none() {
-                    wake = wake.min(Instant::now() + GHOST_WAIT);
-                }
-                ghost.get_or_insert(t);
-                continue;
-            }
-            targets.insert(addr, t);
+        if logged.insert(t.addr) {
+            info!(
+                "{INNER_NAME}: receiver {} ({}) psm={:?} bt_mac={:?} name {:?}{}",
+                t.addr,
+                t.addr_type,
+                t.psm,
+                t.bt_mac,
+                t.rdi.name,
+                if live { "" } else { " (cached)" }
+            );
+        }
+        if live && wanted.is_exactly(&t) {
             // Enough to connect; stop scanning so the CoC connect isn't racing
             // an active discovery (that returns a dead, ENOTCONN socket).
-            break;
+            return vec![t];
+        }
+        if other.is_none() && ghost.is_none() {
+            wake = wake.min(Instant::now() + GHOST_WAIT);
+        }
+        if live {
+            other.get_or_insert(t);
+        } else if ghost.as_ref().is_none_or(|g| !wanted.is_exactly(g)) {
+            ghost = Some(t);
         }
     }
 
-    if targets.is_empty() {
-        if let Some(g) = ghost {
-            targets.insert(g.addr, g);
-        }
-    }
-    Ok(targets.into_values().collect())
+    // Seen in the cache first and on the air later: one device.
+    ghost = ghost.filter(|g| other.as_ref().is_none_or(|o| o.addr != g.addr));
+    other.into_iter().chain(ghost).collect()
 }
 
 /// Number of active transfers pausing outbound BLE recipient discovery.
@@ -473,6 +521,7 @@ pub async fn ble_discovery(sender: Sender<EndpointInfo>, ctk: CancellationToken)
                         present: Some(true),
                         ble_addr: Some(t.bt_mac.unwrap_or(t.addr).to_string()),
                         ble_psm: t.psm,
+                        endpoint_id: Some(hex::encode(t.endpoint_id)),
                         ..Default::default()
                     });
                 }
@@ -882,6 +931,83 @@ mod tests {
             .expect("bt_mac without PSM should still yield a connectable target");
         assert_eq!(target.psm, None);
         assert!(target.bt_mac.is_some());
+    }
+
+    fn target(name: &str, addr: u8, id: &[u8; 4]) -> BleTarget {
+        BleTarget {
+            addr: Address::new([addr; 6]),
+            addr_type: AddressType::LeRandom,
+            psm: Some(0x80),
+            bt_mac: None,
+            endpoint_id: *id,
+            rdi: RemoteDeviceInfo {
+                name: name.to_owned(),
+                device_type: DeviceType::Phone,
+            },
+        }
+    }
+
+    /// Runs a scan of 20 s in which these are seen, each at its second. Returns
+    /// the addresses to dial, and the seconds it took.
+    async fn pick(wanted: Wanted<'_>, seen: Vec<(u64, BleTarget, bool)>) -> (Vec<u8>, u64) {
+        let start = Instant::now();
+        let seen = futures::stream::iter(seen)
+            .then(|(second, t, live)| async move {
+                tokio::time::sleep_until(start + Duration::from_secs(second)).await;
+                (t, live)
+            })
+            .chain(futures::stream::pending());
+        let picked = pick_targets(std::pin::pin!(seen), Duration::from_secs(20), wanted).await;
+        let addresses = picked.iter().map(|t| t.addr.0[0]).collect();
+        (addresses, start.elapsed().as_secs())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_card_is_matched_by_its_whole_name() {
+        let seen = || {
+            vec![
+                (1, target("Pixel 9", 1, b"NINE"), true),
+                (2, target("Pixel", 2, b"PXL1"), true),
+            ]
+        };
+        let card = Wanted::Device("Pixel", Some(*b"PXL1"));
+        assert_eq!(pick(card, seen()).await, (vec![2], 2));
+        // As before for a card without an id, and for the command line.
+        assert_eq!(
+            pick(Wanted::Device("Pixel", None), seen()).await,
+            (vec![2], 2)
+        );
+        assert_eq!(
+            pick(Wanted::Like(Some("pixel")), seen()).await,
+            (vec![1], 1)
+        );
+        assert_eq!(pick(Wanted::Like(None), seen()).await, (vec![1], 1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_picked_endpoint_id_is_preferred_but_not_required() {
+        let card = Wanted::Device("Pixel", Some(*b"PXL1"));
+        let ghost = || (1, target("Pixel", 1, b"PXL1"), false);
+        let other = || (2, target("Pixel", 2, b"PXL2"), true);
+
+        // The phone reopened its screen: live under a new id, while BlueZ still
+        // reports the old one.
+        assert_eq!(pick(card, vec![ghost(), other()]).await, (vec![2, 1], 7));
+        let late_ghost = (3, target("Pixel", 1, b"PXL1"), false);
+        assert_eq!(pick(card, vec![other(), late_ghost]).await, (vec![2, 1], 8));
+        // The picked device itself ends the scan, and beats both.
+        let picked = (5, target("Pixel", 3, b"PXL1"), true);
+        assert_eq!(
+            pick(card, vec![ghost(), other(), picked.clone()]).await,
+            (vec![3], 5)
+        );
+        assert_eq!(pick(card, vec![picked]).await, (vec![3], 5));
+        // Only a cached entry; the one with the picked id if there are more.
+        let stranger = (0, target("Pixel", 4, b"PXL4"), false);
+        assert_eq!(pick(card, vec![stranger, ghost()]).await, (vec![1], 6));
+        // Cached first, then heard on the air: one device, not two.
+        let same = (2, target("Pixel", 1, b"PXL2"), true);
+        assert_eq!(pick(card, vec![ghost(), same]).await, (vec![1], 7));
     }
 
     #[tokio::test]

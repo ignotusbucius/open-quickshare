@@ -47,6 +47,13 @@ pub(crate) fn ends_session(e: &anyhow::Error) -> bool {
     is_not_an_error(e) || e.downcast_ref::<SessionLost>().is_some()
 }
 
+/// While the old channel is drained: whether a failed write only means that the
+/// peer closed it. It is then done with it, as when a read finds it closed. One
+/// that no longer reads is not, and never turns to the new channel.
+pub(crate) fn peer_closed(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.is::<std::io::Error>())
+}
+
 /// The user's commands for one session.
 ///
 /// A task of its own reads the shared channel, which holds only a few messages,

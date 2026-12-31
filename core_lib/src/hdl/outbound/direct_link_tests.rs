@@ -76,9 +76,14 @@ struct Send {
 
 /// A send over Bluetooth that is too large to stay there.
 fn send() -> Send {
+    send_over(64 * 1024)
+}
+
+/// The same, over a link that takes only so many bytes unread.
+fn send_over(capacity: usize) -> Send {
     let file = TestFile::new(LARGE);
     let (sender, ui) = broadcast::channel(50);
-    let (ours, theirs) = tokio::io::duplex(64 * 1024);
+    let (ours, theirs) = tokio::io::duplex(capacity);
     let (nm, radio) = FakeNm::new();
     let socket = MigratableStream::Ble(ours);
     let mut or = OutboundRequest::keyed(socket, ID, &sender, vec![file.path()]);
@@ -473,6 +478,47 @@ async fn a_peer_that_stops_reading_cannot_keep_the_radio() {
         s.radio.free().await;
         assert_eq!(s.nm.active().as_deref(), Some("Home"));
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_switch_unless_the_peer_can_be_told_to_close_the_old_channel() {
+    let mut s = send_over(64);
+    let run = tokio::spawn(run(s.or));
+    introduced(&mut s.peer).await;
+    let tcp = advance(&mut s.peer, &s.nm, Stage::Drain, 0).await;
+    // The peer is done with the old channel, but no longer reads our answer.
+    for event in [
+        EventType::SafeToClosePriorChannel,
+        EventType::LastWriteToPriorChannel,
+    ] {
+        s.peer.send(upgrade(event, None)).await;
+    }
+    let (or, e) = ended(run).await;
+    assert!(ends_session(&e) && !is_not_an_error(&e), "{e}");
+    assert!(matches!(or.socket, MigratableStream::Ble(_)));
+    drop(or);
+    let mut new = Peer::new(tcp.unwrap());
+    assert!(new.recv().await.is_none(), "nothing of the file went out");
+    s.radio.free().await;
+    assert_eq!(s.nm.active().as_deref(), Some("Home"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_peer_that_closes_the_old_channel_early_still_gets_the_file() {
+    let mut s = send();
+    let run = tokio::spawn(run(s.or));
+    introduced(&mut s.peer).await;
+    let tcp = advance(&mut s.peer, &s.nm, Stage::Drain, 0).await;
+    for event in [
+        EventType::SafeToClosePriorChannel,
+        EventType::LastWriteToPriorChannel,
+    ] {
+        s.peer.send(upgrade(event, None)).await;
+    }
+    // Before our answer to that can be written.
+    let mut peer = s.peer.on(tcp.unwrap());
+    assert_eq!(receive_file(&mut peer).await as u64, LARGE);
+    assert_eq!(ended(run).await.0.state.state, TransferState::Finished);
 }
 
 #[tokio::test(start_paused = true)]

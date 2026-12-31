@@ -55,8 +55,13 @@ struct Receive {
 }
 
 fn receive() -> (InboundRequest<MigratableStream>, Receive) {
+    receive_over(64 * 1024)
+}
+
+/// Over a link that takes only so many bytes unread.
+fn receive_over(capacity: usize) -> (InboundRequest<MigratableStream>, Receive) {
     let (sender, ui) = broadcast::channel(50);
-    let (ours, theirs) = tokio::io::duplex(64 * 1024);
+    let (ours, theirs) = tokio::io::duplex(capacity);
     let (ir, nm) = keyed(ours, &sender, true);
     let r = Receive {
         radio: ir.radio.clone(),
@@ -370,6 +375,26 @@ async fn a_peer_that_stops_reading_cannot_keep_the_radio() {
         r.radio.free().await;
         assert_eq!(r.nm.active().as_deref(), Some("Home"));
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_switch_unless_the_peer_can_be_told_to_close_the_old_channel() {
+    let (ir, mut r) = receive_over(64);
+    let run = tokio::spawn(run(ir));
+    consent(&mut r, LARGE).await;
+    let tcp = advance(&mut r, Stage::Drain, 0).await;
+    // The peer is done with the old channel, but no longer reads our answer.
+    for event in [
+        EventType::SafeToClosePriorChannel,
+        EventType::LastWriteToPriorChannel,
+    ] {
+        r.peer.send(upgrade(event, None)).await;
+    }
+    let (ir, e) = ended(run).await;
+    assert!(ends_session(&e) && !is_not_an_error(&e), "{e}");
+    assert!(matches!(ir.socket, MigratableStream::Ble(_)));
+    drop(ir);
+    assert_undone(tcp, &r.nm, &r.radio).await;
 }
 
 #[tokio::test(start_paused = true)]

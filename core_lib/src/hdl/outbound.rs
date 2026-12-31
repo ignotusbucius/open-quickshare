@@ -21,7 +21,7 @@ use tokio::sync::broadcast::Sender;
 use super::info::{InternalFileInfo, TransferMetadata, TransferPayload, TransferPayloadKind};
 use super::{
     Commands, GOODBYE_LIMIT, InnerState, SessionLost, TransferState, UpgradeTimes, WRITE_LIMIT,
-    ends_session, introduce_ourselves, keepalive_ticks, progress_due,
+    ends_session, introduce_ourselves, keepalive_ticks, peer_closed, progress_due,
 };
 #[cfg(all(feature = "experimental", target_os = "linux"))]
 use super::{Radio, accept_introduction, connect_to_host};
@@ -1540,13 +1540,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                 EventType::LastWriteToPriorChannel => {
                     debug!("BWU(send) drain: phone LAST_WRITE → sending SAFE_TO_CLOSE");
                     peer_last_write = true;
-                    let _ = self
-                        .encrypt_and_send(&Self::bwu_frame(
-                            EventType::SafeToClosePriorChannel,
-                            None,
-                            None,
-                        ))
-                        .await;
+                    let safe = Self::bwu_frame(EventType::SafeToClosePriorChannel, None, None);
+                    match self.encrypt_and_send(&safe).await {
+                        Err(e) if !peer_closed(&e) => return Err(e),
+                        _ => {}
+                    }
                 }
                 EventType::SafeToClosePriorChannel => {
                     debug!("BWU(send) drain: phone SAFE_TO_CLOSE");

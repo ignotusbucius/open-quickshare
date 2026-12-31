@@ -22,7 +22,7 @@ use super::{
 #[cfg(all(feature = "experimental", target_os = "linux"))]
 use super::{
     Radio, RadioLease, UpgradeTimes, accept_introduction, connect_to_host, ends_session,
-    introduce_ourselves, is_not_an_error, keepalive_ticks,
+    introduce_ourselves, is_not_an_error, keepalive_ticks, peer_closed,
 };
 use crate::channel::{self, ChannelMessage, MessageClient, TransferAction, TransferKind};
 use crate::hdl::TextPayloadInfo;
@@ -2127,13 +2127,12 @@ impl InboundRequest<crate::hdl::MigratableStream> {
                         Some(EventType::LastWriteToPriorChannel) => {
                             debug!("BWU drain: peer LAST_WRITE → sending SAFE_TO_CLOSE");
                             peer_last_write = true;
-                            let _ = self
-                                .encrypt_and_send(&Self::bwu_frame(
-                                    EventType::SafeToClosePriorChannel,
-                                    None,
-                                    None,
-                                ))
-                                .await;
+                            let safe =
+                                Self::bwu_frame(EventType::SafeToClosePriorChannel, None, None);
+                            match self.encrypt_and_send(&safe).await {
+                                Err(e) if !peer_closed(&e) => return Err(e),
+                                _ => {}
+                            }
                         }
                         Some(EventType::SafeToClosePriorChannel) => {
                             debug!("BWU drain: peer SAFE_TO_CLOSE");
@@ -2148,11 +2147,9 @@ impl InboundRequest<crate::hdl::MigratableStream> {
                 _ => {
                     // In-flight payload (and any late handshake frames): process
                     // so nothing is lost across the switch.
-                    if let Err(e) = self.during_upgrade(offline).await {
-                        if is_not_an_error(&e) {
-                            return Err(e);
-                        }
-                        debug!("BWU drain: error processing frame: {e:#}");
+                    match self.during_upgrade(offline).await {
+                        Err(e) if !peer_closed(&e) => return Err(e),
+                        _ => {}
                     }
                 }
             }

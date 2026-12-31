@@ -133,8 +133,13 @@ async fn run() -> Result<(), anyhow::Error> {
             integration::set_file_manager_menu,
         ])
         .setup(move |app| {
+            let settings_restored = store::restore(app.app_handle());
+
             // Setting up logging inside file for the app
             set_up_logging(app.app_handle())?;
+            if settings_restored {
+                warn!("the settings were damaged, went back to the last ones saved");
+            }
 
             debug!("Starting setup of Open QuickShare app");
 

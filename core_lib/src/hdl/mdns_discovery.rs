@@ -8,6 +8,7 @@ use tokio::net::TcpStream;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
+use super::mdns::shut_down;
 use crate::DeviceType;
 use crate::utils::{is_not_self_ip, parse_mdns_endpoint_info};
 
@@ -41,6 +42,12 @@ impl MDnsDiscovery {
     }
 
     pub async fn run(self, ctk: CancellationToken) -> Result<(), anyhow::Error> {
+        let result = self.browse(ctk).await;
+        shut_down(&self.daemon).await;
+        result
+    }
+
+    async fn browse(&self, ctk: CancellationToken) -> Result<(), anyhow::Error> {
         info!("MDnsDiscovery: service starting");
 
         let service_type = "_FC9F5ED42C8A._tcp.local.";

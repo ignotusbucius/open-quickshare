@@ -1,8 +1,63 @@
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use rqs_lib::Visibility;
 use tauri::{AppHandle, Emitter, Runtime, Wry};
-use tauri_plugin_store::{Store, StoreExt};
+use tauri_plugin_store::{resolve_store_path, Store, StoreExt};
+
+type Settings = HashMap<String, serde_json::Value>;
+
+/// Where a copy of the settings goes; set by [`restore`].
+static BACKUP: OnceLock<PathBuf> = OnceLock::new();
+
+/// Brings the settings back if the last save was cut short: the plugin empties
+/// the file before writing it. To be called before anything reads them. Returns
+/// whether that was necessary.
+pub fn restore(app_handle: &AppHandle) -> bool {
+    let Ok(path) = resolve_store_path(app_handle, ".settings.json") else {
+        return false;
+    };
+    let backup = path.with_extension("json.bak");
+    let restored = restore_damaged(&path, &backup);
+    let _ = BACKUP.set(backup);
+    restored
+}
+
+fn restore_damaged(path: &Path, backup: &Path) -> bool {
+    let intact = |bytes: &[u8]| serde_json::from_slice::<Settings>(bytes).is_ok();
+    // No file at all is a first start, or the user's way to start over.
+    match std::fs::read(path) {
+        Ok(bytes) if !intact(&bytes) => {}
+        _ => return false,
+    }
+    match std::fs::read(backup) {
+        Ok(bytes) if intact(&bytes) => std::fs::write(path, bytes).is_ok(),
+        _ => false,
+    }
+}
+
+/// Called for each save, before the plugin touches the file.
+fn serialize_with_backup(
+    settings: &Settings,
+) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
+    let bytes = serde_json::to_vec_pretty(settings)?;
+    if let Some(backup) = BACKUP.get() {
+        if let Err(e) = replace_file(backup, &bytes) {
+            warn!("couldn't back up the settings: {e}");
+        }
+    }
+    Ok(bytes)
+}
+
+/// The file has either its old content or the new one at any time.
+fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let new = path.with_extension("new");
+    std::fs::create_dir_all(path.parent().unwrap_or(path))?;
+    std::fs::write(&new, bytes)?;
+    std::fs::rename(new, path)
+}
 
 fn _get_store(app_handle: &AppHandle) -> Arc<Store<Wry>> {
     app_handle
@@ -10,6 +65,7 @@ fn _get_store(app_handle: &AppHandle) -> Arc<Store<Wry>> {
         // Saves within `set`: a delayed save could start just as we exit, and
         // cut short it leaves the file empty.
         .auto_save(Duration::ZERO)
+        .serialize(serialize_with_backup)
         .build()
         .unwrap()
 }
@@ -187,6 +243,30 @@ mod tests {
         for bad in ["", "abc", "abcde", "ab-1", "é12"] {
             assert_eq!(parse_device_id(bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn only_damaged_settings_are_restored() {
+        let dir = std::env::temp_dir().join(format!("oqs-settings-{}", std::process::id()));
+        let path = dir.join(".settings.json");
+        let backup = dir.join(".settings.json.bak");
+        let (current, saved) = (r#"{"port":1}"#, r#"{"port":2}"#);
+        replace_file(&backup, saved.as_bytes()).unwrap();
+
+        assert!(!restore_damaged(&path, &backup));
+        assert!(!path.exists());
+        std::fs::write(&path, current).unwrap();
+        assert!(!restore_damaged(&path, &backup));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), current);
+        for damaged in ["", r#"{"port":"#] {
+            std::fs::write(&path, damaged).unwrap();
+            assert!(restore_damaged(&path, &backup), "{damaged:?}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
+        }
+        std::fs::write(&path, "").unwrap();
+        std::fs::write(&backup, "").unwrap();
+        assert!(!restore_damaged(&path, &backup));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

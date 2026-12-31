@@ -161,16 +161,23 @@ impl BleReach {
     }
 
     /// To be called before registering advertisements, for [`Self::registered`].
-    pub(crate) fn registering(&self) -> u64 {
+    pub(crate) fn registering(&self) -> Option<u64> {
         self.status.send_modify(|s| {
             s.registrations += 1;
             s.renew = false;
         });
-        self.status.borrow().generation
+        let generation = self.status.borrow().generation;
+        self.forced.borrow().then_some(generation)
+    }
+
+    /// Direct links are forced from now on, or no longer. What used up the
+    /// advertisements while they were not is unknown.
+    pub(crate) fn forced_changed(&self) {
+        self.status.send_modify(|s| s.registered = None);
     }
 
     /// Advertisements were registered; `both` names the adapter if none failed.
-    pub(crate) fn registered(&self, generation: u64, both: Option<String>) {
+    pub(crate) fn registered(&self, generation: Option<u64>, both: Option<String>) {
         self.status.send_modify(|s| {
             s.registered = generation;
             s.advertised = both;
@@ -183,13 +190,14 @@ impl BleReach {
     }
 
     /// Wait until the advertisements have to be registered again for senders to
-    /// see them: the adapter was off, or a connection that used them up is gone.
+    /// see them: the adapter was off, a connection that used them up is gone, or
+    /// we can't tell.
     pub(crate) async fn advertisement_outdated(&self) {
         let (mut forced, mut status) = (self.forced(), self.status());
         loop {
             let outdated = {
                 let s = status.borrow_and_update();
-                (s.registered != s.generation || s.renew)
+                (s.registered != Some(s.generation) || s.renew)
                     && s.lingering == 0
                     && s.powered != Some(false)
             };

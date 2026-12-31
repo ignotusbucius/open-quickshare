@@ -621,9 +621,17 @@ impl<A: BleAdapter> ReceiverAdvertiser<A> {
             let held_since = tokio::time::Instant::now();
             loop {
                 tokio::select! {
+                    biased;
                     _ = ctk.cancelled() => {
                         info!("{RX_INNER_NAME}: tracker cancelled, returning");
                         return Ok(());
+                    }
+                    // Before what it can set off below: taken in after that, it
+                    // would cost another registration.
+                    Ok(()) = forced.changed() => {
+                        reach.forced_changed();
+                        warn_of_lan(*forced.borrow());
+                        reach.find_connections(&self.adapter, &ctk).await;
                     }
                     _ = self.cycle.notified() => {
                         debug!("{RX_INNER_NAME}: advertisement consumed by a connection; cycling");
@@ -632,10 +640,6 @@ impl<A: BleAdapter> ReceiverAdvertiser<A> {
                     _ = reach.advertisement_outdated() => {
                         debug!("{RX_INNER_NAME}: the advertisement may be off the air; cycling");
                         break;
-                    }
-                    Ok(()) = forced.changed() => {
-                        warn_of_lan(*forced.borrow());
-                        reach.find_connections(&self.adapter, &ctk).await;
                     }
                     changed = visibility.changed() => {
                         if changed.is_err() {
@@ -1097,5 +1101,26 @@ mod tests {
         assert!(s.found());
         seconds(60).await;
         assert!(!s.found());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_advertisement_from_before_direct_links_were_forced_is_renewed() {
+        // A phone may have used it up, and nobody has watched.
+        let s = setup(false, |_| {}).await;
+        for registrations in [4, 6] {
+            s.forced.send_replace(true);
+            assert!(!s.found());
+            seconds(1).await;
+            assert!(!s.found());
+            seconds(1).await;
+            assert!(s.found());
+            seconds(60).await;
+            assert!(s.found());
+            assert_eq!(s.adapter.registrations(), registrations);
+
+            s.forced.send_replace(false);
+            seconds(60).await;
+            assert_eq!(s.adapter.registrations(), registrations);
+        }
     }
 }

@@ -50,8 +50,9 @@ pub struct BleStatus {
     pub lingering: usize,
     /// Counts what makes earlier registrations unreliable.
     pub generation: u64,
-    /// The generation of the latest registration.
-    pub registered: u64,
+    /// The generation of the latest registration, if we have kept an eye on what
+    /// can use it up ever since. We only do while direct links are forced.
+    pub registered: Option<u64>,
     /// How often we have begun to register advertisements.
     pub registrations: u64,
     /// Whether to register them again, though not in enough doubt to need mDNS.
@@ -66,7 +67,7 @@ impl BleStatus {
             && self.gatt == self.l2cap
             && self.advertised == self.l2cap
             && self.lingering == 0
-            && self.registered == self.generation
+            && self.registered == Some(self.generation)
     }
 }
 
@@ -317,6 +318,7 @@ mod tests {
             powered: Some(true),
             gatt: adapter.clone(),
             advertised: adapter,
+            registered: Some(0),
             ..Default::default()
         }
     }
@@ -335,7 +337,7 @@ mod tests {
             assert_eq!(is_withdrawn(visibility, forced, &complete()), withdrawn);
         }
 
-        let missing: [fn(&mut BleStatus); 13] = [
+        let missing: [fn(&mut BleStatus); 14] = [
             |s| *s = BleStatus::default(),
             |s| s.l2cap = None,
             |s| s.gatt = None,
@@ -346,6 +348,7 @@ mod tests {
             // A connection has used them up, or had until they were renewed.
             |s| s.lingering = 1,
             |s| s.generation = 1,
+            |s| s.registered = None,
             // Each on another adapter.
             |s| s.l2cap = Some("hci1".to_owned()),
             |s| s.gatt = Some("hci1".to_owned()),

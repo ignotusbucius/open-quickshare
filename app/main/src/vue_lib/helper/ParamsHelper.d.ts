@@ -17,6 +17,9 @@ export interface TauriVM {
     endpointsInfo: EndpointInfo[];
     toDelete: ToDelete[];
     outboundPayload: OutboundPayload | undefined;
+    /** Sends the phone dropped before it asked its user. */
+    handshakeDrops: Set<string>;
+    rates: Record<string, { t: number; bytes: number; speed: number }>;
     unlisten: Array<UnlistenFn>;
     version: string | null;
     autostart: boolean;

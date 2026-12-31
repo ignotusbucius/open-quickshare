@@ -214,7 +214,7 @@ import { OutboundPayload } from '@martichou/core_lib/bindings/OutboundPayload';
 import { Visibility } from '@martichou/core_lib/bindings/Visibility';
 
 import { t } from '../i18n';
-import { addHistory, entryFor, loadHistory } from '../vue_lib/history';
+import { loadHistory } from '../vue_lib/history';
 import { ToastNotification, ToDelete, stateToDisplay, autostartKey, numberToVisibility, DisplayedItem, useToastStore, opt, ToastType, utils } from '../vue_lib';
 
 import SettingsModal from '../composables/SettingsModal.vue';
@@ -336,57 +336,13 @@ export default {
 			this.unlisten.push(
 				await listen('rs2js_channelmessage', async (event) => {
 					const cm = event.payload as ChannelMessage;
-					// The transfer now has a real state; the endpoint's
-					// "Connecting…" placeholder is done.
-					if (this.connectingId === cm.id) this.connectingId = null;
-					const idx = this.requests.findIndex((el) => el.id === cm.id);
-
-					if (cm.state === "Disconnected") {
-						// A drop before SendingFiles on an outbound BLE transfer is the
-						// phone abandoning the handshake — typically because its
-						// unassociated Wi-Fi radio is scanning and starving Bluetooth
-						// (it never even shows a consent prompt). Tag it so the card
-						// can explain instead of shrugging "unexpected". A non-BLE id
-						// is a network endpoint; its failures are reachability, not
-						// handshake, so it gets no such tag.
-						const prevState = idx !== -1 ? this.requests.at(idx)?.state : undefined;
-						if (cm.rtype === 'Outbound' && cm.id.startsWith('ble://')
-							&& prevState !== 'SendingFiles' && prevState !== 'Finished') {
-							this.handshakeDrops.add(cm.id);
-						}
-						// A Wi-Fi endpoint that failed to connect is a stale mDNS
-						// card (the device left the network) — remove it so it can't
-						// be clicked again; the live BLE card stays.
-						const eidx = this.endpointsInfo.findIndex((e) => e.id === cm.id && !e.ble_addr);
-						if (eidx !== -1) this.endpointsInfo.splice(eidx, 1);
-						this.toDelete.push({
-							id: cm.id,
-							triggered: new Date().getTime()
-						});
-					} else {
-						this.handshakeDrops.delete(cm.id);
-					}
-
-					// Transfer-speed bookkeeping (EMA) for the progress card.
-					const ack = cm.meta?.ack_bytes as number | undefined;
-					if (ack !== undefined && ['SendingFiles', 'ReceivingFiles'].includes(cm.state ?? '')) {
-						const now = Date.now();
-						const r = this.rates[cm.id];
-						if (!r) {
-							this.rates[cm.id] = { t: now, bytes: ack, speed: 0 };
-						} else if (now - r.t >= 250 && ack >= r.bytes) {
-							const inst = (ack - r.bytes) / ((now - r.t) / 1000);
-							this.rates[cm.id] = { t: now, bytes: ack, speed: r.speed > 0 ? r.speed * 0.7 + inst * 0.3 : inst };
-						}
-					} else if (['Finished', 'Cancelled', 'Rejected'].includes(cm.state ?? '')) {
-						delete this.rates[cm.id];
-					}
+					// First, before anything that waits.
+					utils.storeMessage(this.vm, cm);
 
 					// Auto-accept transfers from trusted devices.
 					if (cm.state === 'WaitingForUserConsent') {
 						const from = cm.meta?.source?.name;
-						if (from && (await utils.getTrusted(this.vm)).includes(from)) {
-							utils.sendCmd(this.vm, cm.id, 'AcceptTransfer');
+						if (from && await utils.acceptIfTrusted(this.vm, cm.id, from)) {
 							this.toastStore.addToast(t('auto_accepted', { name: from }), ToastType.Info);
 						}
 					}
@@ -408,31 +364,6 @@ export default {
 					}
 
 					// TODO - Automatically open || copy to clipboard + toast
-
-					if (idx !== -1) {
-						const prev = this.requests.at(idx);
-						const merged = {
-							...cm,
-							state: cm.state ?? prev!.state,
-							meta: cm.meta ?? prev!.meta,
-						};
-						// Update the existing message at index 'idx'
-						this.requests.splice(idx, 1, merged);
-						// Remember it once, when it reaches its final state.
-						const ended = ['Finished', 'Cancelled', 'Rejected', 'Disconnected'];
-						if (this.keepHistory && cm.state && !ended.includes(prev!.state ?? '')) {
-							const device = merged.meta?.source?.name
-								?? this.endpointsInfo.find((e) => e.id === cm.id)?.name
-								?? 'Unknown';
-							const entry = entryFor(merged, device);
-							if (entry) addHistory(entry).catch((e) => console.error('history: could not save', e));
-						}
-					} else {
-						// Push the new message if not found
-						this.requests.push(cm);
-					}
-
-					return;
 				})
 			);
 

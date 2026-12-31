@@ -1,12 +1,12 @@
 import { Visibility } from '@martichou/core_lib/bindings/Visibility';
 import { TauriVM } from './helper/ParamsHelper';
-import { autostartKey, deviceNameKey, trustedKey, DisplayedItem, downloadPathKey, numberToVisibility, realcloseKey, startminimizedKey, filemanagerMenuKey, stateToDisplay, visibilityKey, visibilityToNumber } from './types';
+import { autostartKey, deviceNameKey, finalStates, trustedKey, DisplayedItem, downloadPathKey, numberToVisibility, realcloseKey, startminimizedKey, filemanagerMenuKey, stateToDisplay, visibilityKey, visibilityToNumber } from './types';
 import { SendInfo } from '@martichou/core_lib/bindings/SendInfo';
 import { ChannelMessage } from '@martichou/core_lib/bindings/ChannelMessage';
 import { ChannelAction } from '@martichou/core_lib';
 import { gt } from 'semver';
 import { setLanguage as applyLanguage } from '../i18n';
-import { historyEnabledKey, clearHistory } from './history';
+import { addHistory, clearHistory, entryFor, historyEnabledKey } from './history';
 
 function _displayedItems(vm: TauriVM): Array<DisplayedItem> {
 	const ndisplayed = new Array<DisplayedItem>();
@@ -206,6 +206,88 @@ async function sendInfo(vm: TauriVM, eid: string) {
 	await vm.invoke('send_payload', { message: msg });
 }
 
+/** Take an event of a transfer into the list. Never waits for anything: a
+ *  later event of the same transfer would overtake this one. */
+function storeMessage(vm: TauriVM, cm: ChannelMessage) {
+	// The transfer now has a real state; the endpoint's
+	// "Connecting…" placeholder is done.
+	if (vm.connectingId === cm.id) vm.connectingId = null;
+	const idx = vm.requests.findIndex((el) => el.id === cm.id);
+
+	if (cm.state === "Disconnected") {
+		// A drop before SendingFiles on an outbound BLE transfer is the
+		// phone abandoning the handshake — typically because its
+		// unassociated Wi-Fi radio is scanning and starving Bluetooth
+		// (it never even shows a consent prompt). Tag it so the card
+		// can explain instead of shrugging "unexpected". A non-BLE id
+		// is a network endpoint; its failures are reachability, not
+		// handshake, so it gets no such tag.
+		const prevState = idx !== -1 ? vm.requests.at(idx)?.state : undefined;
+		if (cm.rtype === 'Outbound' && cm.id.startsWith('ble://')
+			&& prevState !== 'SendingFiles' && prevState !== 'Finished') {
+			vm.handshakeDrops.add(cm.id);
+		}
+		// A Wi-Fi endpoint that failed to connect is a stale mDNS
+		// card (the device left the network) — remove it so it can't
+		// be clicked again; the live BLE card stays.
+		const eidx = vm.endpointsInfo.findIndex((e) => e.id === cm.id && !e.ble_addr);
+		if (eidx !== -1) vm.endpointsInfo.splice(eidx, 1);
+		vm.toDelete.push({
+			id: cm.id,
+			triggered: new Date().getTime()
+		});
+	} else {
+		vm.handshakeDrops.delete(cm.id);
+	}
+
+	// Transfer-speed bookkeeping (EMA) for the progress card.
+	const ack = cm.meta?.ack_bytes as number | undefined;
+	if (ack !== undefined && ['SendingFiles', 'ReceivingFiles'].includes(cm.state ?? '')) {
+		const now = Date.now();
+		const r = vm.rates[cm.id];
+		if (!r) {
+			vm.rates[cm.id] = { t: now, bytes: ack, speed: 0 };
+		} else if (now - r.t >= 250 && ack >= r.bytes) {
+			const inst = (ack - r.bytes) / ((now - r.t) / 1000);
+			vm.rates[cm.id] = { t: now, bytes: ack, speed: r.speed > 0 ? r.speed * 0.7 + inst * 0.3 : inst };
+		}
+	} else if (['Finished', 'Cancelled', 'Rejected'].includes(cm.state ?? '')) {
+		delete vm.rates[cm.id];
+	}
+
+	if (idx !== -1) {
+		const prev = vm.requests.at(idx);
+		const merged = {
+			...cm,
+			state: cm.state ?? prev!.state,
+			meta: cm.meta ?? prev!.meta,
+		};
+		// Update the existing message at index 'idx'
+		vm.requests.splice(idx, 1, merged);
+		// Remember it once, when it reaches its final state.
+		if (vm.keepHistory && cm.state && !finalStates.includes(prev!.state ?? 'Initial')) {
+			const device = merged.meta?.source?.name
+				?? vm.endpointsInfo.find((e) => e.id === cm.id)?.name
+				?? 'Unknown';
+			const entry = entryFor(merged, device);
+			if (entry) addHistory(entry).catch((e) => console.error('history: could not save', e));
+		}
+	} else {
+		// Push the new message if not found
+		vm.requests.push(cm);
+	}
+}
+
+/** Accept a transfer from a trusted device. Returns whether it did. */
+async function acceptIfTrusted(vm: TauriVM, id: string, from: string): Promise<boolean> {
+	const trusted = (await getTrusted(vm)).includes(from);
+	// It may have ended while the list was read.
+	const state = vm.requests.find((el) => el.id === id)?.state;
+	if (!trusted || state !== 'WaitingForUserConsent') return false;
+	await sendCmd(vm, id, 'AcceptTransfer');
+	return true;
+}
+
 // Devices whose incoming transfers are accepted without asking. Stored as a
 // plain list of device names — the only stable identity Quick Share exposes.
 async function getTrusted(vm: TauriVM): Promise<string[]> {
@@ -373,6 +455,8 @@ export const utils = {
 	clearSending,
 	removeRequest,
 	sendInfo,
+	storeMessage,
+	acceptIfTrusted,
 	sendCmd,
 	blured,
 	getProgress,

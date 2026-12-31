@@ -123,5 +123,18 @@ fn stopping_restores_the_previous_wifi() {
         pause(600).await;
         assert!(left_behind());
     });
+
+    // Without a running runtime: dropped outside of it, or just before it
+    // stops being driven.
+    let joined = runtime.block_on(join_wifi("DIRECT-phone", "password"));
+    take_log();
+    drop(joined.unwrap());
+    assert!(!left_behind());
+    assert!(take_log().ends_with("restored\n"));
+
+    runtime.block_on(async { drop(join_wifi("DIRECT-phone", "password").await.unwrap()) });
+    std::thread::sleep(Duration::from_millis(1000));
+    assert!(!left_behind());
+    assert!(take_log().ends_with("restored\n"));
     std::fs::remove_dir_all(dir).unwrap();
 }

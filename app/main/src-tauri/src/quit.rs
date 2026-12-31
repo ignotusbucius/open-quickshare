@@ -27,7 +27,12 @@ fn start_deadline() {
     STARTED.call_once(|| {
         std::thread::spawn(|| {
             std::thread::sleep(STOP_TIMEOUT);
-            warn!("the service didn't stop within {STOP_TIMEOUT:?}, quitting anyway");
+            // Logging blocks while nobody reads our stdout: give it a moment,
+            // no more.
+            std::thread::spawn(|| {
+                warn!("the service didn't stop within {STOP_TIMEOUT:?}, quitting anyway");
+            });
+            std::thread::sleep(Duration::from_millis(100));
             std::process::exit(0);
         });
     });
@@ -67,9 +72,10 @@ fn watch_signals(quit: CancellationToken) -> std::io::Result<()> {
                 _ = int.recv() => "SIGINT",
             }
         });
-        info!("{name} received, quitting");
+        // Before logging, which may block.
         start_deadline();
         quit.cancel();
+        info!("{name} received, quitting");
     });
     Ok(())
 }

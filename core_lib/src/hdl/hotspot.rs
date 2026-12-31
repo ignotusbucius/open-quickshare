@@ -58,8 +58,9 @@ impl Change {
         let delete = ["connection", "delete", self.con_name];
         // A setup command may be under way. Deleting the profile makes it give
         // up, but if it hadn't created the profile yet that achieved nothing:
-        // repeat until a deletion came after its end.
-        loop {
+        // repeat until a deletion came after its end. Not forever, as the
+        // command's task may belong to a runtime nobody drives any more.
+        for _ in 0..50 {
             let idle = tokio::time::timeout(Duration::from_millis(200), self.setup.lock()).await;
             if let Err(e) = nmcli(&delete).await {
                 debug!("Network: {e}");
@@ -79,7 +80,8 @@ impl Change {
     }
 }
 
-/// A temporary network; dropping it undoes the change in the background.
+/// A temporary network; dropping it undoes the change, in the background if
+/// done on a runtime.
 struct NetworkChange(Arc<Change>);
 
 impl NetworkChange {
@@ -121,8 +123,20 @@ impl NetworkChange {
 impl Drop for NetworkChange {
     fn drop(&mut self) {
         self.0.ended.store(true, Ordering::SeqCst);
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(self.0.clone().undo());
+        // Not on the current runtime: it may stop being driven right after.
+        let change = self.0.clone();
+        let undoing =
+            std::thread::spawn(move || {
+                match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(runtime) => runtime.block_on(change.undo()),
+                    Err(e) => warn!("Network: couldn't undo '{}': {e}", change.con_name),
+                }
+            });
+        if tokio::runtime::Handle::try_current().is_err() {
+            let _ = undoing.join();
         }
     }
 }

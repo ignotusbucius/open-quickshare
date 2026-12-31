@@ -106,7 +106,11 @@ pub fn quit_app(app_handle: &AppHandle) {
 
 /// Starts the service, or exits if asked to quit meanwhile: it is on the air
 /// before `run()` is done with Bluetooth, which can take a while.
-pub async fn start_service(mut rqs: RQS, quit: &CancellationToken) -> (RQS, ServiceChannels) {
+pub async fn start_service(
+    app_handle: &AppHandle,
+    mut rqs: RQS,
+    quit: &CancellationToken,
+) -> (RQS, ServiceChannels) {
     let quitting = quit.clone();
     // Off the worker threads: connecting to D-Bus can block.
     let started = tauri::async_runtime::spawn_blocking(move || {
@@ -123,6 +127,7 @@ pub async fn start_service(mut rqs: RQS, quit: &CancellationToken) -> (RQS, Serv
         (rqs, Some(channels)) => (rqs, channels),
         (mut rqs, None) => {
             rqs.stop().await;
+            crate::store::flush(app_handle);
             std::process::exit(0);
         }
     }

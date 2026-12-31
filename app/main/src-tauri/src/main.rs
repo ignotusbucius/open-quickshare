@@ -235,7 +235,7 @@ async fn run() -> Result<(), anyhow::Error> {
                     rqs.set_bind(&bind);
                     rqs.set_endpoint_id(device_id);
                     let (rqs, (sender_file, ble_receiver)) =
-                        quit::start_service(rqs, &quit_signal).await;
+                        quit::start_service(&app_handle, rqs, &quit_signal).await;
 
                     // Define state for tauri app
                     app_handle.manage(AppState {

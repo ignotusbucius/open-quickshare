@@ -12,6 +12,14 @@ fn _get_store(app_handle: &AppHandle) -> Arc<Store<Wry>> {
         .unwrap()
 }
 
+/// Finishes saving what was set, which otherwise happens some time later. To be
+/// called before exiting other than through Tauri, which does it by itself.
+pub fn flush(app_handle: &AppHandle) {
+    if let Err(e) = _get_store(app_handle).save() {
+        warn!("couldn't save the settings: {e}");
+    }
+}
+
 pub fn init_default(app_handle: &AppHandle) {
     let store = _get_store(app_handle);
 

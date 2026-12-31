@@ -202,4 +202,11 @@ mod tests {
             }
         ));
     }
+
+    #[test]
+    fn a_send_without_the_newer_fields_forces_nothing() {
+        let send = r#"{"id":"a","name":"b","addr":"c","ob":{"Files":[]}}"#;
+        let send: rqs_lib::SendInfo = serde_json::from_str(send).unwrap();
+        assert!(!send.force_direct && !send.endpoint_required);
+    }
 }

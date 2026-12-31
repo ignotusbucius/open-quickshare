@@ -12,6 +12,8 @@
 //   STEP=1                     prompt on stdin before each file (batch mode)
 //   TARGET_NAME=<substring>    pick the phone by name (case-insensitive)
 //   PREFER=wifi|ble            when both mDNS and BLE endpoints show up
+//   PACKET_FORCE_DIRECT=on     files over 1 MB over a direct link, as with
+//                              "Always use Wi-Fi Direct" in the app
 //   RQS_DEVICE_NAME=<name>     how the phone sees this PC (default: OQS Interop TX)
 //
 // stdout carries the interaction/protocol lines (READY/RESULT/pin), flushed
@@ -76,6 +78,8 @@ async fn main() -> Result<(), anyhow::Error> {
         .unwrap_or_default()
         .to_lowercase();
     let prefer = std::env::var("PREFER").unwrap_or_default();
+    let force_direct =
+        std::env::var("PACKET_FORCE_DIRECT").is_ok_and(|v| v.eq_ignore_ascii_case("on"));
 
     // The real service — same constructor call the app makes in main.rs.
     let mut rqs = RQS::new(
@@ -173,6 +177,8 @@ async fn main() -> Result<(), anyhow::Error> {
             ob: OutboundPayload::Files(vec![f.clone()]),
             ble: is_ble,
             endpoint_id: ei.endpoint_id.clone(),
+            force_direct,
+            endpoint_required: false,
         };
         let sid = si.id.clone();
         info!("sending through the app engine: {:?}", si);

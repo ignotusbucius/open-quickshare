@@ -8,7 +8,7 @@ use tokio_util::sync::CancellationToken;
 use crate::channel::{self, ChannelMessage, MessageClient, TransferKind};
 use crate::errors::AppError;
 #[cfg(all(feature = "experimental", target_os = "linux"))]
-use crate::hdl::{BleTarget, MigratableStream, Radio};
+use crate::hdl::{BleTarget, MigratableStream, Radio, Wanted, receiving_from};
 use crate::hdl::{
     InboundRequest, OutboundPayload, OutboundRequest, TransferState, is_not_an_error,
 };
@@ -28,14 +28,38 @@ const SMALL_SEND_BYTES: u64 = 1024 * 1024;
 #[cfg(all(feature = "experimental", target_os = "linux"))]
 const BLE_HANDSHAKE_LIMIT: Duration = Duration::from_secs(30);
 
+/// How long one scan for a receiver may take.
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+const SCAN_LIMIT: Duration = Duration::from_secs(20);
+/// The same for a device that can also be reached over the LAN.
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+const NEARBY_SCAN_LIMIT: Duration = Duration::from_secs(8);
+/// How long finding and dialling such a device may take altogether. A scan can
+/// return an outdated address, and dialling that alone can take 30 s.
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+const NEARBY_DIAL_LIMIT: Duration = Duration::from_secs(25);
+
+/// How hard to try to reach a device over Bluetooth.
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Effort {
+    /// There is no other way.
+    Patient,
+    /// Only if it is around; the LAN is the other way.
+    IfNearby,
+}
+
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+type Dialled = (MigratableStream, RemoteDeviceInfo);
+
 /// The Bluetooth side of finding and dialling a receiver.
 #[cfg(all(feature = "experimental", target_os = "linux"))]
 trait Dialler {
     /// What to dial to reach the device, best first.
     async fn scan(
         &self,
-        name: &str,
-        endpoint_id: Option<[u8; 4]>,
+        limit: Duration,
+        wanted: Wanted<'_>,
     ) -> Result<Vec<BleTarget>, anyhow::Error>;
     async fn dial(&self, target: &BleTarget) -> Result<MigratableStream, anyhow::Error>;
 }
@@ -44,10 +68,10 @@ trait Dialler {
 impl Dialler for bluer::Adapter {
     async fn scan(
         &self,
-        name: &str,
-        endpoint_id: Option<[u8; 4]>,
+        limit: Duration,
+        wanted: Wanted<'_>,
     ) -> Result<Vec<BleTarget>, anyhow::Error> {
-        crate::hdl::scan_for(self, Duration::from_secs(20), name, endpoint_id).await
+        crate::hdl::scan(self, limit, wanted).await
     }
 
     async fn dial(&self, target: &BleTarget) -> Result<MigratableStream, anyhow::Error> {
@@ -71,6 +95,38 @@ pub struct SendInfo {
     /// BLE, preferred to other devices with the same `name`.
     #[serde(default)]
     pub endpoint_id: Option<String>,
+    /// Send files over 1 MB over a direct link, even on a shared network. That
+    /// has to start over BLE, and only with the device of that `endpoint_id`. A
+    /// device that isn't found there is sent to over the network if `ble` isn't
+    /// set. Ignored on non-Linux / non-experimental builds.
+    #[serde(default)]
+    pub force_direct: bool,
+    /// Over BLE, never send to a device with another `endpoint_id`, whatever the
+    /// size. For the retry of a send with `force_direct`.
+    #[serde(default)]
+    pub endpoint_required: bool,
+}
+
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+impl SendInfo {
+    fn payload_bytes(&self) -> u64 {
+        let OutboundPayload::Files(files) = &self.ob;
+        files
+            .iter()
+            .filter_map(|f| std::fs::metadata(f).ok().map(|m| m.len()))
+            .sum()
+    }
+
+    /// Whether this has to go over a direct link.
+    fn is_forced(&self) -> bool {
+        self.force_direct && self.payload_bytes() > SMALL_SEND_BYTES
+    }
+
+    fn endpoint(&self) -> Option<[u8; 4]> {
+        let mut id = [0u8; 4];
+        hex::decode_to_slice(self.endpoint_id.as_ref()?, &mut id).ok()?;
+        Some(id)
+    }
 }
 
 pub struct TcpServer {
@@ -186,10 +242,64 @@ impl TcpServer {
     /// To be called inside a separate task if we want to handle concurrency
     pub async fn connect(&self, ctk: CancellationToken, si: SendInfo) -> Result<(), anyhow::Error> {
         #[cfg(all(feature = "experimental", target_os = "linux"))]
+        {
+            let adapter = async {
+                let session = bluer::Session::new().await?;
+                let adapter = session.default_adapter().await?;
+                adapter.set_powered(true).await?;
+                Ok(adapter)
+            };
+            self.connect_with(adapter, ctk, si).await
+        }
+        #[cfg(not(all(feature = "experimental", target_os = "linux")))]
+        self.connect_tcp(ctk, si).await
+    }
+
+    /// Pick the way to the device. `ble` is only opened if it is needed.
+    ///
+    /// Whole transfers are boxed: side by side in one future, they would take up
+    /// a good part of a thread's stack.
+    #[cfg(all(feature = "experimental", target_os = "linux"))]
+    async fn connect_with<D: Dialler>(
+        &self,
+        ble: impl Future<Output = Result<D, anyhow::Error>>,
+        ctk: CancellationToken,
+        si: SendInfo,
+    ) -> Result<(), anyhow::Error> {
         if si.ble {
-            return self.connect_ble(ctk, si).await;
+            return Box::pin(self.connect_ble(ble, ctk, si)).await;
+        }
+        if !si.is_forced() {
+            return Box::pin(self.connect_tcp(ctk, si)).await;
         }
 
+        // A direct link has to start over Bluetooth: a session that starts on
+        // the LAN can't leave it.
+        let _disc_suppressor = crate::hdl::BleDiscoverySuppressor::new();
+        let _suppressor = crate::hdl::BleScanSuppressor::new();
+        match ctk
+            .run_until_cancelled(Self::dial_if_nearby(ble, &si))
+            .await
+        {
+            None => {
+                info!("{INNER_NAME}: tracker cancelled, no longer dialling");
+                Ok(())
+            }
+            Some(Ok((stream, rdi))) => {
+                Box::pin(self.send_over_ble(ctk, si, stream, rdi)).await;
+                Ok(())
+            }
+            Some(Err(e)) => {
+                warn!(
+                    "{INNER_NAME}: no direct link to {:?}, sending over the LAN: {e:#}",
+                    si.name
+                );
+                Box::pin(self.connect_tcp(ctk, si)).await
+            }
+        }
+    }
+
+    async fn connect_tcp(&self, ctk: CancellationToken, si: SendInfo) -> Result<(), anyhow::Error> {
         // Pause BLE recipient scanning while transferring over Wi-Fi so combo
         // Wi-Fi+BT adapters (e.g. Intel BE200/AX210) don't suffer BT/Wi-Fi
         // coexistence TX stalls every scan cycle.
@@ -247,7 +357,12 @@ impl TcpServer {
     /// it by name (its LE address and PSM rotate), dials the fresh target, then
     /// drives the same outbound handshake over the L2CAP-backed stream.
     #[cfg(all(feature = "experimental", target_os = "linux"))]
-    async fn connect_ble(&self, ctk: CancellationToken, si: SendInfo) -> Result<(), anyhow::Error> {
+    async fn connect_ble<D: Dialler>(
+        &self,
+        ble: impl Future<Output = Result<D, anyhow::Error>>,
+        ctk: CancellationToken,
+        si: SendInfo,
+    ) -> Result<(), anyhow::Error> {
         debug!("{INNER_NAME}: BLE send to {:?}", si.name);
 
         // Airtime for the scan/connect/transfer; stops both the receiver
@@ -255,13 +370,7 @@ impl TcpServer {
         let _disc_suppressor = crate::hdl::BleDiscoverySuppressor::new();
         let _suppressor = crate::hdl::BleScanSuppressor::new();
 
-        let adapter = async {
-            let session = bluer::Session::new().await?;
-            let adapter = session.default_adapter().await?;
-            adapter.set_powered(true).await?;
-            Ok(adapter)
-        };
-        self.send_to_nearby(adapter, ctk, si).await
+        self.send_to_nearby(ble, ctk, si).await
     }
 
     /// Reach the picked device, which can take minutes, and send to it.
@@ -282,18 +391,47 @@ impl TcpServer {
         Ok(())
     }
 
+    /// Reach the device of a Bluetooth card.
     #[cfg(all(feature = "experimental", target_os = "linux"))]
-    async fn dial_patiently(
+    async fn dial_patiently(ble: &impl Dialler, si: &SendInfo) -> Result<Dialled, anyhow::Error> {
+        let wanted = if si.endpoint_required || si.is_forced() {
+            let id = si.endpoint().ok_or_else(|| {
+                anyhow::anyhow!("no way to tell {} from others of that name", si.name)
+            })?;
+            Wanted::Endpoint(id)
+        } else {
+            Wanted::Device(&si.name, si.endpoint())
+        };
+        Self::dial(ble, si, wanted, Effort::Patient).await
+    }
+
+    /// Reach the device of a network card, unless the LAN is the better way.
+    #[cfg(all(feature = "experimental", target_os = "linux"))]
+    async fn dial_if_nearby<D: Dialler>(
+        ble: impl Future<Output = Result<D, anyhow::Error>>,
+        si: &SendInfo,
+    ) -> Result<Dialled, anyhow::Error> {
+        let Some(id) = si.endpoint() else {
+            anyhow::bail!("another device could have the same name");
+        };
+        let dialled =
+            async { Self::dial(&ble.await?, si, Wanted::Endpoint(id), Effort::IfNearby).await };
+        tokio::time::timeout(NEARBY_DIAL_LIMIT, dialled)
+            .await
+            .map_err(|_| anyhow::anyhow!("not reached within {NEARBY_DIAL_LIMIT:?}"))?
+    }
+
+    #[cfg(all(feature = "experimental", target_os = "linux"))]
+    async fn dial(
         ble: &impl Dialler,
         si: &SendInfo,
-    ) -> Result<(MigratableStream, RemoteDeviceInfo), anyhow::Error> {
-        let mut endpoint_id = [0u8; 4];
-        let endpoint_id = si
-            .endpoint_id
-            .as_ref()
-            .filter(|id| hex::decode_to_slice(id, &mut endpoint_id).is_ok())
-            .map(|_| endpoint_id);
-
+        wanted: Wanted<'_>,
+        effort: Effort,
+    ) -> Result<Dialled, anyhow::Error> {
+        let scan_limit = match effort {
+            Effort::Patient => SCAN_LIMIT,
+            Effort::IfNearby => NEARBY_SCAN_LIMIT,
+        };
         // The phone rotates its LE address (and PSM) every few minutes, and a
         // scan can still surface the pre-rotation address from BlueZ's cache.
         // A failed dial goes on to the next candidate, then retries with a
@@ -309,7 +447,7 @@ impl TcpServer {
                 // already in progress".
                 tokio::time::sleep(Duration::from_secs(3)).await;
             }
-            let targets = match ble.scan(&si.name, endpoint_id).await {
+            let targets = match ble.scan(scan_limit, wanted).await {
                 Ok(t) => t,
                 Err(e) => {
                     warn!("{INNER_NAME}: scan round {round} failed ({e}); retrying");
@@ -322,10 +460,20 @@ impl TcpServer {
                     "{} is no longer advertising over BLE",
                     si.name
                 ));
+                if effort == Effort::IfNearby {
+                    break;
+                }
             }
             for target in targets {
+                if effort == Effort::IfNearby && receiving_from(target.addr) {
+                    anyhow::bail!("{} is sending to us over BLE", si.name);
+                }
                 match ble.dial(&target).await {
-                    Ok(stream) => return Ok((stream, target.rdi)),
+                    Ok(stream) => {
+                        // An advertisement picked by its id alone can lack the name.
+                        let name = si.name.clone();
+                        return Ok((stream, RemoteDeviceInfo { name, ..target.rdi }));
+                    }
                     Err(e) => {
                         warn!(
                             "{INNER_NAME}: dial {} failed on round {round}: {e}",
@@ -351,17 +499,14 @@ impl TcpServer {
         // A payload that fits comfortably over BLE never needs a Wi-Fi
         // upgrade: a few bytes of pasted text shouldn't cost a multi-second
         // Wi-Fi Direct join that also drops this machine off its own network.
-        let OutboundPayload::Files(files) = &si.ob;
-        let total_bytes: u64 = files
-            .iter()
-            .filter_map(|f| std::fs::metadata(f).ok().map(|m| m.len()))
-            .sum();
+        let total_bytes = si.payload_bytes();
 
         // The UI knows this transfer by `si.id` (the `ble://<name>` endpoint
         // id) -- a Disconnected report under any other id renders as a
         // detached "Unknown" card.
         let report_id = si.id.clone();
         let is_rfcomm = matches!(stream, crate::hdl::MigratableStream::Rfcomm(_));
+        let force_direct = si.force_direct && total_bytes > SMALL_SEND_BYTES;
         let mut or = OutboundRequest::new(
             self.endpoint_id,
             stream,
@@ -388,6 +533,8 @@ impl TcpServer {
             // payload leaves BLE for Wi-Fi speed.
             or.set_mediums(vec![5, 8, 3, 10]);
         }
+        // Takes WIFI_LAN out again.
+        or.set_force_direct(force_direct);
 
         self.drive_outbound(ctk, or, report_id, Some(BLE_HANDSHAKE_LIMIT))
             .await;
@@ -502,7 +649,38 @@ mod tests {
             ob: OutboundPayload::Files(vec![file.path()]),
             ble: true,
             endpoint_id: Some(hex::encode(b"PHNE")),
+            force_direct: false,
+            endpoint_required: false,
         }
+    }
+
+    /// A large file for the network card of the phone, with direct links forced.
+    /// Its address is `lan`.
+    fn forced(file: &TestFile, lan: &tokio::net::TcpListener) -> SendInfo {
+        SendInfo {
+            addr: lan.local_addr().unwrap().to_string(),
+            ble: false,
+            force_direct: true,
+            ..info(file)
+        }
+    }
+
+    async fn lan() -> tokio::net::TcpListener {
+        tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap()
+    }
+
+    /// Whether somebody connects to `lan` during the next minutes.
+    async fn is_dialled(lan: &tokio::net::TcpListener) -> bool {
+        timeout(Duration::from_secs(300), lan.accept())
+            .await
+            .is_ok()
+    }
+
+    /// The mediums that a send lists over this link, its first word there.
+    async fn mediums(far: tokio::io::DuplexStream) -> Vec<i32> {
+        let mut peer = Peer::new(far);
+        let request = read_plain(&mut peer.socket).await.v1.unwrap();
+        request.connection_request.unwrap().mediums
     }
 
     fn device() -> RemoteDeviceInfo {
@@ -523,6 +701,7 @@ mod tests {
     struct FakeBle {
         in_reach: Vec<BleTarget>,
         scan: Duration,
+        dial: Duration,
         dialled: Mutex<Vec<u8>>,
         line: Mutex<Option<MigratableStream>>,
     }
@@ -541,6 +720,7 @@ mod tests {
             let ble = Self {
                 in_reach: in_reach.iter().map(target).collect(),
                 scan: Duration::from_secs(1),
+                dial: Duration::from_secs(5),
                 dialled: Mutex::default(),
                 line: Mutex::new(Some(MigratableStream::Ble(ours))),
             };
@@ -551,16 +731,18 @@ mod tests {
     impl Dialler for &FakeBle {
         async fn scan(
             &self,
-            name: &str,
-            endpoint_id: Option<[u8; 4]>,
+            limit: Duration,
+            wanted: Wanted<'_>,
         ) -> Result<Vec<BleTarget>, anyhow::Error> {
-            assert_eq!((name, endpoint_id), ("phone", Some(*b"PHNE")));
-            sleep(self.scan).await;
-            Ok(self.in_reach.clone())
+            let mut found = self.in_reach.clone();
+            found.retain(|t| wanted.matches(t));
+            // One that finds nothing takes all the time it has.
+            sleep(if found.is_empty() { limit } else { self.scan }).await;
+            Ok(found)
         }
 
         async fn dial(&self, target: &BleTarget) -> Result<MigratableStream, anyhow::Error> {
-            sleep(Duration::from_secs(5)).await;
+            sleep(self.dial).await;
             let addr = target.addr.0[0];
             self.dialled.lock().unwrap().push(addr);
             if addr < 10 {
@@ -735,5 +917,207 @@ mod tests {
             radio.back_on_network().await;
         }
         assert!(finals(&mut ui).is_empty());
+    }
+
+    /// Fails the test if a send that has no use for Bluetooth opens it.
+    async fn no_bluetooth() -> Result<&'static FakeBle, anyhow::Error> {
+        panic!("Bluetooth is not needed here")
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_forced_send_from_a_network_card_goes_over_bluetooth() {
+        let (server, mut ui) = server().await;
+        let (file, lan) = (TestFile::new(LARGE), lan().await);
+        let (ble, far) = FakeBle::new(&[1, 11]);
+        let start = Instant::now();
+        let send = server.connect_with(
+            async { Ok(&ble) },
+            CancellationToken::new(),
+            forced(&file, &lan),
+        );
+        // The phone never answers over that link.
+        let receive = async {
+            assert_eq!(mediums(far).await, [8, 3, 10]);
+        };
+        let (sent, ()) = patiently(async { tokio::join!(send, receive) }).await;
+        assert!(sent.is_ok());
+        assert_eq!(*ble.dialled.lock().unwrap(), [1, 11]);
+        assert!(start.elapsed() < Duration::from_secs(60));
+        assert!(!is_dialled(&lan).await, "a payload must not be sent twice");
+
+        // The network card has not proved wrong.
+        let msg = ui.recv().await.unwrap();
+        let msg = msg.msg.as_client().unwrap();
+        assert_eq!(msg.state, Some(TransferState::Disconnected));
+        assert!(msg.over_bluetooth);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_forced_send_uses_the_lan_if_the_device_is_not_around() {
+        let (server, mut ui) = server().await;
+        let (file, lan) = (TestFile::new(LARGE), lan().await);
+        let other = |ble: &mut FakeBle| ble.in_reach[0].endpoint_id = *b"OTHR";
+        let slow = |ble: &mut FakeBle| ble.dial = Duration::from_secs(60);
+        let absent = |ble: &mut FakeBle| ble.in_reach.clear();
+        let nothing = |_: &mut FakeBle| {};
+        let cases: [(u8, fn(&mut FakeBle), bool, u64); 6] = [
+            (11, absent, false, 8),
+            // The same name, but not the device that was picked.
+            (11, other, false, 8),
+            (11, slow, false, 25),
+            // Every dial fails: 1 s to find it and 5 s to dial, 3 s in between.
+            (1, nothing, false, 24),
+            // It is sending to us, and dialling could break that link.
+            (0x77, nothing, true, 1),
+            // No Bluetooth at all.
+            (0, nothing, false, 0),
+        ];
+        for (addr, prepare, receiving, after) in cases {
+            let (mut ble, _far) = FakeBle::new(&[addr]);
+            prepare(&mut ble);
+            let _receive =
+                receiving.then(|| crate::hdl::OpenReceive::from(bluer::Address::new([addr; 6])));
+            let start = Instant::now();
+            let adapter = async {
+                if addr == 0 {
+                    anyhow::bail!("no adapter");
+                }
+                Ok(&ble)
+            };
+            let send = server.connect_with(adapter, CancellationToken::new(), forced(&file, &lan));
+            let receive = async {
+                let accepted = timeout(Duration::from_secs(300), lan.accept()).await;
+                drop(accepted.expect("not sent over the LAN").unwrap());
+                start.elapsed().as_secs()
+            };
+            let (sent, dialled_after) = patiently(async { tokio::join!(send, receive) }).await;
+            assert!(sent.is_ok());
+            assert_eq!(dialled_after, after, "{addr}");
+            assert!(ble.dialled.lock().unwrap().iter().all(|a| *a == 1));
+
+            // The connection was reset: the network card is the one to go.
+            let msg = ui.recv().await.unwrap();
+            let msg = msg.msg.as_client().unwrap();
+            assert_eq!(msg.state, Some(TransferState::Disconnected));
+            assert!(!msg.over_bluetooth);
+            assert!(ui.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn other_sends_from_a_network_card_leave_bluetooth_alone() {
+        let (server, _ui) = server().await;
+        let (small, large, lan) = (
+            TestFile::new(1024 * 1024),
+            TestFile::new(LARGE),
+            lan().await,
+        );
+        let not_forced = SendInfo {
+            force_direct: false,
+            endpoint_required: true, // as for a retry with the setting off
+            ..forced(&large, &lan)
+        };
+        for si in [forced(&small, &lan), not_forced] {
+            let start = Instant::now();
+            let send = server.connect_with(no_bluetooth(), CancellationToken::new(), si);
+            let both = async { tokio::join!(send, async { lan.accept().await.is_ok() }) };
+            let (sent, dialled) = patiently(both).await;
+            assert!(sent.is_ok() && dialled);
+            assert!(start.elapsed() < Duration::from_secs(1));
+        }
+        // Without its id, the device can't be told from others over Bluetooth.
+        let unknown = SendInfo {
+            endpoint_id: None,
+            ..forced(&large, &lan)
+        };
+        let send = server.connect_with(no_bluetooth(), CancellationToken::new(), unknown);
+        let both = async { tokio::join!(send, async { lan.accept().await.is_ok() }) };
+        let (sent, dialled) = patiently(both).await;
+        assert!(sent.is_ok() && dialled);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn quitting_does_not_turn_a_forced_send_to_the_lan() {
+        let (server, mut ui) = server().await;
+        let (file, lan) = (TestFile::new(LARGE), lan().await);
+        for scan in [6, 0] {
+            let (mut ble, _far) = FakeBle::new(&[11]);
+            ble.scan = Duration::from_secs(scan);
+            let ctk = CancellationToken::new();
+            let start = Instant::now();
+            let send = server.connect_with(async { Ok(&ble) }, ctk.clone(), forced(&file, &lan));
+            let quit = async {
+                sleep(Duration::from_secs(2)).await;
+                ctk.cancel();
+            };
+            let (sent, ()) = patiently(async { tokio::join!(send, quit) }).await;
+            assert!(sent.is_ok());
+            assert_eq!(start.elapsed(), Duration::from_secs(2));
+            assert!(finals(&mut ui).is_empty());
+            assert!(!is_dialled(&lan).await);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_forced_send_from_a_bluetooth_card_only_goes_to_that_device() {
+        let (server, _ui) = server().await;
+        let (small, large) = (TestFile::new(10), TestFile::new(LARGE));
+        let si = |file, force_direct, endpoint_required| SendInfo {
+            force_direct,
+            endpoint_required,
+            ..info(file)
+        };
+        // The phone has a new id by now, or this is another one of that name.
+        for (si, dialled) in [
+            (si(&large, true, false), false),
+            // The retry of that, whatever the setting and the size are now, and
+            // the retry of the retry.
+            (si(&large, false, true), false),
+            (si(&small, false, true), false),
+            (si(&small, true, true), false),
+            // As without the setting.
+            (si(&small, true, false), true),
+            (si(&large, false, false), true),
+        ] {
+            let (mut ble, far) = FakeBle::new(&[11]);
+            ble.in_reach[0].endpoint_id = *b"OTHR";
+            drop(far);
+            let send = server.connect_with(async { Ok(&ble) }, CancellationToken::new(), si);
+            assert_eq!(send.await.is_ok(), dialled);
+            assert_eq!(ble.dialled.lock().unwrap().is_empty(), !dialled);
+        }
+        // An id that is missing or garbled can't be checked.
+        for endpoint_id in [None, Some("50".to_owned())] {
+            let (ble, _far) = FakeBle::new(&[11]);
+            let si = SendInfo {
+                endpoint_id,
+                ..si(&large, true, false)
+            };
+            let send = server.connect_with(async { Ok(&ble) }, CancellationToken::new(), si);
+            assert!(send.await.is_err());
+            assert!(ble.dialled.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_large_forced_sends_leave_out_the_lan() {
+        let (server, _ui) = server().await;
+        let (small, large) = (TestFile::new(10), TestFile::new(LARGE));
+        for (file, force_direct, expected) in [
+            (&large, false, &[5, 8, 3, 10][..]),
+            (&large, true, &[8, 3, 10]),
+            (&small, false, &[10]),
+            (&small, true, &[10]),
+        ] {
+            let (ours, far) = tokio::io::duplex(64 * 1024);
+            let si = SendInfo {
+                force_direct,
+                ..info(file)
+            };
+            let line = MigratableStream::Ble(ours);
+            let send = server.send_over_ble(CancellationToken::new(), si, line, device());
+            let (_, listed) = patiently(async { tokio::join!(send, mediums(far)) }).await;
+            assert_eq!(listed, expected);
+        }
     }
 }

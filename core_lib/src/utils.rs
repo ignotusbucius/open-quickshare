@@ -84,6 +84,17 @@ pub fn gen_mdns_name(endpoint_id: [u8; 4]) -> String {
     URL_SAFE_NO_PAD.encode(&name_b)
 }
 
+/// The endpoint id in an mDNS name, as [`gen_mdns_name`] makes them. A device
+/// has the same one in its Bluetooth advertisement.
+pub fn parse_mdns_name(fullname: &str) -> Option<[u8; 4]> {
+    let name = URL_SAFE_NO_PAD.decode(fullname.split('.').next()?).ok()?;
+    // The top three bits are the version, and what follows is optional.
+    if name.first()? >> 5 != 1 || name.get(5..8)? != [0xFC, 0x9F, 0x5E] {
+        return None;
+    }
+    name[1..5].try_into().ok()
+}
+
 /// The 16 identity bytes (2-byte salt + 14-byte metadata-key hash) this run
 /// presents in every advertisement. Random per run, but the *same* over mDNS
 /// and BLE: the phone can't tell that two advertisements with different
@@ -368,6 +379,26 @@ mod tests {
 
         assert_eq!(parse_info.1, device_name);
         assert_eq!(parse_info.0, device_type);
+    }
+
+    #[test]
+    fn finds_the_endpoint_id_in_an_mdns_name() {
+        let name = gen_mdns_name(*b"HFMo");
+        assert_eq!(parse_mdns_name(&name), Some(*b"HFMo"));
+        let fullname = format!("{name}._FC9F5ED42C8A._tcp.local.");
+        assert_eq!(parse_mdns_name(&fullname), Some(*b"HFMo"));
+
+        let encode = |bytes: &[u8]| URL_SAFE_NO_PAD.encode(bytes);
+        for malformed in [
+            String::new(),
+            // As a second device of that name would be called.
+            format!("{name} (2)._FC9F5ED42C8A._tcp.local."),
+            encode(b"\x23HFMo\xFC\x9F"),
+            encode(b"\x23HFMo\xFC\x9F\x5F\0\0"),
+            encode(b"\x43HFMo\xFC\x9F\x5E\0\0"),
+        ] {
+            assert_eq!(parse_mdns_name(&malformed), None, "{malformed:?}");
+        }
     }
 
     // --- UKEY2 crypto: guards for the RustCrypto upgrades -------------------

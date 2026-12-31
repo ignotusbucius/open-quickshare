@@ -6,7 +6,7 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
 use crate::DeviceType;
-use crate::utils::{is_not_self_ip, parse_mdns_endpoint_info};
+use crate::utils::{is_not_self_ip, parse_mdns_endpoint_info, parse_mdns_name};
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct EndpointInfo {
@@ -23,8 +23,8 @@ pub struct EndpointInfo {
     /// a hint and the marker that this endpoint is reachable over BLE.
     pub ble_addr: Option<String>,
     pub ble_psm: Option<u16>,
-    /// The endpoint id (hex) of a recipient discovered over BLE. Tells apart two
-    /// devices with the same name.
+    /// The endpoint id (hex) of a recipient, the same over BLE and mDNS. Tells
+    /// apart two devices with the same name.
     #[serde(default)]
     pub endpoint_id: Option<String>,
 }
@@ -103,7 +103,8 @@ impl MDnsDiscovery {
                                             present: Some(true),
                                             ble_addr: None,
                                             ble_psm: None,
-                                            endpoint_id: None,
+                                            endpoint_id: parse_mdns_name(&fullname)
+                                                .map(hex::encode),
                                         };
                                         info!("ServiceResolved: Resolved a new service: {:?}", ei);
                                         cache.insert(fullname.clone(), ei.clone());

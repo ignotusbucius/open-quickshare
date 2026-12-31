@@ -209,9 +209,14 @@ impl Drop for OpenReceive {
     }
 }
 
+/// Whether a peer is sending us something over Bluetooth.
+pub(crate) fn receiving_from(peer: Address) -> bool {
+    OPEN_RECEIVES.lock().unwrap().contains_key(&peer)
+}
+
 /// The receivers a scan is after.
 #[derive(Debug, Clone, Copy)]
-enum Wanted<'a> {
+pub(crate) enum Wanted<'a> {
     /// Any, or any whose name contains this: a distinctive fragment is enough
     /// to select among several phones on the command line.
     Like(Option<&'a str>),
@@ -219,14 +224,17 @@ enum Wanted<'a> {
     /// devices can share a name, but the id changes whenever the phone's
     /// receive screen is reopened.
     Device(&'a str, Option<[u8; 4]>),
+    /// Only the device with this endpoint id, whatever its name.
+    Endpoint([u8; 4]),
 }
 
 impl Wanted<'_> {
-    fn matches(&self, t: &BleTarget) -> bool {
+    pub(crate) fn matches(&self, t: &BleTarget) -> bool {
         match self {
             Self::Like(None) => true,
             Self::Like(Some(w)) => t.rdi.name.to_lowercase().contains(&w.to_lowercase()),
             Self::Device(name, _) => t.rdi.name == *name,
+            Self::Endpoint(id) => t.endpoint_id == *id,
         }
     }
 
@@ -254,18 +262,9 @@ pub async fn scan_once(
     scan(adapter, timeout, Wanted::Like(want_name)).await
 }
 
-/// Scans (up to `timeout`) for the device called `name`, preferably under
-/// `endpoint_id`. Returns what to dial, in that order.
-pub async fn scan_for(
-    adapter: &Adapter,
-    timeout: Duration,
-    name: &str,
-    endpoint_id: Option<[u8; 4]>,
-) -> Result<Vec<BleTarget>, anyhow::Error> {
-    scan(adapter, timeout, Wanted::Device(name, endpoint_id)).await
-}
-
-async fn scan(
+/// Scans (up to `timeout`) for the wanted receiver. Returns what to dial, best
+/// first.
+pub(crate) async fn scan(
     adapter: &Adapter,
     timeout: Duration,
     wanted: Wanted<'_>,
@@ -539,8 +538,7 @@ pub async fn ble_discovery(sender: Sender<EndpointInfo>, ctk: CancellationToken)
 /// Disconnect a peer, unless it is sending us something: that link isn't stale.
 /// The dial then goes ahead over it, with its checks of the new channel.
 async fn drop_stale_link(peer: Address, disconnect: impl AsyncFnOnce()) {
-    let receiving = OPEN_RECEIVES.lock().unwrap().contains_key(&peer);
-    if receiving {
+    if receiving_from(peer) {
         info!("{INNER_NAME}: {peer} is sending to us; keeping its connection");
     } else {
         disconnect().await;
@@ -1008,6 +1006,22 @@ mod tests {
         // Cached first, then heard on the air: one device, not two.
         let same = (2, target("Pixel", 1, b"PXL2"), true);
         assert_eq!(pick(card, vec![ghost(), same]).await, (vec![1], 7));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_required_endpoint_id_rules_out_all_others() {
+        let wanted = Wanted::Endpoint(*b"PXL1");
+        let other = (1, target("Pixel", 1, b"PXL2"), true);
+        assert_eq!(pick(wanted, vec![other.clone()]).await, (vec![], 20));
+        // Its own cached entry is usually still valid.
+        let ghost = (2, target("Pixel", 2, b"PXL1"), false);
+        assert_eq!(
+            pick(wanted, vec![other.clone(), ghost.clone()]).await,
+            (vec![2], 8)
+        );
+        // Whatever it is called there.
+        let picked = (3, target("Pixel 9", 3, b"PXL1"), true);
+        assert_eq!(pick(wanted, vec![other, ghost, picked]).await, (vec![3], 3));
     }
 
     #[tokio::test]

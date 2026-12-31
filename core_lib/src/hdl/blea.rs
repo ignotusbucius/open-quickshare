@@ -527,6 +527,22 @@ impl ReceiverAdvertiser {
     }
 }
 
+/// Wait for `asked`, unless we have to take the advertisement off the air first.
+async fn while_shown<T>(
+    visibility: &watch::Receiver<Visibility>,
+    ctk: &CancellationToken,
+    asked: impl Future<Output = T>,
+) -> Option<T> {
+    // A copy: the change is still news to whoever waits for it on this one.
+    let mut visibility = visibility.clone();
+    tokio::select! {
+        biased;
+        _ = ctk.cancelled() => None,
+        _ = visibility.wait_for(|v| *v == Visibility::Invisible) => None,
+        answer = asked => Some(answer),
+    }
+}
+
 #[allow(private_bounds)]
 impl<A: BleAdapter> ReceiverAdvertiser<A> {
     /// Backstop re-registration while idle. The event hooks (weave session
@@ -594,7 +610,9 @@ impl<A: BleAdapter> ReceiverAdvertiser<A> {
                         // Asked afterwards: these can already be with another
                         // bluetoothd than the one that serves GATT.
                         let daemon = match generation {
-                            Some(_) => self.adapter.daemon().await,
+                            Some(_) => while_shown(&visibility, &ctk, self.adapter.daemon())
+                                .await
+                                .flatten(),
                             None => None,
                         };
                         reach.registered(generation, adapter, daemon);
@@ -637,7 +655,8 @@ impl<A: BleAdapter> ReceiverAdvertiser<A> {
                     Ok(()) = forced.changed() => {
                         reach.forced_changed();
                         warn_of_lan(*forced.borrow());
-                        reach.find_connections(&self.adapter, &ctk).await;
+                        let look = reach.find_connections(&self.adapter, &ctk);
+                        while_shown(&visibility, &ctk, look).await;
                     }
                     _ = self.cycle.notified() => {
                         debug!("{RX_INNER_NAME}: advertisement consumed by a connection; cycling");
@@ -669,12 +688,21 @@ impl<A: BleAdapter> ReceiverAdvertiser<A> {
                             break;
                         }
                         let is_forced = *forced.borrow();
-                        if is_forced && reach.is_other_daemon(self.adapter.daemon().await) {
-                            warn!("{RX_INNER_NAME}: bluetoothd was restarted; re-registering");
-                            reach.not_advertised();
-                            break;
+                        if is_forced {
+                            let asked = self.adapter.daemon();
+                            let Some(daemon) = while_shown(&visibility, &ctk, asked).await else {
+                                continue;
+                            };
+                            if reach.is_other_daemon(daemon) {
+                                warn!("{RX_INNER_NAME}: bluetoothd was restarted; re-registering");
+                                reach.not_advertised();
+                                break;
+                            }
+                            let look = reach.find_connections(&self.adapter, &ctk);
+                            if while_shown(&visibility, &ctk, look).await.is_none() {
+                                continue;
+                            }
                         }
-                        reach.find_connections(&self.adapter, &ctk).await;
                         // Leave the registration alone while a session or an
                         // outgoing share has the radio -- swapping it out from
                         // under a phone mid-connect is worse than advertising
@@ -892,7 +920,7 @@ mod tests {
         forced: watch::Sender<bool>,
         cycle: &'static Notify,
         ctk: CancellationToken,
-        _visibility: watch::Sender<Visibility>,
+        visibility: watch::Sender<Visibility>,
         _services: [crate::hdl::Offered; 2],
     }
 
@@ -926,7 +954,7 @@ mod tests {
             forced,
             cycle,
             ctk,
-            _visibility: visibility,
+            visibility,
             _services: services,
         }
     }
@@ -1132,6 +1160,40 @@ mod tests {
             s.forced.send_replace(true);
             seconds(10).await;
             assert_eq!(s.found(), restarts == 0);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_question_without_an_answer_does_not_keep_us_on_the_air() {
+        for quit in [false, true] {
+            // Right after registering, at the regular check, or when direct
+            // links get forced.
+            for (question, asked_after) in [("daemon", 0), ("daemon", 21), ("connections", 21)] {
+                let s = setup(true, |a| {
+                    a.set(|a| a.stalled = if asked_after == 0 { question } else { "" })
+                })
+                .await;
+                s.adapter.set(|a| a.stalled = question);
+                seconds(asked_after).await;
+                assert_eq!(s.adapter.registered().await, 2);
+                if quit {
+                    s.ctk.cancel();
+                } else {
+                    s.visibility.send_replace(Visibility::Invisible);
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                assert_eq!(s.adapter.registered().await, 0, "{question}");
+            }
+            let s = setup(false, |a| a.set(|a| a.stalled = "connections")).await;
+            s.forced.send_replace(true);
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            if quit {
+                s.ctk.cancel();
+            } else {
+                s.visibility.send_replace(Visibility::Invisible);
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            assert_eq!(s.adapter.registered().await, 0);
         }
     }
 

@@ -225,7 +225,11 @@ impl ReceiverGattServer {
             self.advertisement.len()
         );
         let reach = &self.receives.reach;
-        reach.gatt_served_by(self.adapter.daemon().await);
+        let ctk = &self.receives.ctk;
+        let Some(daemon) = ctk.run_until_cancelled(self.adapter.daemon()).await else {
+            return Ok(());
+        };
+        reach.gatt_served_by(daemon);
         let handle = self.adapter.serve_gatt_application(app).await?;
         let _offered = reach.offer(|s| &mut s.gatt, self.adapter.name());
         self.receives.ctk.cancelled().await;

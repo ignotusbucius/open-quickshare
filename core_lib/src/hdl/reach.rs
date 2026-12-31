@@ -37,6 +37,15 @@ const LIST_LIMIT: Duration = Duration::from_secs(5);
 /// Hard cap on what we ask over the bus ourselves.
 const BUS_LIMIT: Duration = Duration::from_secs(2);
 
+/// Ask something over a bus connection of our own. The limit also covers opening
+/// that, which libdbus would wait 25 s for.
+async fn on_bus<T: Send + 'static>(
+    ask: impl FnOnce() -> Result<T, dbus::Error> + Send + 'static,
+) -> Result<T, anyhow::Error> {
+    let asked = tokio::task::spawn_blocking(ask);
+    Ok(tokio::time::timeout(BUS_LIMIT, asked).await???)
+}
+
 /// A device that BlueZ is connected to.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Connection {
@@ -105,8 +114,7 @@ impl LeLink {
 
     async fn of(adapter: &Adapter, peer: Address) -> Option<Self> {
         let adapter = adapter.name().to_owned();
-        let asked = tokio::task::spawn_blocking(move || Self::ask(&adapter, peer)).await;
-        asked.ok()?.ok()?
+        on_bus(move || Self::ask(&adapter, peer)).await.ok()?
     }
 }
 
@@ -126,14 +134,10 @@ impl BleAdapter for Adapter {
     }
 
     async fn daemon(&self) -> Option<String> {
-        match tokio::task::spawn_blocking(bluez_owner).await {
-            Ok(Ok(owner)) => Some(owner),
-            Ok(Err(e)) => {
-                warn!("{INNER_NAME}: can't tell which bluetoothd is running: {e}");
-                None
-            }
-            Err(_) => None,
-        }
+        on_bus(bluez_owner)
+            .await
+            .inspect_err(|e| warn!("{INNER_NAME}: can't tell which bluetoothd is running: {e}"))
+            .ok()
     }
 
     async fn connections(&self) -> Vec<Connection> {
@@ -481,6 +485,8 @@ pub(crate) mod testing {
         pub vanished: bool,
         /// How often bluetoothd was restarted.
         pub restarts: usize,
+        /// The question that is never answered.
+        pub stalled: &'static str,
         registrations: usize,
         /// How often it was asked for connections.
         questions: usize,
@@ -496,6 +502,13 @@ pub(crate) mod testing {
     impl FakeAdapter {
         pub fn set(&self, change: impl FnOnce(&mut State)) {
             change(&mut self.state.lock().unwrap());
+        }
+
+        async fn answer(&self, question: &str) {
+            let stalled = self.state.lock().unwrap().stalled == question;
+            if stalled {
+                std::future::pending().await
+            }
         }
 
         pub fn registrations(&self) -> usize {
@@ -534,12 +547,14 @@ pub(crate) mod testing {
         }
 
         async fn daemon(&self) -> Option<String> {
+            self.answer("daemon").await;
             let mut state = self.state.lock().unwrap();
             state.questions += 1;
             Some(format!(":1.{}", state.restarts))
         }
 
         async fn connections(&self) -> Vec<Connection> {
+            self.answer("connections").await;
             let mut state = self.state.lock().unwrap();
             state.questions += 1;
             state.connected.clone()

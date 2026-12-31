@@ -1,6 +1,8 @@
 use std::fs::File;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::mpsc::sync_channel;
 use std::time::SystemTime;
 
 use fern::colors::{Color, ColoredLevelConfig};
@@ -58,7 +60,7 @@ pub fn set_up_logging(app_handle: &AppHandle) -> Result<(), anyhow::Error> {
         .level_for("async_io", log::LevelFilter::Error)
         .level_for("polling", log::LevelFilter::Error)
         .level_for("btleplug", log::LevelFilter::Error)
-        .chain(std::io::stdout());
+        .chain(stdout_output());
 
     if let Ok(path) = app_handle.path().app_log_dir() {
         if !path.exists() {
@@ -75,6 +77,21 @@ pub fn set_up_logging(app_handle: &AppHandle) -> Result<(), anyhow::Error> {
 
     debug!("Finished setting up logging! yay!");
     Ok(())
+}
+
+/// Writes to stdout from a thread of its own: it can be a pipe nobody reads,
+/// and once that is full a direct write would block whoever logs, for good.
+/// Lines that don't fit in the queue are dropped; the log file has them all.
+fn stdout_output() -> fern::Output {
+    let (sender, lines) = sync_channel::<String>(1024);
+    std::thread::spawn(move || {
+        for line in lines {
+            let _ = writeln!(std::io::stdout(), "{line}");
+        }
+    });
+    fern::Output::call(move |record| {
+        let _ = sender.try_send(record.args().to_string());
+    })
 }
 
 fn get_log_file_path(

@@ -27,8 +27,8 @@ fn start_deadline() {
     STARTED.call_once(|| {
         std::thread::spawn(|| {
             std::thread::sleep(STOP_TIMEOUT);
-            // Logging blocks while nobody reads our stdout: give it a moment,
-            // no more.
+            // Logging blocks while the disk doesn't respond: give it a moment, no
+            // more.
             std::thread::spawn(|| {
                 warn!("the service didn't stop within {STOP_TIMEOUT:?}, quitting anyway");
             });

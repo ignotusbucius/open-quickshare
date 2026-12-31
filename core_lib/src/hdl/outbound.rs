@@ -1126,7 +1126,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
     /// Tell the peer its offered upgrade medium failed so its BWU manager
     /// immediately steps to the next available medium (e.g. `WIFI_LAN` →
     /// `WIFI_DIRECT` / `WIFI_HOTSPOT`).
-    async fn send_bwu_failure(&mut self, medium: Option<i32>) {
+    async fn send_bwu_failure(&mut self, medium: Option<i32>) -> Result<(), anyhow::Error> {
         use location_nearby_connections::bandwidth_upgrade_negotiation_frame::{
             EventType, UpgradePathInfo,
         };
@@ -1134,13 +1134,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
             medium,
             ..Default::default()
         };
-        let _ = self
-            .encrypt_and_send(&Self::bwu_frame(
-                EventType::UpgradeFailure,
-                Some(failure),
-                None,
-            ))
-            .await;
+        self.encrypt_and_send(&Self::bwu_frame(
+            EventType::UpgradeFailure,
+            Some(failure),
+            None,
+        ))
+        .await
     }
 
     /// As the SENDER (the *discoverer*), take the Wi-Fi upgrade the phone (the
@@ -1222,7 +1221,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                                     info!(
                                         "BWU(send): WIFI_LAN offer had no usable socket; reporting UPGRADE_FAILURE for fallback"
                                     );
-                                    self.send_bwu_failure(upi.and_then(|u| u.medium)).await;
+                                    self.send_bwu_failure(upi.and_then(|u| u.medium)).await?;
                                     deadline = tokio::time::Instant::now() + BWU_RETRY_WAIT;
                                     continue;
                                 }
@@ -1288,7 +1287,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                                         info!(
                                             "BWU(send): WIFI_LAN {ip}:{port} unreachable ({reason}); sending UPGRADE_FAILURE so phone can try hotspot/direct"
                                         );
-                                        self.send_bwu_failure(upi.and_then(|u| u.medium)).await;
+                                        self.send_bwu_failure(upi.and_then(|u| u.medium)).await?;
                                         deadline = tokio::time::Instant::now() + BWU_RETRY_WAIT;
                                         continue;
                                     }
@@ -1321,7 +1320,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                                 info!(
                                     "BWU(send): declining the first {medium:?} offer in case the phone re-offers WIFI_LAN now that its Wi-Fi is back"
                                 );
-                                self.send_bwu_failure(upi.and_then(|u| u.medium)).await;
+                                self.send_bwu_failure(upi.and_then(|u| u.medium)).await?;
                                 deadline = tokio::time::Instant::now() + BWU_RETRY_WAIT;
                                 continue;
                             }
@@ -1337,7 +1336,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                                     info!(
                                         "BWU(send): {medium:?} offer carried no usable Wi-Fi credentials; sending UPGRADE_FAILURE to try next medium"
                                     );
-                                    self.send_bwu_failure(upi.and_then(|u| u.medium)).await;
+                                    self.send_bwu_failure(upi.and_then(|u| u.medium)).await?;
                                     deadline = tokio::time::Instant::now() + BWU_RETRY_WAIT;
                                     continue;
                                 }
@@ -1355,7 +1354,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                                     .join_and_upgrade(&ssid, &password, &gateway, port, wants_ack)
                                     .await?;
                                 if !upgraded {
-                                    self.send_bwu_failure(upi.and_then(|u| u.medium)).await;
+                                    self.send_bwu_failure(upi.and_then(|u| u.medium)).await?;
                                 }
                                 return Ok(upgraded);
                             }
@@ -1628,7 +1627,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
         let Some(lease) = self.radio.lease() else {
             // Another transfer has the Wi-Fi, so we couldn't join either.
             warn!("BWU(send): another transfer is using the Wi-Fi; staying on BLE");
-            self.send_bwu_failure(Some(medium.into())).await;
+            self.send_bwu_failure(Some(medium.into())).await?;
             return Ok(Hosted::Failed);
         };
         let mut times = UpgradeTimes::start();
@@ -1645,7 +1644,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                 // First: the peer's own offer may follow at once, and joining
                 // that takes the radio.
                 self.wait_for_clean_up().await?;
-                self.send_bwu_failure(Some(medium.into())).await;
+                self.send_bwu_failure(Some(medium.into())).await?;
                 return Ok(Hosted::NotStarted);
             }
         };

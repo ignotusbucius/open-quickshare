@@ -229,6 +229,21 @@ async fn a_radio_in_use_ends_the_upgrade_untouched() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_peer_gone_before_our_refusal_is_a_lost_connection() {
+    for frame in [asks_us_to_host(), hotspot_offer(1, false)] {
+        let mut s = send();
+        let _other = s.radio.lease().unwrap();
+        let run = tokio::spawn(run(s.or));
+        consent(&mut s.peer).await;
+        s.peer.send(frame).await;
+        drop(s.peer);
+        let (or, e) = ended(run).await;
+        assert!(ends_session(&e) && !is_not_an_error(&e), "{e}");
+        assert_ne!(or.state.state, TransferState::Cancelled);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn the_first_direct_offer_is_declined_if_there_is_a_lan() {
     let mut s = send();
     s.or.bwu_declined_direct = false;

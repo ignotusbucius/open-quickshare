@@ -668,6 +668,12 @@ impl<A: BleAdapter> ReceiverAdvertiser<A> {
                             );
                             break;
                         }
+                        let is_forced = *forced.borrow();
+                        if is_forced && reach.is_other_daemon(self.adapter.daemon().await) {
+                            warn!("{RX_INNER_NAME}: bluetoothd was restarted; re-registering");
+                            reach.not_advertised();
+                            break;
+                        }
                         reach.find_connections(&self.adapter, &ctk).await;
                         // Leave the registration alone while a session or an
                         // outgoing share has the radio -- swapping it out from
@@ -783,7 +789,7 @@ impl<A: BleAdapter> ReceiverAdvertiser<A> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hdl::reach::testing::{FakeAdapter, KEYBOARD, MOUSE, PHONE};
+    use crate::hdl::reach::testing::*;
 
     // Golden vectors produced by compiling the canonical smhasher
     // MurmurHash3_x64_128 together with Nearby's exact GetHashes/BloomFilter
@@ -934,7 +940,7 @@ mod tests {
         /// A phone connects, and does what tells us so.
         fn connect(&self) {
             self.adapter.set(|s| s.connected = vec![PHONE]);
-            self.reach.connected(&self.adapter, PHONE.0, &self.ctk);
+            self.reach.connected(&self.adapter, PHONE.peer, &self.ctk);
         }
 
         fn disconnect(&self) {
@@ -1064,13 +1070,21 @@ mod tests {
         seconds(8).await;
         assert!(!s.found());
 
-        // The peer of a send of our own passes for one; others don't.
-        for (peer, own_send) in [(PHONE, true), (MOUSE, false), (KEYBOARD, false)] {
+        // The peer of a send of our own passes for one; others don't. BlueZ may
+        // know better.
+        for (peer, own_send, found) in [
+            (PHONE, true, true),
+            (MOUSE, false, true),
+            (KEYBOARD, false, true),
+            (PAIRED_PHONE, false, false),
+            (PAIRED_PHONE, true, false),
+            (PHONE_WE_CALLED, false, true),
+        ] {
             let s = setup(true, |_| {}).await;
             let _own_send = own_send.then(|| s.reach.own_send());
             s.adapter.set(|a| a.connected = vec![peer]);
             seconds(120).await;
-            assert!(s.found(), "{peer:?}");
+            assert_eq!(s.found(), found, "{peer:?}");
         }
     }
 
@@ -1082,6 +1096,16 @@ mod tests {
         seconds(20).await;
         s.adapter.set(|a| a.vanished = false);
         seconds(5).await;
+        assert_eq!(s.adapter.registrations(), 4);
+        assert!(!s.found());
+
+        // Other programs may have as many up by then.
+        let s = setup(true, |_| {}).await;
+        s.adapter.set(|a| a.restarts = 1);
+        seconds(20).await;
+        assert!(!s.found());
+        // Once is enough.
+        seconds(100).await;
         assert_eq!(s.adapter.registrations(), 4);
         assert!(!s.found());
 

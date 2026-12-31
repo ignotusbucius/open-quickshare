@@ -2,7 +2,8 @@
 //!
 //! With direct links forced, mDNS is withdrawn for as long as they can: a phone
 //! that sees us there connects over the LAN, and can't be moved off it. Without
-//! that setting nothing here asks BlueZ for anything.
+//! that setting nothing here asks BlueZ for anything, except whether the adapter
+//! is on, once, to follow it from then on.
 use std::collections::HashSet;
 use std::pin::pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -11,6 +12,7 @@ use std::time::Duration;
 
 use bluer::adv::{Advertisement, AdvertisementHandle};
 use bluer::{Adapter, AdapterEvent, AdapterProperty, Address, AddressType};
+use dbus::arg::{PropMap, prop_cast};
 use futures::{Stream, StreamExt};
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -32,8 +34,18 @@ const LINGER_POLL: Duration = Duration::from_millis(500);
 /// Hard cap on listing the connected devices.
 const LIST_LIMIT: Duration = Duration::from_secs(5);
 
-/// Hard cap on asking the bus who BlueZ is.
-const DAEMON_LIMIT: Duration = Duration::from_secs(2);
+/// Hard cap on what we ask over the bus ourselves.
+const BUS_LIMIT: Duration = Duration::from_secs(2);
+
+/// A device that BlueZ is connected to.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Connection {
+    pub peer: Address,
+    /// Whether that is a random address.
+    pub random: bool,
+    /// Whether the device connected to us over LE, if BlueZ tells.
+    pub came_in: Option<bool>,
+}
 
 /// What staying discoverable takes from BlueZ, or from a stand-in for it.
 pub(crate) trait BleAdapter: Send + Sync + 'static {
@@ -49,7 +61,8 @@ pub(crate) trait BleAdapter: Send + Sync + 'static {
     fn registered(&self) -> impl Future<Output = usize> + Send;
     /// The bluetoothd that is running, by a name that no other one gets.
     fn daemon(&self) -> impl Future<Output = Option<String>> + Send;
-    fn connections(&self) -> impl Future<Output = Vec<(Address, AddressType)>> + Send;
+    fn connections(&self) -> impl Future<Output = Vec<Connection>> + Send;
+    /// Whether there is a connection over LE.
     fn is_connected(&self, peer: Address) -> impl Future<Output = bool> + Send;
 }
 
@@ -58,9 +71,43 @@ pub(crate) trait BleAdapter: Send + Sync + 'static {
 fn bluez_owner() -> Result<String, dbus::Error> {
     let bus = dbus::blocking::Connection::new_system()?;
     let name = "org.freedesktop.DBus";
-    let proxy = bus.with_proxy(name, "/org/freedesktop/DBus", DAEMON_LIMIT);
+    let proxy = bus.with_proxy(name, "/org/freedesktop/DBus", BUS_LIMIT);
     let (owner,) = proxy.method_call(name, "GetNameOwner", ("org.bluez",))?;
     Ok(owner)
+}
+
+/// The LE side of a connection. The device itself also counts as connected if
+/// only Classic Bluetooth is, as with a paired phone that plays music.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct LeLink {
+    connected: bool,
+    /// Whether the peer set it up, if BlueZ tells.
+    came_in: Option<bool>,
+}
+
+impl LeLink {
+    /// Nothing if BlueZ is too old to tell. bluer doesn't know of this.
+    fn ask(adapter: &str, peer: Address) -> Result<Option<Self>, dbus::Error> {
+        let bus = dbus::blocking::Connection::new_system()?;
+        let device = peer.to_string().replace(':', "_");
+        let path = format!("/org/bluez/{adapter}/dev_{device}");
+        let proxy = bus.with_proxy("org.bluez", path, BUS_LIMIT);
+        let (link,): (PropMap,) = proxy.method_call(
+            "org.freedesktop.DBus.Properties",
+            "GetAll",
+            ("org.bluez.Bearer.LE1",),
+        )?;
+        Ok(prop_cast(&link, "Connected").map(|connected| Self {
+            connected: *connected,
+            came_in: prop_cast::<String>(&link, "Role").map(|role| role == "central"),
+        }))
+    }
+
+    async fn of(adapter: &Adapter, peer: Address) -> Option<Self> {
+        let adapter = adapter.name().to_owned();
+        let asked = tokio::task::spawn_blocking(move || Self::ask(&adapter, peer)).await;
+        asked.ok()?.ok()?
+    }
 }
 
 impl BleAdapter for Adapter {
@@ -89,7 +136,7 @@ impl BleAdapter for Adapter {
         }
     }
 
-    async fn connections(&self) -> Vec<(Address, AddressType)> {
+    async fn connections(&self) -> Vec<Connection> {
         let mut connected = Vec::new();
         for peer in self.device_addresses().await.unwrap_or_default() {
             let Ok(device) = self.device(peer) else {
@@ -98,7 +145,12 @@ impl BleAdapter for Adapter {
             if matches!(device.is_connected().await, Ok(true))
                 && let Ok(kind) = device.address_type().await
             {
-                connected.push((peer, kind));
+                let link = LeLink::of(self, peer).await;
+                connected.push(Connection {
+                    peer,
+                    random: kind == AddressType::LeRandom,
+                    came_in: link.and_then(|l| if l.connected { l.came_in } else { Some(false) }),
+                });
             }
         }
         connected
@@ -106,9 +158,19 @@ impl BleAdapter for Adapter {
 
     async fn is_connected(&self, peer: Address) -> bool {
         // An Err means BlueZ no longer tracks the device at all.
-        match self.device(peer) {
-            Ok(device) => device.is_connected().await.unwrap_or(false),
-            Err(_) => false,
+        let Ok(device) = self.device(peer) else {
+            return false;
+        };
+        if !device.is_connected().await.unwrap_or(false) {
+            return false;
+        }
+        if !device.is_paired().await.unwrap_or(false) {
+            return true;
+        }
+        // That can be Classic Bluetooth, for as long as the phone is around.
+        match LeLink::of(self, peer).await {
+            Some(link) => link.connected,
+            None => receiving_from(peer),
         }
     }
 }
@@ -243,12 +305,11 @@ impl BleReach {
         }
     }
 
-    /// Follow whether the adapter is on, from the first time that matters. BlueZ
-    /// keeps counting the advertisements of one that is off.
+    /// Follow whether the adapter is on. BlueZ keeps counting the advertisements
+    /// of one that is off. One that is removed is never on again: our services
+    /// went with it, even if it is plugged in again under the same name. So this
+    /// has to start with them, not when direct links are forced.
     pub(crate) async fn follow_power(&self, adapter: &Adapter) {
-        if self.forced().wait_for(|on| *on).await.is_err() {
-            return;
-        }
         // Subscribed first: a change right after the look would be missed.
         match adapter.events().await {
             Ok(events) => self.track_power(events, adapter.is_powered()).await,
@@ -356,12 +417,21 @@ impl BleReach {
         };
         // The peer of a send of our own looks like a phone that connected to us.
         let own_send = self.own_sends.load(Ordering::SeqCst) > 0;
-        for (peer, kind) in connected {
-            let random = kind == AddressType::LeRandom;
-            if (!own_send && is_phone_address(random, peer.0)) || receiving_from(peer) {
-                self.connected(adapter, peer, ctk);
+        for c in connected {
+            let came_in = c
+                .came_in
+                .unwrap_or_else(|| !own_send && is_phone_address(c.random, c.peer.0));
+            if came_in || receiving_from(c.peer) {
+                self.connected(adapter, c.peer, ctk);
             }
         }
+    }
+
+    /// Whether another bluetoothd is running than the one that we registered the
+    /// advertisements with. They are gone then, whatever the count says: that
+    /// includes those of other programs.
+    pub(crate) fn is_other_daemon(&self, now: Option<String>) -> bool {
+        self.status.borrow().advertised_daemon != now
     }
 
     pub(crate) fn own_send(&self) -> OwnSend<'_> {
@@ -375,16 +445,25 @@ impl BleReach {
 pub(crate) mod testing {
     use super::*;
 
-    pub(crate) const PHONE: (Address, AddressType) =
-        (Address::new([0x5b; 6]), AddressType::LeRandom);
-    pub(crate) const MOUSE: (Address, AddressType) =
-        (Address::new([0xdb; 6]), AddressType::LeRandom);
-    pub(crate) const KEYBOARD: (Address, AddressType) =
-        (Address::new([0x5c; 6]), AddressType::LePublic);
+    const fn connection(address: u8, random: bool, came_in: Option<bool>) -> Connection {
+        Connection {
+            peer: Address::new([address; 6]),
+            random,
+            came_in,
+        }
+    }
+
+    pub(crate) const PHONE: Connection = connection(0x5b, true, None);
+    pub(crate) const MOUSE: Connection = connection(0xdb, true, None);
+    pub(crate) const KEYBOARD: Connection = connection(0x5c, false, None);
+    /// These with a BlueZ that tells who connected to whom. The first one is
+    /// known by its public address.
+    pub(crate) const PAIRED_PHONE: Connection = connection(0x5d, false, Some(true));
+    pub(crate) const PHONE_WE_CALLED: Connection = connection(0x5e, true, Some(false));
 
     #[derive(Default)]
     pub(crate) struct State {
-        pub connected: Vec<(Address, AddressType)>,
+        pub connected: Vec<Connection>,
         /// Advertisements with that much data are refused.
         pub refused: Vec<usize>,
         /// BlueZ no longer knows of any advertisement.
@@ -449,7 +528,7 @@ pub(crate) mod testing {
             Some(format!(":1.{}", state.restarts))
         }
 
-        async fn connections(&self) -> Vec<(Address, AddressType)> {
+        async fn connections(&self) -> Vec<Connection> {
             let mut state = self.state.lock().unwrap();
             state.questions += 1;
             state.connected.clone()
@@ -458,7 +537,7 @@ pub(crate) mod testing {
         async fn is_connected(&self, peer: Address) -> bool {
             let mut state = self.state.lock().unwrap();
             state.questions += 1;
-            state.connected.iter().any(|(p, _)| *p == peer)
+            state.connected.iter().any(|c| c.peer == peer)
         }
     }
 }
@@ -476,7 +555,7 @@ mod tests {
         let powered = |on| AdapterEvent::PropertyChanged(AdapterProperty::Powered(on));
         let seen = Mutex::new(Vec::new());
         let events = futures::stream::iter([
-            AdapterEvent::DeviceAdded(PHONE.0),
+            AdapterEvent::DeviceAdded(PHONE.peer),
             powered(false),
             powered(true),
         ])
@@ -511,8 +590,8 @@ mod tests {
         let reach = BleReach::new(forced.subscribe());
         let adapter = Arc::new(FakeAdapter::default());
         let ctk = CancellationToken::new();
-        let peer = Address::new([0xc7; 6]);
-        adapter.set(|s| s.connected = vec![(peer, AddressType::LePublic)]);
+        let peer = KEYBOARD.peer;
+        adapter.set(|s| s.connected = vec![KEYBOARD]);
         let _receive = OpenReceive::from(peer);
         // That we are sending to another device doesn't matter.
         let _own_send = reach.own_send();

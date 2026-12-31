@@ -65,7 +65,13 @@ fn main() -> Result<(), anyhow::Error> {
     #[cfg(target_os = "linux")]
     migrate::data_dir();
 
-    tokio::runtime::Runtime::new()?.block_on(run())
+    let mut runtime = tokio::runtime::Builder::new_multi_thread();
+    // Transfers do blocking file I/O. On a single core, one that hangs (a dead
+    // network share) must not take everything else with it.
+    if std::thread::available_parallelism().is_ok_and(|n| n.get() == 1) {
+        runtime.worker_threads(2);
+    }
+    runtime.enable_all().build()?.block_on(run())
 }
 
 /// The bundled WebKitGTK renders through the *host's* GPU driver, and its
@@ -224,9 +230,9 @@ async fn run() -> Result<(), anyhow::Error> {
                     let mut rqs = RQS::new(visibility, port_number, download_path, device_name);
                     rqs.set_bind(&bind);
                     rqs.set_endpoint_id(device_id);
-                    let mut quit_signal = quit::QuitSignal::new();
+                    let quit_signal = quit::quit_on_signal();
                     let (rqs, (sender_file, ble_receiver)) =
-                        quit::start_service(rqs, &mut quit_signal).await;
+                        quit::start_service(rqs, &quit_signal).await;
 
                     // Define state for tauri app
                     app_handle.manage(AppState {
@@ -239,7 +245,7 @@ async fn run() -> Result<(), anyhow::Error> {
                     });
 
                     tauri::async_runtime::spawn(async move {
-                        quit_signal.recv().await;
+                        quit_signal.cancelled().await;
                         quit::quit_app(&app_handle);
                     });
                 });

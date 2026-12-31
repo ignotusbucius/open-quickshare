@@ -1,9 +1,9 @@
-//! Quitting. Dying on the spot would skip the service's mDNS goodbye, and
-//! phones would keep listing a PC that is gone.
+//! Quitting. Dying on the spot would skip the service's cleanup: the mDNS
+//! goodbye, without which phones keep listing a PC that is gone, and the way
+//! back from a temporary Wi-Fi network to the user's own.
 
-use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::PoisonError;
+use std::sync::{Once, PoisonError};
 use std::time::Duration;
 
 use rqs_lib::{SendInfo, RQS};
@@ -20,43 +20,58 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 /// What `RQS::run` returns.
 type ServiceChannels = (mpsc::Sender<SendInfo>, broadcast::Receiver<()>);
 
-/// SIGTERM (logout, `systemctl stop`, `kill`) and SIGINT (Ctrl-C). From
-/// `new()` on they no longer end the process: `recv()` must be awaited.
-pub struct QuitSignal {
-    #[cfg(unix)]
-    signals: Option<(tokio::signal::unix::Signal, tokio::signal::unix::Signal)>,
+/// Ends the process after [`STOP_TIMEOUT`], whatever state it is in by then:
+/// on a thread of its own, as the runtime's may all be blocked.
+fn start_deadline() {
+    static STARTED: Once = Once::new();
+    STARTED.call_once(|| {
+        std::thread::spawn(|| {
+            std::thread::sleep(STOP_TIMEOUT);
+            warn!("the service didn't stop within {STOP_TIMEOUT:?}, quitting anyway");
+            std::process::exit(0);
+        });
+    });
 }
 
-impl QuitSignal {
+/// The returned token is cancelled on SIGTERM (logout, `systemctl stop`,
+/// `kill`) or SIGINT (Ctrl-C). From this call on they no longer end the process
+/// by themselves, but start the deadline for doing so.
+pub fn quit_on_signal() -> CancellationToken {
+    let quit = CancellationToken::new();
     #[cfg(unix)]
-    pub fn new() -> Self {
-        use tokio::signal::unix::{signal, SignalKind};
-
-        let signals = signal(SignalKind::terminate())
-            .and_then(|term| Ok((term, signal(SignalKind::interrupt())?)))
-            .inspect_err(|e| warn!("QuitSignal: can't listen for signals: {e}"))
-            .ok();
-        Self { signals }
+    if let Err(e) = watch_signals(quit.clone()) {
+        warn!("quit_on_signal: can't listen for signals: {e}");
     }
+    quit
+}
 
-    #[cfg(not(unix))]
-    pub fn new() -> Self {
-        Self {}
-    }
+/// On a thread and runtime of its own, for the same reason as the deadline.
+#[cfg(unix)]
+fn watch_signals(quit: CancellationToken) -> std::io::Result<()> {
+    use tokio::signal::unix::{signal, SignalKind};
 
-    /// Waits for a signal, including one that came in since `new()`.
-    pub async fn recv(&mut self) {
-        #[cfg(unix)]
-        if let Some((term, int)) = &mut self.signals {
-            let name = tokio::select! {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let (mut term, mut int) = {
+        let _guard = runtime.enter();
+        (
+            signal(SignalKind::terminate())?,
+            signal(SignalKind::interrupt())?,
+        )
+    };
+    std::thread::spawn(move || {
+        let name = runtime.block_on(async {
+            tokio::select! {
                 _ = term.recv() => "SIGTERM",
                 _ = int.recv() => "SIGINT",
-            };
-            info!("{name} received, quitting");
-            return;
-        }
-        std::future::pending().await
-    }
+            }
+        });
+        info!("{name} received, quitting");
+        start_deadline();
+        quit.cancel();
+    });
+    Ok(())
 }
 
 /// Stops the service and exits. Returns at once; asking again while that is
@@ -66,6 +81,7 @@ pub fn quit_app(app_handle: &AppHandle) {
     if QUITTING.swap(true, Ordering::SeqCst) {
         return;
     }
+    start_deadline();
 
     let app_handle = app_handle.clone();
     tauri::async_runtime::spawn(async move {
@@ -77,47 +93,30 @@ pub fn quit_app(app_handle: &AppHandle) {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .begin_stop();
-        wait_stopped(stopped).await;
+        stopped.await;
         app_handle.exit(-1);
     });
 }
 
 /// Starts the service, or exits if asked to quit meanwhile: it is on the air
 /// before `run()` is done with Bluetooth, which can take a while.
-pub async fn start_service(mut rqs: RQS, quit_signal: &mut QuitSignal) -> (RQS, ServiceChannels) {
-    // Off the worker threads: connecting to D-Bus can block, and the signal and
-    // the timeout below need a worker to be noticed.
-    let quit = CancellationToken::new();
+pub async fn start_service(mut rqs: RQS, quit: &CancellationToken) -> (RQS, ServiceChannels) {
     let quitting = quit.clone();
-    let mut starting = tauri::async_runtime::spawn_blocking(move || {
+    // Off the worker threads: connecting to D-Bus can block.
+    let started = tauri::async_runtime::spawn_blocking(move || {
         tauri::async_runtime::block_on(async move {
             tokio::select! {
-                started = rqs.run() => return Some((rqs, started.unwrap())),
-                _ = quitting.cancelled() => {}
+                started = rqs.run() => (rqs, Some(started.unwrap())),
+                _ = quitting.cancelled() => (rqs, None),
             }
-            rqs.stop().await;
-            None
         })
     });
 
-    tokio::select! {
-        started = &mut starting => started.unwrap().expect("only cancelled below"),
-        _ = quit_signal.recv() => {
-            quit.cancel();
-            wait_stopped(async {
-                // It may have finished starting at the same moment.
-                if let Ok(Some((mut rqs, _))) = starting.await {
-                    rqs.stop().await;
-                }
-            })
-            .await;
+    match started.await.unwrap() {
+        (rqs, Some(channels)) => (rqs, channels),
+        (mut rqs, None) => {
+            rqs.stop().await;
             std::process::exit(0);
         }
-    }
-}
-
-async fn wait_stopped(stopped: impl Future<Output = ()>) {
-    if tokio::time::timeout(STOP_TIMEOUT, stopped).await.is_err() {
-        warn!("the service didn't stop within {STOP_TIMEOUT:?}, quitting anyway");
     }
 }

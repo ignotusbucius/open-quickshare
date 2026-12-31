@@ -166,11 +166,13 @@ impl L2capServer {
                         let advert = advert.clone();
                         let receives = receives.clone();
                         let adapter = self.adapter.clone();
+                        // Before anything else gets to run: a send to this
+                        // peer that starts now must see it.
+                        let open = OpenReceive::from(peer.addr);
                         tokio::spawn(async move {
                             // Scanning steals airtime from the link, exactly
                             // as it does from GATT sessions.
                             let _suppressor = BleScanSuppressor::new();
-                            let open = OpenReceive::from(peer.addr);
                             if let Err(e) = serve_connection(stream, &advert, &receives).await {
                                 debug!("{INNER_NAME}: connection from {} ended: {e}", peer.addr);
                             }

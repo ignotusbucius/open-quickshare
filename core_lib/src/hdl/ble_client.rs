@@ -554,8 +554,8 @@ async fn drop_stale_link(peer: Address, disconnect: impl AsyncFnOnce()) {
 /// live comes back as an instantly-"connected" but dead socket (ENOTCONN on
 /// first I/O).
 ///
-/// This disconnects the device first. With `spare_paired`, not one that is
-/// paired: that would also end a call or a tether over Classic Bluetooth.
+/// This disconnects the device first. With `spare_paired`, only if it surely
+/// isn't paired: that would also end a call or a tether over Classic Bluetooth.
 pub async fn dial(
     adapter: &Adapter,
     target: &BleTarget,
@@ -576,19 +576,19 @@ pub async fn dial(
     // Drop any ACL link BlueZ still holds to the phone from discovery: while one
     // is up, the raw L2CAP `connect()` returns instant success on a channel that
     // isn't actually established. Best-effort -- the retry below is the backstop.
-    drop_stale_link(target.addr, async || {
-        if let Ok(dev) = adapter.device(target.addr) {
-            if spare_paired && dev.is_paired().await.unwrap_or(false) {
-                debug!(
-                    "{INNER_NAME}: {} is paired; not disconnecting it",
-                    target.addr
-                );
-                return;
-            }
-            let _ = dev.disconnect().await;
+    if let Ok(dev) = adapter.device(target.addr) {
+        if spare_paired && !matches!(dev.is_paired().await, Ok(false)) {
+            debug!(
+                "{INNER_NAME}: {} may be paired; not disconnecting it",
+                target.addr
+            );
+        } else {
+            drop_stale_link(target.addr, async || {
+                let _ = dev.disconnect().await;
+            })
+            .await;
         }
-    })
-    .await;
+    }
     // Let BlueZ finish winding the scan/disconnect down before we connect.
     tokio::time::sleep(Duration::from_millis(500)).await;
 

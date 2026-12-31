@@ -248,7 +248,12 @@ impl TcpServer {
     pub async fn connect(&self, ctk: CancellationToken, si: SendInfo) -> Result<(), anyhow::Error> {
         #[cfg(all(feature = "experimental", target_os = "linux"))]
         {
+            let from_network_card = !si.ble;
             let adapter = async {
+                // There are no Bluetooth cards then.
+                if from_network_card && !crate::ble_send_enabled() {
+                    anyhow::bail!("PACKET_BLE_SEND=off");
+                }
                 let session = bluer::Session::new().await?;
                 let adapter = session.default_adapter().await?;
                 adapter.set_powered(true).await?;
@@ -271,10 +276,13 @@ impl TcpServer {
         ctk: CancellationToken,
         si: SendInfo,
     ) -> Result<(), anyhow::Error> {
+        // Decided once: if the files can't be read for a moment later on, they
+        // must not take another way.
+        let forced = si.is_forced();
         if si.ble {
-            return Box::pin(self.connect_ble(ble, ctk, si)).await;
+            return Box::pin(self.connect_ble(ble, ctk, si, forced)).await;
         }
-        if !si.is_forced() {
+        if !forced {
             return Box::pin(self.connect_tcp(ctk, si)).await;
         }
 
@@ -292,7 +300,7 @@ impl TcpServer {
                 Ok(())
             }
             Some(Ok((stream, rdi))) => {
-                Box::pin(self.send_over_ble(ctk, si, stream, rdi)).await;
+                Box::pin(self.send_over_ble(ctk, si, forced, stream, rdi)).await;
                 Ok(())
             }
             Some(Err(e)) => {
@@ -369,6 +377,7 @@ impl TcpServer {
         ble: impl Future<Output = Result<D, anyhow::Error>>,
         ctk: CancellationToken,
         si: SendInfo,
+        forced: bool,
     ) -> Result<(), anyhow::Error> {
         debug!("{INNER_NAME}: BLE send to {:?}", si.name);
 
@@ -378,7 +387,7 @@ impl TcpServer {
         let _suppressor = crate::hdl::BleScanSuppressor::new();
         let _own_send = self.reach.own_send();
 
-        self.send_to_nearby(ble, ctk, si).await
+        self.send_to_nearby(ble, ctk, si, forced).await
     }
 
     /// Reach the picked device, which can take minutes, and send to it.
@@ -388,21 +397,26 @@ impl TcpServer {
         ble: impl Future<Output = Result<D, anyhow::Error>>,
         ctk: CancellationToken,
         si: SendInfo,
+        forced: bool,
     ) -> Result<(), anyhow::Error> {
-        let dialled = async { Self::dial_patiently(&ble.await?, &si).await };
+        let dialled = async { Self::dial_patiently(&ble.await?, &si, forced).await };
         let Some(dialled) = ctk.run_until_cancelled(dialled).await else {
             info!("{INNER_NAME}: tracker cancelled, no longer dialling");
             return Ok(());
         };
         let (stream, rdi) = dialled?;
-        self.send_over_ble(ctk, si, stream, rdi).await;
+        self.send_over_ble(ctk, si, forced, stream, rdi).await;
         Ok(())
     }
 
     /// Reach the device of a Bluetooth card.
     #[cfg(all(feature = "experimental", target_os = "linux"))]
-    async fn dial_patiently(ble: &impl Dialler, si: &SendInfo) -> Result<Dialled, anyhow::Error> {
-        let wanted = if si.endpoint_required || si.is_forced() {
+    async fn dial_patiently(
+        ble: &impl Dialler,
+        si: &SendInfo,
+        forced: bool,
+    ) -> Result<Dialled, anyhow::Error> {
+        let wanted = if si.endpoint_required || forced {
             let id = si.endpoint().ok_or_else(|| {
                 anyhow::anyhow!("no way to tell {} from others of that name", si.name)
             })?;
@@ -495,12 +509,14 @@ impl TcpServer {
         Err(last_err.unwrap_or_else(|| anyhow::anyhow!("BLE connect failed")))
     }
 
-    /// Run a send over a Bluetooth link that is up.
+    /// Run a send over a Bluetooth link that is up. `forced` if it was dialled to
+    /// get a direct link.
     #[cfg(all(feature = "experimental", target_os = "linux"))]
     async fn send_over_ble(
         &self,
         ctk: CancellationToken,
         si: SendInfo,
+        forced: bool,
         stream: MigratableStream,
         rdi: RemoteDeviceInfo,
     ) {
@@ -508,13 +524,14 @@ impl TcpServer {
         // upgrade: a few bytes of pasted text shouldn't cost a multi-second
         // Wi-Fi Direct join that also drops this machine off its own network.
         let total_bytes = si.payload_bytes();
+        let small = !forced && total_bytes <= SMALL_SEND_BYTES;
 
         // The UI knows this transfer by `si.id` (the `ble://<name>` endpoint
         // id) -- a Disconnected report under any other id renders as a
         // detached "Unknown" card.
         let report_id = si.id.clone();
         let is_rfcomm = matches!(stream, crate::hdl::MigratableStream::Rfcomm(_));
-        let force_direct = si.force_direct && total_bytes > SMALL_SEND_BYTES;
+        let force_direct = si.force_direct && !small;
         let mut or = OutboundRequest::new(
             self.endpoint_id,
             stream,
@@ -523,7 +540,7 @@ impl TcpServer {
             si.ob,
             rdi,
         );
-        if total_bytes <= SMALL_SEND_BYTES {
+        if small {
             // Bluetooth/BLE_L2CAP only: the phone (advertiser) has no Wi-Fi
             // medium in common with us, so it never offers an upgrade.
             info!("{INNER_NAME}: {total_bytes}-byte payload; Bluetooth only, no Wi-Fi upgrade");
@@ -765,12 +782,12 @@ mod tests {
     async fn the_next_candidate_is_dialled_when_one_fails() {
         let file = TestFile::new(10);
         let (ble, _far) = FakeBle::new(&[1, 11]);
-        let dialled = TcpServer::dial_patiently(&&ble, &info(&file)).await;
+        let dialled = TcpServer::dial_patiently(&&ble, &info(&file), false).await;
         assert!(dialled.is_ok());
         assert_eq!(*ble.dialled.lock().unwrap(), [1, 11]);
 
         let (ble, _far) = FakeBle::new(&[1, 2]);
-        let dialled = TcpServer::dial_patiently(&&ble, &info(&file)).await;
+        let dialled = TcpServer::dial_patiently(&&ble, &info(&file), false).await;
         assert!(dialled.is_err());
         assert_eq!(*ble.dialled.lock().unwrap(), [1, 2, 1, 2, 1, 2]);
     }
@@ -784,7 +801,7 @@ mod tests {
             ble.scan = Duration::from_secs(scan);
             let ctk = CancellationToken::new();
             let start = Instant::now();
-            let send = server.send_to_nearby(async { Ok(&ble) }, ctk.clone(), info(&file));
+            let send = server.send_to_nearby(async { Ok(&ble) }, ctk.clone(), info(&file), false);
             let quit = async {
                 sleep(Duration::from_secs(2)).await;
                 ctk.cancel();
@@ -807,7 +824,8 @@ mod tests {
             let mut receiver = InboundRequest::new(theirs, "theirs".to_owned(), other);
             let start = Instant::now();
             let line = MigratableStream::Ble(ours);
-            let send = server.send_over_ble(CancellationToken::new(), info(&file), line, device());
+            let ctk = CancellationToken::new();
+            let send = server.send_over_ble(ctk, info(&file), false, line, device());
             let receive = async {
                 for _ in 0..steps {
                     receiver.handle().await.unwrap();
@@ -831,7 +849,8 @@ mod tests {
         let mut receiver = InboundRequest::new(theirs, "theirs".to_owned(), other.clone());
         let start = Instant::now();
         let line = MigratableStream::Ble(ours);
-        let send = server.send_over_ble(CancellationToken::new(), info(&file), line, device());
+        let ctk = CancellationToken::new();
+        let send = server.send_over_ble(ctk, info(&file), false, line, device());
         let receive = async { while receiver.handle().await.is_ok() {} };
         let user = async {
             sleep(Duration::from_secs(90)).await;
@@ -1109,6 +1128,29 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_forced_send_stays_forced_if_its_files_cannot_be_read_meanwhile() {
+        let (server, _ui) = server().await;
+        let lan = lan().await;
+        for card in [true, false] {
+            let file = TestFile::new(LARGE);
+            let (ble, far) = FakeBle::new(&[11]);
+            let si = SendInfo {
+                ble: card,
+                ..forced(&file, &lan)
+            };
+            // Once the way is chosen.
+            let adapter = async {
+                std::fs::remove_file(file.path())?;
+                Ok(&ble)
+            };
+            let send = server.connect_with(adapter, CancellationToken::new(), si);
+            let (sent, listed) = patiently(async { tokio::join!(send, mediums(far)) }).await;
+            assert!(sent.is_ok());
+            assert_eq!(listed, [8, 3, 10]);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn only_large_forced_sends_leave_out_the_lan() {
         let (server, _ui) = server().await;
         let (small, large) = (TestFile::new(10), TestFile::new(LARGE));
@@ -1124,7 +1166,7 @@ mod tests {
                 ..info(file)
             };
             let line = MigratableStream::Ble(ours);
-            let send = server.send_over_ble(CancellationToken::new(), si, line, device());
+            let send = server.send_over_ble(CancellationToken::new(), si, false, line, device());
             let (_, listed) = patiently(async { tokio::join!(send, mediums(far)) }).await;
             assert_eq!(listed, expected);
         }

@@ -57,6 +57,12 @@ static DEVICE_NAME: Lazy<RwLock<String>> =
 /// at this: it carries the choice made when the user picked the device.
 static FORCE_WIFI_DIRECT: Lazy<watch::Sender<bool>> = Lazy::new(|| watch::Sender::new(false));
 
+/// Whether sends may use Bluetooth: `PACKET_BLE_SEND=off` rules it out.
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+pub(crate) fn ble_send_enabled() -> bool {
+    !std::env::var("PACKET_BLE_SEND").is_ok_and(|v| v.eq_ignore_ascii_case("off"))
+}
+
 /// Wait until this machine has left every network it joined or hosted for a
 /// transfer, 30 s at most. A process that exits before leaves the temporary
 /// network behind.
@@ -346,10 +352,7 @@ impl RQS {
             // Discover phones on their Quick Share receive screen over BLE, so
             // they can be sent to without both devices being on the same Wi-Fi.
             // `PACKET_BLE_SEND=off` disables it.
-            if std::env::var("PACKET_BLE_SEND")
-                .map(|v| v.eq_ignore_ascii_case("off"))
-                .unwrap_or(false)
-            {
+            if !ble_send_enabled() {
                 info!("BLE recipient discovery: disabled by PACKET_BLE_SEND=off");
             } else {
                 let ble_sender = sender.clone();

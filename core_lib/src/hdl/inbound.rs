@@ -177,6 +177,12 @@ pub struct InboundRequest<S = TcpStream> {
     /// Host our own hotspot for the next upgrade attempt (no shared LAN with
     /// the sender, or the LAN offer already failed once).
     bwu_try_hotspot: bool,
+    /// Upgrade large payloads over a direct link only, never the LAN. What the
+    /// setting was when this receive started.
+    force_direct: bool,
+    /// Whether we have hosted a hotspot for this receive, or tried to.
+    #[cfg(all(feature = "experimental", target_os = "linux"))]
+    bwu_hosted: bool,
     /// Our own 4-byte Nearby Connections endpoint ID (for CLIENT_INTRODUCTION
     /// when joining a peer-hosted Wi-Fi Direct / hotspot upgrade).
     local_endpoint_id: Option<[u8; 4]>,
@@ -226,6 +232,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
             remote_ip: None,
             peer_can_host_wifi: false,
             bwu_try_hotspot: false,
+            force_direct: *crate::FORCE_WIFI_DIRECT.borrow(),
+            #[cfg(all(feature = "experimental", target_os = "linux"))]
+            bwu_hosted: false,
             local_endpoint_id: None,
             plaintext_channel: false,
             last_progress_emit: None,
@@ -1637,8 +1646,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
             self.bwu_pending = true;
             self.bwu_retry_at = None;
         }
+        let over_lan = self.bwu_tcp_port.is_none();
+        if self.force_direct && over_lan && self.total_bytes() > SMALL_RECEIVE_BYTES {
+            // The sender wouldn't leave the LAN for any other network now.
+            warn!("The sender connected over the LAN; receiving there without a direct link");
+        }
 
         Ok(())
+    }
+
+    fn total_bytes(&self) -> u64 {
+        let metadata = self.state.transfer_metadata.as_ref();
+        metadata.map(|m| m.total_bytes).unwrap_or(0)
     }
 
     async fn reject_transfer(
@@ -2199,7 +2218,9 @@ impl InboundRequest<crate::hdl::MigratableStream> {
         // connects to us over the network). Different or unknown network →
         // host a hotspot the phone joins. A failed attempt flips the choice
         // for the retry, so a wrong guess costs one round, never the transfer.
-        if self.bwu_attempts == 0 {
+        if self.force_direct {
+            self.bwu_try_hotspot = true;
+        } else if self.bwu_attempts == 0 {
             self.bwu_try_hotspot = match self.remote_ip {
                 Some(ip) => !crate::utils::same_subnet(ip),
                 None => crate::utils::listen_ipv4().is_none(),
@@ -2219,12 +2240,7 @@ impl InboundRequest<crate::hdl::MigratableStream> {
             // A small payload is over Bluetooth sooner than a hotspot comes
             // up, and bringing one up drops the Wi-Fi this machine is on --
             // which cut exactly those transfers short. Stay on Bluetooth.
-            let total_bytes = self
-                .state
-                .transfer_metadata
-                .as_ref()
-                .map(|m| m.total_bytes)
-                .unwrap_or(0);
+            let total_bytes = self.total_bytes();
             if total_bytes <= SMALL_RECEIVE_BYTES {
                 info!("BWU: {total_bytes}-byte payload; staying on Bluetooth, no hotspot");
                 return Ok(());
@@ -2554,6 +2570,14 @@ impl InboundRequest<crate::hdl::MigratableStream> {
                 return Ok(());
             }
         };
+        // Hosting takes this machine off its Wi-Fi, and in vain if the sender is
+        // busy with another device over the LAN. One try is enough.
+        if self.force_direct && std::mem::replace(&mut self.bwu_hosted, true) {
+            info!("BWU: hosted a hotspot before; leaving that to the sender from now on");
+            drop(lease);
+            self.hotspot_failed();
+            return Ok(());
+        }
 
         let mut times = UpgradeTimes::start();
         let start = async {

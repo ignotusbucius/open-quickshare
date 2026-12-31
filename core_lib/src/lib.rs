@@ -53,6 +53,10 @@ static CUSTOM_DOWNLOAD: Lazy<RwLock<Option<PathBuf>>> = Lazy::new(|| RwLock::new
 static DEVICE_NAME: Lazy<RwLock<String>> =
     Lazy::new(|| RwLock::new(sys_metrics::host::get_hostname().unwrap_or("Unknown device".into())));
 
+/// Whether large files are only received over a direct link. A send doesn't look
+/// at this: it carries the choice made when the user picked the device.
+static FORCE_WIFI_DIRECT: Lazy<watch::Sender<bool>> = Lazy::new(|| watch::Sender::new(false));
+
 /// Wait until this machine has left every network it joined or hosted for a
 /// transfer, 30 s at most. A process that exits before leaves the temporary
 /// network behind.
@@ -403,6 +407,14 @@ impl RQS {
         debug!("Setting the download path to {:?}", p);
         let mut guard = CUSTOM_DOWNLOAD.write().unwrap();
         *guard = p;
+    }
+
+    /// Receive files over 1 MB over a direct link only, even from a device on
+    /// the same network. Takes effect at once, except on a receive that has
+    /// already started. For sends, see [`SendInfo::force_direct`].
+    pub fn set_force_wifi_direct(&self, enabled: bool) {
+        debug!("Setting force Wi-Fi Direct to {enabled}");
+        FORCE_WIFI_DIRECT.send_if_modified(|on| std::mem::replace(on, enabled) != enabled);
     }
 
     /// For this to properly take effect,

@@ -14,6 +14,7 @@ use super::*;
 use crate::hdl::FakeNm;
 use crate::hdl::testing::*;
 use crate::hdl::{MigratableStream, OutboundRequest, ble_session_id};
+use crate::listen::BIND_LIST;
 use crate::location_nearby_connections::bandwidth_upgrade_negotiation_frame::EventType;
 use crate::location_nearby_connections::bandwidth_upgrade_negotiation_frame::upgrade_path_info::Medium;
 use crate::location_nearby_connections::v1_frame::FrameType;
@@ -41,6 +42,8 @@ fn keyed(
     ir.remote_ip = Some([203, 0, 113, 1]);
     ir.peer_can_host_wifi = true;
     ir.bwu_try_hotspot = true;
+    // Another test may just have the setting on.
+    ir.force_direct = false;
     (ir, nm)
 }
 
@@ -787,6 +790,94 @@ async fn a_long_hotspot_start_loses_no_payload() {
     assert!(content.iter().all(|b| *b == 5));
 }
 
+/// A receive from a device on our own network, as soon as the connection is up.
+fn on_our_lan(ir: &mut InboundRequest<MigratableStream>, force_direct: bool) {
+    ir.remote_ip = crate::utils::listen_ipv4();
+    ir.bwu_try_hotspot = false;
+    ir.bwu_pending = true;
+    ir.force_direct = force_direct;
+}
+
+fn is_upgrade(frame: &OfflineFrame) -> bool {
+    event(frame).is_some()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_forced_receive_never_offers_the_lan() {
+    let _our_lan = BIND_LIST.read().await;
+    let (mut ir, mut r) = receive();
+    on_our_lan(&mut ir, true);
+    let run = tokio::spawn(run(ir));
+    // Nothing before the user agrees, and then at once.
+    assert!(!hear(&mut r.peer, 10).await.iter().any(is_upgrade));
+    consent(&mut r, LARGE).await;
+    let start = Instant::now();
+    advance(&mut r, Stage::HostedWait, 25).await;
+    assert!(start.elapsed() < Duration::from_secs(1));
+    assert_eq!(r.nm.count("hotspot ifname"), 1);
+    r.peer.send(upgrade(EventType::UpgradeFailure, None)).await;
+
+    // From then on the sender is only asked to host, however it answers.
+    let mut failed = Instant::now();
+    for after in [6, 15, 30] {
+        requested(&mut r).await;
+        assert_eq!(failed.elapsed().as_secs(), after);
+        assert_eq!(r.nm.active().as_deref(), Some("Home"));
+        r.peer.send(upgrade(EventType::UpgradeFailure, None)).await;
+        failed = Instant::now();
+    }
+    assert!(!hear(&mut r.peer, 60).await.iter().any(is_upgrade));
+    assert_eq!(r.nm.count("hotspot ifname"), 1);
+    run.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_radio_in_use_does_not_lead_a_forced_receive_to_the_lan() {
+    let _our_lan = BIND_LIST.read().await;
+    let (mut ir, mut r) = receive();
+    on_our_lan(&mut ir, true);
+    let other = r.radio.lease().unwrap();
+    let run = tokio::spawn(run(ir));
+    consent(&mut r, LARGE).await;
+    assert!(!hear(&mut r.peer, 5).await.iter().any(is_upgrade));
+    drop(other);
+    requested(&mut r).await;
+    run.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_small_forced_receive_stays_on_bluetooth() {
+    let _our_lan = BIND_LIST.read().await;
+    let (mut ir, mut r) = receive();
+    on_our_lan(&mut ir, true);
+    let run = tokio::spawn(run(ir));
+    consent(&mut r, 1000).await;
+    assert!(!hear(&mut r.peer, 60).await.iter().any(is_upgrade));
+    assert_eq!(r.nm.count("nmcli"), 0);
+    r.peer.send(file_chunk(FILE, 1000, 0, vec![5; 1000])).await;
+    r.peer.send(file_chunk(FILE, 1000, 1000, Vec::new())).await;
+    assert_eq!(ended(run).await.0.state.state, TransferState::Finished);
+}
+
+#[tokio::test]
+async fn a_receive_keeps_the_setting_it_started_with() {
+    // The download path is shared by the process, other tests included.
+    let downloads = Some(std::env::temp_dir());
+    let rqs = crate::RQS::new(crate::Visibility::Invisible, None, downloads, None);
+    let (sender, _ui) = broadcast::channel(50);
+    let receive = || {
+        let (ours, _theirs) = tokio::io::duplex(64);
+        InboundRequest::new(ours, ID.to_owned(), sender.clone())
+    };
+    let before = receive();
+    rqs.set_force_wifi_direct(true);
+    let during = receive();
+    rqs.set_force_wifi_direct(false);
+    let after = receive();
+    let forced = [&before, &during, &after].map(|ir| ir.force_direct);
+    assert_eq!(forced, [false, true, false]);
+}
+
 /// A real sender and a real receiver, each with a Wi-Fi of its own. The
 /// receiver asks the sender to host, at 127.0.0.`n`.
 struct Pair {
@@ -805,6 +896,15 @@ struct Pair {
 const SEND_ID: &str = "ble://pair";
 
 async fn pair(n: u8) -> Pair {
+    pair_with(n, Duration::from_millis(100), |_, _| {}).await
+}
+
+/// The user accepts `after` a while.
+async fn pair_with(
+    n: u8,
+    after: Duration,
+    prepare: impl FnOnce(&mut OutboundRequest<MigratableStream>, &mut InboundRequest<MigratableStream>),
+) -> Pair {
     let (a, b) = tokio::io::duplex(64 * 1024);
     let (sender, _) = broadcast::channel(50);
     let (receiver, _) = broadcast::channel(50);
@@ -823,6 +923,7 @@ async fn pair(n: u8) -> Pair {
     let (mut ir, guest) = keyed(b, &receiver, false);
     // The one frame neither of them has sent at this point.
     ir.send_encrypted_frame(&paired_key_result()).await.unwrap();
+    prepare(&mut or, &mut ir);
 
     let send = tokio::spawn(async move {
         loop {
@@ -832,7 +933,7 @@ async fn pair(n: u8) -> Pair {
         }
     });
     let receive = tokio::spawn(run(ir));
-    sleep(Duration::from_millis(100)).await;
+    sleep(after).await;
     command(&receiver, ID, TransferAction::ConsentAccept);
     Pair {
         send,
@@ -861,6 +962,34 @@ async fn two_computers_move_to_a_direct_link() {
         std::fs::read(&p.copy.0).unwrap(),
         std::fs::read(&p.source.0).unwrap()
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn computers_on_one_network_use_a_direct_link_if_either_is_told_to() {
+    let _our_lan = BIND_LIST.read().await;
+    // The other user takes their time, while an unforced receiver offers its LAN
+    // address every few seconds.
+    for (forced_send, forced_receive) in [(true, false), (true, true), (false, true)] {
+        let p = pair_with(33, Duration::from_secs(40), |or, ir| {
+            or.set_force_direct(forced_send);
+            on_our_lan(ir, forced_receive);
+            if forced_send {
+                ir.remote_ip = None; // it doesn't say
+            }
+        })
+        .await;
+        let start = Instant::now();
+        let (ir, e) = ended(p.receive).await;
+        assert!(is_not_an_error(&e), "{e}");
+        assert_eq!(ir.state.state, TransferState::Finished);
+        assert!(ir.join_guard.is_some(), "not over a direct link");
+        assert!(start.elapsed() < Duration::from_secs(20));
+        drop(ir);
+        let (or, _) = patiently(p.send).await.unwrap();
+        assert_eq!(or.state.state, TransferState::Finished);
+        drop(or);
+        assert_eq!(std::fs::metadata(&p.copy.0).unwrap().len(), LARGE);
+    }
 }
 
 #[tokio::test(start_paused = true)]

@@ -1,6 +1,7 @@
 // End-to-end receive test: runs the full RQS service (mDNS + TCP + the new
 // 0xFEF3 BLE receiver advert), auto-accepts any incoming transfer, and logs the
 // state machine. Point a phone at "Packet Linux RX" and send a file.
+// PACKET_FORCE_DIRECT=on receives files over 1 MB over a direct link only.
 #[macro_use]
 extern crate log;
 
@@ -35,6 +36,9 @@ async fn main() -> Result<(), anyhow::Error> {
         None,
         Some(download_dir.clone()),
         Some(std::env::var("RQS_DEVICE_NAME").unwrap_or_else(|_| "Bazzite PC".to_string())),
+    );
+    rqs.set_force_wifi_direct(
+        std::env::var("PACKET_FORCE_DIRECT").is_ok_and(|v| v.eq_ignore_ascii_case("on")),
     );
     rqs.run().await?;
     println!(

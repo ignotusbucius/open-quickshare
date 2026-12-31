@@ -77,11 +77,14 @@ fn stopping_restores_the_previous_wifi() {
         );
         drop(joined);
 
-        // Same over a network of our own.
+        // Same over a network of our own. A second transfer must not touch it.
         allow_network_changes();
         let hosted = start_hotspot().await.unwrap();
         assert!(left_behind());
         take_log();
+        assert!(join_wifi("DIRECT-phone", "password").await.is_err());
+        assert!(start_hotspot().await.is_err());
+        assert_eq!(take_log(), "");
         RQS::default().begin_stop().await;
         assert!(!left_behind());
         assert_eq!(

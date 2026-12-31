@@ -6,10 +6,9 @@
 //! and tear it down when the transfer ends.
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
-use futures::future::join_all;
 use rand::RngExt;
 use tokio::process::Command;
 
@@ -18,17 +17,18 @@ const CON_NAME: &str = "packet-qs-hotspot";
 /// `sudo firewall-cmd --zone=nm-shared --add-port=61812/tcp`
 pub const HOTSPOT_TCP_PORT: u16 = 61812;
 
-/// The temporary networks that aren't undone yet. Quitting has to wait for
-/// them: the sessions holding the guards may run detached from the service, and
-/// exiting would cut their cleanup short.
+/// The temporary network, until it is undone. Only one at a time: a second one
+/// would take the interface from the first, and take that for the user's own.
+/// Quitting has to wait for it: the session holding the guard may run detached
+/// from the service, and exiting would cut its cleanup short.
 static CHANGES: Mutex<Changes> = Mutex::new(Changes {
     stopping: false,
-    live: Vec::new(),
+    current: None,
 });
 
 struct Changes {
     stopping: bool,
-    live: Vec<Arc<Change>>,
+    current: Option<Arc<Change>>,
 }
 
 fn changes() -> MutexGuard<'static, Changes> {
@@ -38,16 +38,39 @@ fn changes() -> MutexGuard<'static, Changes> {
 struct Change {
     /// The NetworkManager profile to delete, which also deactivates it.
     con_name: &'static str,
-    ifname: String,
-    /// UUID of the connection to bring back up afterwards. NetworkManager only
-    /// does that by itself for profiles that autoconnect.
-    prior: Option<String>,
+    /// Set before the first setup command.
+    origin: OnceLock<Origin>,
     /// To be undone: no further setup command may start.
     ended: AtomicBool,
     /// Held while a setup command runs.
     setup: tokio::sync::Mutex<()>,
     /// Held while undoing; true once that is done.
     undone: tokio::sync::Mutex<bool>,
+}
+
+struct Origin {
+    ifname: String,
+    /// UUID of the connection to bring back up afterwards. NetworkManager only
+    /// does that by itself for profiles that autoconnect.
+    prior: Option<String>,
+}
+
+impl Origin {
+    /// Whether the interface is on neither the temporary network nor the prior
+    /// one. The latter is still active if the setup didn't get far.
+    async fn user_switched(&self, con_name: &str) -> bool {
+        active_connection(&self.ifname)
+            .await
+            .is_some_and(|(uuid, name)| name != con_name && Some(&uuid) != self.prior.as_ref())
+    }
+
+    async fn restore(&self) {
+        if let Some(prior) = &self.prior
+            && let Err(e) = nmcli(&["connection", "up", "uuid", prior]).await
+        {
+            warn!("Network: couldn't go back to '{prior}': {e}");
+        }
+    }
 }
 
 impl Change {
@@ -65,12 +88,9 @@ impl Change {
         // command's task may belong to a runtime nobody drives any more.
         for _ in 0..50 {
             let idle = tokio::time::timeout(Duration::from_millis(200), self.setup.lock()).await;
-            // The prior connection is still active if the setup didn't get far.
-            user_switched = active_connection(&self.ifname)
-                .await
-                .is_some_and(|(uuid, name)| {
-                    name != self.con_name && Some(&uuid) != self.prior.as_ref()
-                });
+            if let Some(origin) = self.origin.get() {
+                user_switched = origin.user_switched(self.con_name).await;
+            }
             if let Err(e) = nmcli(&delete).await {
                 debug!("Network: {e}");
             }
@@ -79,17 +99,12 @@ impl Change {
             }
         }
         if user_switched {
-            info!(
-                "Network: {} was switched meanwhile, leaving it",
-                self.ifname
-            );
-        } else if let Some(prior) = &self.prior
-            && let Err(e) = nmcli(&["connection", "up", "uuid", prior]).await
-        {
-            warn!("Network: couldn't go back to '{prior}': {e}");
+            info!("Network: the user picked another one meanwhile, leaving it");
+        } else if let Some(origin) = self.origin.get() {
+            origin.restore().await;
         }
         *undone = true;
-        changes().live.retain(|c| !Arc::ptr_eq(c, &self));
+        changes().current = None;
         info!("Network: '{}' undone", self.con_name);
     }
 }
@@ -99,26 +114,27 @@ impl Change {
 struct NetworkChange(Arc<Change>);
 
 impl NetworkChange {
-    /// To be called before touching the network. Fails while stopping.
-    fn begin(
-        con_name: &'static str,
-        ifname: &str,
-        prior: Option<String>,
-    ) -> Result<Self, anyhow::Error> {
-        let mut changes = changes();
-        if changes.stopping {
-            anyhow::bail!("the service is stopping");
+    /// To be called before touching the network; also returns the Wi-Fi
+    /// interface to use. Waits for the cleanup after an ended transfer, but
+    /// fails while another one is using a temporary network, or when stopping.
+    async fn begin(con_name: &'static str) -> Result<(Self, String), anyhow::Error> {
+        let previous = changes().current.clone();
+        if let Some(previous) = previous.filter(|c| c.ended.load(Ordering::SeqCst)) {
+            previous.undo().await;
         }
-        let change = Arc::new(Change {
-            con_name,
-            ifname: ifname.to_string(),
+
+        let change = Self(reserve(con_name)?);
+        // Drop any stale instance first, so that it isn't what gets restored.
+        for stale in [CON_NAME, JOIN_CON_NAME] {
+            let _ = nmcli(&["connection", "delete", stale]).await;
+        }
+        let ifname = wifi_interface().await?;
+        let prior = active_connection(&ifname).await.map(|(uuid, _)| uuid);
+        let _ = change.0.origin.set(Origin {
+            ifname: ifname.clone(),
             prior,
-            ended: AtomicBool::new(false),
-            setup: Default::default(),
-            undone: Default::default(),
         });
-        changes.live.push(change.clone());
-        Ok(Self(change))
+        Ok((change, ifname))
     }
 
     /// Runs an nmcli command that sets the network up. On a task of its own:
@@ -160,18 +176,23 @@ impl Drop for NetworkChange {
     }
 }
 
-/// Waits until the networks of ended transfers are undone, so that a new one
-/// doesn't get in the way.
-async fn previous_changes_undone() {
-    let ended: Vec<_> = {
-        let changes = changes();
-        let ended = changes.live.iter();
-        ended
-            .filter(|c| c.ended.load(Ordering::SeqCst))
-            .cloned()
-            .collect()
-    };
-    join_all(ended.into_iter().map(Change::undo)).await;
+fn reserve(con_name: &'static str) -> Result<Arc<Change>, anyhow::Error> {
+    let mut changes = changes();
+    if changes.stopping {
+        anyhow::bail!("the service is stopping");
+    }
+    if changes.current.is_some() {
+        anyhow::bail!("another transfer is using a temporary network");
+    }
+    let change = Arc::new(Change {
+        con_name,
+        origin: OnceLock::new(),
+        ended: AtomicBool::new(false),
+        setup: Default::default(),
+        undone: Default::default(),
+    });
+    changes.current = Some(change.clone());
+    Ok(change)
 }
 
 /// Allows temporary networks again after [`undo_network_changes`].
@@ -180,19 +201,21 @@ pub fn allow_network_changes() {
 }
 
 /// Refuses new temporary networks from this call on. The returned future takes
-/// down the existing ones, and waits for those already being taken down. To be
-/// awaited before the process exits.
+/// down the existing one, or waits for that if already under way. To be awaited
+/// before the process exits.
 pub fn undo_network_changes() -> impl Future<Output = ()> + use<> {
-    let live = {
+    let current = {
         let mut changes = changes();
         changes.stopping = true;
-        changes.live.clone()
+        changes.current.clone()
     };
-    for change in &live {
+    if let Some(change) = &current {
         change.ended.store(true, Ordering::SeqCst);
     }
     async move {
-        join_all(live.into_iter().map(Change::undo)).await;
+        if let Some(change) = current {
+            change.undo().await;
+        }
     }
 }
 
@@ -249,31 +272,21 @@ async fn active_connection(ifname: &str) -> Option<(String, String)> {
     })
 }
 
-/// The Wi-Fi interface, and the UUID of the connection active on it.
-async fn wifi_interface() -> Result<(String, Option<String>), anyhow::Error> {
+async fn wifi_interface() -> Result<String, anyhow::Error> {
     let devs = nmcli(&["-t", "-f", "DEVICE,TYPE", "device"]).await?;
-    let ifname = devs
-        .lines()
+    devs.lines()
         .find_map(|l| l.strip_suffix(":wifi").map(str::to_owned))
-        .ok_or_else(|| anyhow::anyhow!("no Wi-Fi interface"))?;
-
-    let prior = active_connection(&ifname).await.map(|(uuid, _)| uuid);
-    Ok((ifname, prior))
+        .ok_or_else(|| anyhow::anyhow!("no Wi-Fi interface"))
 }
 
 /// Joins a peer-hosted Wi-Fi network (the phone's Wi-Fi Direct group appears
 /// as a WPA2 AP) and waits for an address. Takes the Wi-Fi interface off its
 /// current network for the duration; the guard restores it on drop.
 pub async fn join_wifi(ssid: &str, password: &str) -> Result<JoinGuard, anyhow::Error> {
-    previous_changes_undone().await;
-
-    // Drop any stale instance first, so that it isn't what gets restored.
-    let _ = nmcli(&["connection", "delete", JOIN_CON_NAME]).await;
-    let (ifname, prior) = wifi_interface().await?;
-
+    let (change, ifname) = NetworkChange::begin(JOIN_CON_NAME).await?;
     let guard = JoinGuard {
         ssid: ssid.to_string(),
-        change: NetworkChange::begin(JOIN_CON_NAME, &ifname, prior)?,
+        change,
     };
 
     // Create a profile directly instead of `device wifi connect`: the latter
@@ -390,11 +403,7 @@ async fn nmcli(args: &[&str]) -> Result<String, anyhow::Error> {
 /// credentials. Single-channel radios are taken off their current network for
 /// the duration; the guard restores it on drop.
 pub async fn start_hotspot() -> Result<HotspotGuard, anyhow::Error> {
-    previous_changes_undone().await;
-
-    // Drop any stale instance first, so that it isn't what gets restored.
-    let _ = nmcli(&["connection", "delete", CON_NAME]).await;
-    let (ifname, prior) = wifi_interface().await?;
+    let (change, ifname) = NetworkChange::begin(CON_NAME).await?;
 
     // Scoped: ThreadRng is !Send and must not live across an await.
     let (ssid, password) = {
@@ -410,7 +419,6 @@ pub async fn start_hotspot() -> Result<HotspotGuard, anyhow::Error> {
     };
 
     // 2.4GHz for reach and because every client supports it.
-    let change = NetworkChange::begin(CON_NAME, &ifname, prior)?;
     change
         .setup(&[
             "device", "wifi", "hotspot", "ifname", &ifname, "con-name", CON_NAME, "ssid", &ssid,

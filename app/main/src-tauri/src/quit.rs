@@ -85,23 +85,32 @@ pub fn quit_app(app_handle: &AppHandle) {
 /// Starts the service, or exits if asked to quit meanwhile: it is on the air
 /// before `run()` is done with Bluetooth, which can take a while.
 pub async fn start_service(mut rqs: RQS, quit_signal: &mut QuitSignal) -> (RQS, ServiceChannels) {
-    // On a task of its own, as connecting to D-Bus can block the thread.
+    // Off the worker threads: connecting to D-Bus can block, and the signal and
+    // the timeout below need a worker to be noticed.
     let quit = CancellationToken::new();
     let quitting = quit.clone();
-    let mut starting = tauri::async_runtime::spawn(async move {
-        tokio::select! {
-            started = rqs.run() => return Some((rqs, started.unwrap())),
-            _ = quitting.cancelled() => {}
-        }
-        rqs.stop().await;
-        None
+    let mut starting = tauri::async_runtime::spawn_blocking(move || {
+        tauri::async_runtime::block_on(async move {
+            tokio::select! {
+                started = rqs.run() => return Some((rqs, started.unwrap())),
+                _ = quitting.cancelled() => {}
+            }
+            rqs.stop().await;
+            None
+        })
     });
 
     tokio::select! {
         started = &mut starting => started.unwrap().expect("only cancelled below"),
         _ = quit_signal.recv() => {
             quit.cancel();
-            wait_stopped(async { let _ = starting.await; }).await;
+            wait_stopped(async {
+                // It may have finished starting at the same moment.
+                if let Ok(Some((mut rqs, _))) = starting.await {
+                    rqs.stop().await;
+                }
+            })
+            .await;
             std::process::exit(0);
         }
     }

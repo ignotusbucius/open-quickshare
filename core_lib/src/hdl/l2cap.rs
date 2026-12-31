@@ -117,6 +117,8 @@ const RECV_MTU: u16 = 4096;
 pub struct L2capServer {
     listener: bluer::l2cap::StreamListener,
     adapter: Arc<Adapter>,
+    /// The address of the adapter that the listener is bound to.
+    address: bluer::Address,
 }
 
 impl L2capServer {
@@ -134,8 +136,9 @@ impl L2capServer {
             key_size: 0,
         })?;
         socket.set_recv_mtu(RECV_MTU)?;
+        let address = adapter.address().await?;
         socket.bind(SocketAddr::new(
-            adapter.address().await?,
+            address,
             AddressType::LePublic,
             0, // let the kernel pick a dynamic PSM
         ))?;
@@ -146,6 +149,7 @@ impl L2capServer {
             Self {
                 listener,
                 adapter: Arc::new(adapter),
+                address,
             },
             psm,
         ))
@@ -159,7 +163,8 @@ impl L2capServer {
         // Of this adapter, as a sender dials the listener on it.
         let (power, adapter, stop) = (reach.clone(), self.adapter.clone(), ctk.clone());
         receives.tracker.spawn(async move {
-            stop.run_until_cancelled(power.follow_power(&adapter)).await;
+            stop.run_until_cancelled(power.follow_power(&adapter, self.address))
+                .await;
         });
         loop {
             tokio::select! {

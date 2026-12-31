@@ -308,11 +308,16 @@ impl BleReach {
     /// Follow whether the adapter is on. BlueZ keeps counting the advertisements
     /// of one that is off. One that is removed is never on again: our services
     /// went with it, even if it is plugged in again under the same name. So this
-    /// has to start with them, not when direct links are forced.
-    pub(crate) async fn follow_power(&self, adapter: &Adapter) {
+    /// has to start with them, not when direct links are forced. `bound` is the
+    /// address that the listener has: another adapter may have taken the name
+    /// even before this.
+    pub(crate) async fn follow_power(&self, adapter: &Adapter, bound: Address) {
         // Subscribed first: a change right after the look would be missed.
         match adapter.events().await {
-            Ok(events) => self.track_power(events, adapter.is_powered()).await,
+            Ok(events) => {
+                self.track_power(events, adapter.address(), bound, adapter.is_powered())
+                    .await;
+            }
             Err(e) => warn!("{INNER_NAME}: can't follow the adapter: {e}"),
         }
         self.set_powered(false);
@@ -321,8 +326,14 @@ impl BleReach {
     async fn track_power(
         &self,
         events: impl Stream<Item = AdapterEvent>,
+        address: impl Future<Output = bluer::Result<Address>>,
+        bound: Address,
         now: impl Future<Output = bluer::Result<bool>>,
     ) {
+        if !address.await.is_ok_and(|a| a == bound) {
+            warn!("{INNER_NAME}: the adapter was replaced");
+            return;
+        }
         self.set_powered(now.await.unwrap_or(false));
         let mut events = pin!(events);
         while let Some(event) = events.next().await {
@@ -563,7 +574,10 @@ mod tests {
             let s = status.borrow();
             seen.lock().unwrap().push((s.powered, s.generation));
         });
-        reach.track_power(events, async { Ok(true) }).await;
+        let address = async || Ok(MOUSE.peer);
+        reach
+            .track_power(events, address(), MOUSE.peer, async { Ok(true) })
+            .await;
         // Up from the start is no reason to advertise again, coming back is.
         let seen = seen.into_inner().unwrap();
         assert_eq!(seen, [(Some(true), 0), (Some(true), 0), (Some(false), 0)]);
@@ -571,8 +585,18 @@ mod tests {
         assert_eq!(status.borrow().generation, 1);
 
         let unknown = async { Err(std::io::Error::from(std::io::ErrorKind::NotFound).into()) };
-        reach.track_power(futures::stream::empty(), unknown).await;
+        reach
+            .track_power(futures::stream::empty(), address(), MOUSE.peer, unknown)
+            .await;
         assert_eq!(status.borrow().powered, Some(false));
+
+        // An adapter that the listener isn't bound to doesn't count at all.
+        let reach = BleReach::new(watch::channel(true).1);
+        let events = futures::stream::iter([powered(true)]);
+        reach
+            .track_power(events, address(), PHONE.peer, async { Ok(true) })
+            .await;
+        assert_eq!(reach.status().borrow().powered, None);
     }
 
     #[test]

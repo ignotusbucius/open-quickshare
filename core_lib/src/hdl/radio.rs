@@ -507,29 +507,22 @@ impl<T> Owner<T> {
         radio.start_return(turn);
         let mut prior = self.prior.take().filter(|_| self.activated);
         let ifname = std::mem::take(&mut self.ifname);
-        // The user may have picked a network since, which is then the one to
-        // stay on. Asked before ours is gone: after that, NetworkManager may
-        // pick one as well. If ours never came up, the interface can still be
-        // about to leave the network before.
-        if prior.is_some()
-            && let Ok(Some(c)) = radio.connection(&ifname).await
-            && self.profile != Some(c.name.as_str())
-        {
-            prior = prior.filter(|uuid| !up && *uuid == c.uuid);
-        }
         if let Some(profile) = self.profile {
             // Also deactivates it.
             let _ = self
                 .command(&["nmcli", "connection", "delete", profile])
                 .await;
         }
-        // A card that can't host is refused right away, with the network still
-        // up. Activating that again would interrupt it.
-        if !self.accepted
-            && prior.is_some()
+        // Connected with another network, the interface stays there: the user
+        // picked it since, or the activation was refused and it never left.
+        // Asked last, as deleting can take a while. Only if ours was accepted
+        // but never came up, it can still be about to leave the one before.
+        if prior.is_some()
             && let Ok(Some(c)) = radio.connection(&ifname).await
+            && self.profile != Some(c.name.as_str())
         {
-            prior = prior.filter(|uuid| *uuid != c.uuid);
+            let leaving = self.accepted && !up;
+            prior = prior.filter(|uuid| leaving && *uuid == c.uuid);
         }
         if let Some(prior) = &prior {
             let up = [
@@ -715,7 +708,10 @@ pub(crate) mod testing {
             } else if text.contains("connection delete") {
                 if s.active.as_ref() == Some(&last) {
                     s.active = None;
-                    s.leaving = Some((last.clone(), Instant::now() + s.deactivation));
+                    // It may not even have got to it yet.
+                    if left.is_none() {
+                        s.leaving = Some((last.clone(), Instant::now() + s.deactivation));
+                    }
                 }
                 if !s.profiles.remove(&last) {
                     bail!("unknown connection");
@@ -841,6 +837,37 @@ mod tests {
             radio.free().await;
             assert_eq!(nm.active().as_deref(), Some(picked));
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_link_given_up_while_leaving_the_network_goes_back() {
+        let (nm, radio) = FakeNm::new();
+        nm.set(|s| s.activation = Duration::from_secs(6));
+        // The interface is on its way off Home, but not there yet.
+        let host = start_hotspot(radio.lease().unwrap());
+        let limit = Duration::from_secs(1);
+        assert!(tokio::time::timeout(limit, host).await.is_err());
+        radio.free().await;
+        assert_eq!(nm.count("connection up uuid Home-uuid"), 1);
+        assert_eq!(nm.active().as_deref(), Some("Home"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_network_picked_during_the_clean_up_stays() {
+        let (nm, radio) = FakeNm::new();
+        let guard = start_hotspot(radio.lease().unwrap()).await.unwrap();
+        nm.set(|s| s.slow = vec![("connection delete", Duration::from_secs(4))]);
+        drop(guard);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(nm.has_profile(HOTSPOT));
+        nm.set(|s| {
+            s.profiles.insert("Cafe".to_owned());
+            s.active = Some("Cafe".to_owned());
+        });
+        radio.free().await;
+        assert!(!nm.has_profile(HOTSPOT));
+        assert_eq!(nm.active().as_deref(), Some("Cafe"));
+        assert_eq!(nm.count("connection up"), 0);
     }
 
     #[tokio::test(start_paused = true)]

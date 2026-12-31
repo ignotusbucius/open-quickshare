@@ -174,6 +174,11 @@ async fn connect_within(
         // A wired network or a VPN with an overlapping subnet must not take
         // the connection.
         if bind && let Err(e) = socket.bind_device(Some(ifname.as_bytes())) {
+            // Anything else means that the interface is gone, and the peer's
+            // network with it.
+            if e.raw_os_error() != Some(libc::EPERM) {
+                anyhow::bail!("can't connect over {ifname}: {e}");
+            }
             // Kernels before 5.7 want root for this.
             warn!("Join: can't bind the connection to {ifname}: {e}");
             bind = false;
@@ -315,6 +320,16 @@ mod tests {
         };
         let (tcp, _listener) = tokio::join!(connect_to_host(ip, port, "lo"), late);
         assert_eq!(tcp.unwrap().peer_addr().unwrap(), (ip, port).into());
+    }
+
+    #[tokio::test]
+    async fn does_not_connect_over_another_interface() {
+        let ip = Ipv4Addr::LOCALHOST;
+        let listener = tokio::net::TcpListener::bind((ip, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert!(connect_to_host(ip, port, "oqs-gone0").await.is_err());
+        let accepted = tokio::time::timeout(Duration::from_millis(100), listener.accept());
+        assert!(accepted.await.is_err());
     }
 
     #[tokio::test]

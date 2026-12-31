@@ -487,14 +487,24 @@ impl<T> Owner<T> {
 
         let (radio, turn) = (self.lease.radio.clone(), self.lease.turn);
         radio.start_return(turn);
+        let mut prior = self.prior.take().filter(|_| self.activated);
+        let ifname = std::mem::take(&mut self.ifname);
+        // The user may have picked a network since, which is then the one to
+        // stay on. Asked before ours is gone: after that, NetworkManager may
+        // pick one as well. If ours never came up, the interface can still be
+        // about to leave the network before.
+        if prior.is_some()
+            && let Ok(Some(c)) = radio.connection(&ifname).await
+            && self.profile != Some(c.name.as_str())
+        {
+            prior = prior.filter(|uuid| !up && *uuid == c.uuid);
+        }
         if let Some(profile) = self.profile {
             // Also deactivates it.
             let _ = self
                 .command(&["nmcli", "connection", "delete", profile])
                 .await;
         }
-        let mut prior = self.prior.take().filter(|_| self.activated);
-        let ifname = std::mem::take(&mut self.ifname);
         // A card that can't host is refused right away, with the network still
         // up. Activating that again would interrupt it.
         if !self.accepted
@@ -781,6 +791,34 @@ mod tests {
         radio.free().await;
         assert_eq!(nm.count("connection up uuid Home-uuid ifname lo"), 1);
         assert_eq!(nm.active().as_deref(), Some("Home"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_network_picked_during_the_link_stays() {
+        // The one from before, or another, with or without an IPv4 address.
+        for (picked, address) in [("Home", "127.0.0.1"), ("Cafe", "127.0.0.1"), ("Cafe", "")] {
+            let (nm, radio) = FakeNm::new();
+            let guard = start_hotspot(radio.lease().unwrap()).await.unwrap();
+            nm.set(|s| {
+                s.profiles.insert(picked.to_owned());
+                s.active = Some(picked.to_owned());
+                s.address = address.to_owned();
+            });
+            drop(guard);
+            radio.free().await;
+            assert_eq!(nm.count("connection up"), 0);
+            assert_eq!(nm.active().as_deref(), Some(picked));
+            assert!(!nm.has_profile(HOTSPOT));
+
+            // Nothing holds up the next send, and the next link returns here.
+            let start = Instant::now();
+            radio.back_on_network().await;
+            assert_eq!(start.elapsed(), Duration::ZERO);
+            nm.set(|s| s.address = "127.0.0.1".to_owned());
+            drop(start_hotspot(radio.lease().unwrap()).await.unwrap());
+            radio.free().await;
+            assert_eq!(nm.active().as_deref(), Some(picked));
+        }
     }
 
     #[tokio::test(start_paused = true)]

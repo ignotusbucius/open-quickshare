@@ -203,12 +203,13 @@ impl Radio {
         }
     }
 
-    /// The network `ifname` may still be on its way back to.
-    fn restoring(&self, ifname: &str) -> Option<String> {
+    /// The interface that may still be on its way back to a network, and the
+    /// UUID of that.
+    fn restoring(&self) -> Option<(String, String)> {
         let restore = self.restore.lock().unwrap();
         let restore = restore.as_ref()?;
-        (restore.ifname == ifname && restore.since.elapsed() < RETURN_LIMIT)
-            .then(|| restore.uuid.clone())
+        (restore.since.elapsed() < RETURN_LIMIT)
+            .then(|| (restore.ifname.clone(), restore.uuid.clone()))
     }
 
     /// What `ifname` is connected with.
@@ -405,6 +406,9 @@ impl<T> Owner<T> {
         profile: &'static str,
         own_profiles: &[&str],
     ) -> Result<(), anyhow::Error> {
+        // Asked first: it is forgotten once the interface is back, which can
+        // happen right after the look at the interface.
+        let restoring = self.lease.radio.restoring();
         let look_up = futures::future::join(
             self.command(&[
                 "nmcli",
@@ -422,7 +426,10 @@ impl<T> Owner<T> {
         self.prior = Some(wifi.uuid)
             .filter(|uuid| !uuid.is_empty() && !own_profiles.contains(&wifi.connection.as_str()))
             // The link before this one may be on its way down still.
-            .or_else(|| self.lease.radio.restoring(&self.ifname));
+            .or_else(|| {
+                let (_, uuid) = restoring.filter(|(ifname, _)| *ifname == self.ifname)?;
+                Some(uuid)
+            });
         self.profile = Some(profile);
         Ok(())
     }
@@ -546,13 +553,10 @@ impl<T> Owner<T> {
                 uuid: prior.clone(),
             });
         }
-        let returning = radio.status.borrow().returning;
         let profile = self.profile;
         drop(self); // the lease: what follows only watches
 
-        if prior.is_some()
-            && let Some((since, _)) = returning
-        {
+        if prior.is_some() {
             // Back means that a send can go out, which takes an address.
             let back = async || match radio.connection(&ifname).await {
                 Ok(Some(c)) if profile != Some(c.name.as_str()) => {
@@ -561,7 +565,9 @@ impl<T> Owner<T> {
                 }
                 _ => false,
             };
-            let _ = tokio::time::timeout_at(since + RETURN_LIMIT, async {
+            // For as long as the next link may still go by `restore`. A send
+            // that waits has a limit of its own.
+            let _ = tokio::time::timeout(RETURN_LIMIT, async {
                 while !back().await {
                     tokio::time::sleep(ACTIVATION_POLL).await;
                 }
@@ -894,6 +900,56 @@ mod tests {
         drop(start_hotspot(radio.lease().unwrap()).await.unwrap());
         radio.free().await;
         assert_eq!(nm.active(), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_return_that_ends_during_the_next_look_up_is_not_lost() {
+        let (nm, radio) = FakeNm::new();
+        let guard = join_wifi(radio.lease().unwrap(), "phone", "secret");
+        let guard = guard.await.unwrap();
+        nm.set(|s| {
+            s.deactivation = Duration::from_secs(3);
+            s.slow = vec![(
+                "connection delete packet-qs-hotspot",
+                Duration::from_secs(4),
+            )];
+        });
+        drop(guard);
+        radio.free().await;
+        // Sees the phone's network, and Home is back before it goes on.
+        drop(start_hotspot(radio.lease().unwrap()).await.unwrap());
+        radio.free().await;
+        assert_eq!(nm.count("connection up uuid Home-uuid"), 2);
+        assert_eq!(nm.active().as_deref(), Some("Home"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_return_is_noticed_as_well() {
+        let (nm, radio) = FakeNm::new();
+        let guard = join_wifi(radio.lease().unwrap(), "phone", "secret");
+        let guard = guard.await.unwrap();
+        nm.set(|s| {
+            s.activation = Duration::from_secs(3);
+            s.slow = vec![("connection up uuid", Duration::from_secs(14))];
+        });
+        let start = Instant::now();
+        drop(guard);
+        // A send doesn't wait any longer for that.
+        radio.back_on_network().await;
+        assert_eq!(start.elapsed(), RETURN_LIMIT);
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert_eq!(nm.active().as_deref(), Some("Home"));
+
+        // The user disconnects, and the next link follows soon after.
+        nm.set(|s| {
+            s.active = None;
+            s.activation = Duration::ZERO;
+            s.slow.clear();
+        });
+        drop(start_hotspot(radio.lease().unwrap()).await.unwrap());
+        radio.free().await;
+        assert_eq!(nm.active(), None);
+        assert_eq!(nm.count("connection up uuid"), 1);
     }
 
     #[tokio::test(start_paused = true)]

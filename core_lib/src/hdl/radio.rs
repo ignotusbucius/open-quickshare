@@ -10,7 +10,7 @@
 //! [`Link`]; dropping that, at any point, tells the owner to clean up.
 use std::net::Ipv4Addr;
 use std::pin::pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail};
@@ -46,8 +46,18 @@ struct Status {
     returning: Option<Instant>,
 }
 
+/// A network this machine was told to go back to.
+struct Restore {
+    since: Instant,
+    ifname: String,
+    uuid: String,
+}
+
 pub struct Radio {
     status: watch::Sender<Status>,
+    /// The latest one. NetworkManager only gets to it once the interface is off
+    /// the network before, and shows no sign of it until then.
+    restore: Mutex<Option<Restore>>,
     run: Box<dyn Fn(Vec<String>) -> Reply + Send + Sync>,
 }
 
@@ -84,6 +94,7 @@ impl Radio {
     fn new(run: impl Fn(Vec<String>) -> Reply + Send + Sync + 'static) -> Arc<Self> {
         Arc::new(Self {
             status: watch::Sender::new(Status::default()),
+            restore: Mutex::new(None),
             run: Box::new(run),
         })
     }
@@ -170,14 +181,22 @@ impl Radio {
         });
     }
 
-    /// What `ifname` is connected with, and the address it has there.
-    async fn connection(&self, ifname: &str) -> Result<Option<(String, Ipv4Addr)>, anyhow::Error> {
+    /// The network `ifname` may still be on its way back to.
+    fn restoring(&self, ifname: &str) -> Option<String> {
+        let restore = self.restore.lock().unwrap();
+        let restore = restore.as_ref()?;
+        (restore.ifname == ifname && restore.since.elapsed() < RETURN_LIMIT)
+            .then(|| restore.uuid.clone())
+    }
+
+    /// What `ifname` is connected with.
+    async fn connection(&self, ifname: &str) -> Result<Option<Connection>, anyhow::Error> {
         let out = self
             .command(&[
                 "nmcli",
                 "-t",
                 "-f",
-                "GENERAL.STATE,GENERAL.CONNECTION,IP4.ADDRESS",
+                "GENERAL.STATE,GENERAL.CONNECTION,GENERAL.CON-UUID,IP4.ADDRESS",
                 "device",
                 "show",
                 ifname,
@@ -212,8 +231,16 @@ fn parse_wifi_device(out: &str) -> Option<WifiDevice> {
     })
 }
 
-/// Reads `nmcli -t -f GENERAL.STATE,GENERAL.CONNECTION,IP4.ADDRESS device show`.
-fn parse_connection(out: &str) -> Option<(String, Ipv4Addr)> {
+/// A connection that is up.
+struct Connection {
+    name: String,
+    uuid: String,
+    /// Our address there.
+    address: Ipv4Addr,
+}
+
+/// Reads `nmcli -t -f GENERAL.STATE,... device show` for one interface.
+fn parse_connection(out: &str) -> Option<Connection> {
     let value = |field: &str| {
         out.lines()
             .find_map(|l| l.strip_prefix(field)?.split_once(':').map(|(_, v)| v))
@@ -222,8 +249,11 @@ fn parse_connection(out: &str) -> Option<(String, Ipv4Addr)> {
     if value("GENERAL.STATE")?.split(' ').next() != Some("100") {
         return None;
     }
-    let address = value("IP4.ADDRESS")?.split('/').next()?.parse().ok()?;
-    Some((value("GENERAL.CONNECTION")?.to_owned(), address))
+    Some(Connection {
+        name: value("GENERAL.CONNECTION")?.to_owned(),
+        uuid: value("GENERAL.CON-UUID")?.to_owned(),
+        address: value("IP4.ADDRESS")?.split('/').next()?.parse().ok()?,
+    })
 }
 
 /// The right to change what the Wi-Fi interface is connected to.
@@ -259,6 +289,7 @@ impl RadioLease {
             prior: None,
             profile: None,
             activated: false,
+            accepted: false,
         };
         (owner, link, ready)
     }
@@ -296,8 +327,10 @@ pub(crate) struct Owner<T> {
     prior: Option<String>,
     /// The profile to delete afterwards, once it may exist.
     profile: Option<&'static str>,
-    /// Whether the interface has been taken off its network.
+    /// Whether NetworkManager was asked to take the interface off its network.
     activated: bool,
+    /// Whether it agreed to.
+    accepted: bool,
 }
 
 impl<T> Owner<T> {
@@ -363,7 +396,9 @@ impl<T> Owner<T> {
         let wifi = parse_wifi_device(&devices?).ok_or_else(|| anyhow!("no Wi-Fi interface"))?;
         self.ifname = wifi.ifname;
         self.prior = Some(wifi.uuid)
-            .filter(|uuid| !uuid.is_empty() && !own_profiles.contains(&wifi.connection.as_str()));
+            .filter(|uuid| !uuid.is_empty() && !own_profiles.contains(&wifi.connection.as_str()))
+            // The link before this one may be on its way down still.
+            .or_else(|| self.lease.radio.restoring(&self.ifname));
         self.profile = Some(profile);
         Ok(())
     }
@@ -392,6 +427,7 @@ impl<T> Owner<T> {
         self.still_wanted()?;
         self.activated = true;
         self.change(line).await?;
+        self.accepted = true;
         let up = tokio::time::timeout(ACTIVATION_LIMIT, self.wait_connected());
         self.unless_let_go(up)
             .await?
@@ -403,10 +439,10 @@ impl<T> Owner<T> {
         let ours = format!("{profile}:");
         loop {
             // The address alone would do for the network we are leaving, too.
-            if let Ok(Some((name, address))) = self.lease.radio.connection(&self.ifname).await
-                && name == profile
+            if let Ok(Some(c)) = self.lease.radio.connection(&self.ifname).await
+                && c.name == profile
             {
-                return Ok(address);
+                return Ok(c.address);
             }
             // NetworkManager lists an activation from the moment it accepts
             // it; one that is no longer listed has failed.
@@ -442,8 +478,16 @@ impl<T> Owner<T> {
                 .command(&["nmcli", "connection", "delete", profile])
                 .await;
         }
-        let prior = self.prior.take().filter(|_| self.activated);
+        let mut prior = self.prior.take().filter(|_| self.activated);
         let ifname = std::mem::take(&mut self.ifname);
+        // A card that can't host is refused right away, with the network still
+        // up. Activating that again would interrupt it.
+        if !self.accepted
+            && prior.is_some()
+            && let Ok(Some(c)) = radio.connection(&ifname).await
+        {
+            prior = prior.filter(|uuid| *uuid != c.uuid);
+        }
         if let Some(prior) = &prior {
             let up = [
                 "nmcli",
@@ -459,6 +503,11 @@ impl<T> Owner<T> {
             if let Err(e) = self.command(&up).await {
                 warn!("Radio: couldn't go back to the previous network: {e}");
             }
+            *radio.restore.lock().unwrap() = Some(Restore {
+                since: Instant::now(),
+                ifname: ifname.clone(),
+                uuid: prior.clone(),
+            });
         }
         drop(self); // the lease: what follows only watches
 
@@ -479,7 +528,6 @@ impl<T> Owner<T> {
 #[cfg(test)]
 pub(crate) mod testing {
     use std::collections::HashSet;
-    use std::sync::Mutex;
 
     use super::*;
 
@@ -492,6 +540,8 @@ pub(crate) mod testing {
         pub connected_at: Instant,
         /// The connection before, which the interface has until then.
         leaving: Option<(String, Instant)>,
+        /// How long the interface stays on a network whose profile is deleted.
+        pub deactivation: Duration,
         /// How long an activation takes.
         pub activation: Duration,
         /// How many activations of our own fail before one works.
@@ -514,6 +564,7 @@ pub(crate) mod testing {
                 active: Some("Home".to_owned()),
                 connected_at: Instant::now(),
                 leaving: None,
+                deactivation: Duration::ZERO,
                 activation: Duration::ZERO,
                 failed_activations: 0,
                 slow: Vec::new(),
@@ -571,10 +622,16 @@ pub(crate) mod testing {
                 line[at + 1].clone()
             };
             let activate = |s: &mut State, name: String| {
-                s.connected_at = Instant::now() + s.activation;
-                // NetworkManager takes a while to let go of the old one.
-                let left_at = Instant::now() + s.activation / 2;
-                s.leaving = s.active.take().map(|old| (old, left_at));
+                let now = Instant::now();
+                let start = if let Some(old) = s.active.take() {
+                    // NetworkManager takes a while to let go of the old one.
+                    s.leaving = Some((old, now + s.activation / 2));
+                    now
+                } else {
+                    // Waits until the deleted one is down.
+                    s.leaving.as_ref().map_or(now, |(_, at)| now.max(*at))
+                };
+                s.connected_at = start + s.activation;
                 if name != "Home" && s.failed_activations > 0 {
                     s.failed_activations -= 1;
                     s.active = None;
@@ -582,9 +639,13 @@ pub(crate) mod testing {
                     s.active = Some(name);
                 }
             };
+            let left = s.leaving.as_ref().filter(|(_, at)| Instant::now() < *at);
+            let left = left.map(|(old, _)| old.clone());
             Ok(if text.ends_with("device show") {
-                let name = s.active.clone().unwrap_or_default();
-                let uuid = s.active.as_ref().map(|a| format!("{a}-uuid"));
+                // Not what it is told to connect to next.
+                let name = left.or(s.active.clone());
+                let uuid = name.as_ref().map(|a| format!("{a}-uuid"));
+                let name = name.unwrap_or_default();
                 format!(
                     "GENERAL.DEVICE:eth0\nGENERAL.TYPE:ethernet\nGENERAL.CONNECTION:Wired\n\
                      GENERAL.CON-UUID:Wired-uuid\n\nGENERAL.DEVICE:lo\nGENERAL.TYPE:wifi\n\
@@ -597,6 +658,7 @@ pub(crate) mod testing {
             } else if text.contains("connection delete") {
                 if s.active.as_ref() == Some(&last) {
                     s.active = None;
+                    s.leaving = Some((last.clone(), Instant::now() + s.deactivation));
                 }
                 if !s.profiles.remove(&last) {
                     bail!("unknown connection");
@@ -622,15 +684,17 @@ pub(crate) mod testing {
                 activate(s, name);
                 String::new()
             } else if text.contains("device show") {
-                let left = s.leaving.as_ref().filter(|(_, at)| Instant::now() < *at);
-                match left.map(|(old, _)| old).or(s.active.as_ref()) {
+                match left.as_ref().or(s.active.as_ref()) {
+                    Some(name) if left.is_some() && !s.profiles.contains(name) => {
+                        format!("GENERAL.STATE:110 (deactivating)\nGENERAL.CONNECTION:{name}\n")
+                    }
                     Some(name) if left.is_some() => format!(
                         "GENERAL.STATE:100 (connected)\nGENERAL.CONNECTION:{name}\n\
-                         IP4.ADDRESS[1]:192.168.1.5/24\n"
+                         GENERAL.CON-UUID:{name}-uuid\nIP4.ADDRESS[1]:192.168.1.5/24\n"
                     ),
                     Some(name) if Instant::now() >= s.connected_at => format!(
                         "GENERAL.STATE:100 (connected)\nGENERAL.CONNECTION:{name}\n\
-                         IP4.ADDRESS[1]:{}/8\n",
+                         GENERAL.CON-UUID:{name}-uuid\nIP4.ADDRESS[1]:{}/8\n",
                         s.address
                     ),
                     Some(name) => {
@@ -657,12 +721,12 @@ mod tests {
     #[test]
     fn reads_the_state_of_an_interface() {
         let show = "GENERAL.STATE:100 (verbunden)\nGENERAL.CONNECTION:my:net\n\
-                    IP4.ADDRESS[1]:10.42.0.1/24\nIP4.ADDRESS[2]:10.43.0.1/24\n";
-        let (name, address) = parse_connection(show).unwrap();
-        assert_eq!((name.as_str(), address), ("my:net", [10, 42, 0, 1].into()));
-        assert!(
-            parse_connection("GENERAL.STATE:100 (connected)\nGENERAL.CONNECTION:a\n").is_none()
-        );
+                    GENERAL.CON-UUID:1111\nIP4.ADDRESS[1]:10.42.0.1/24\n\
+                    IP4.ADDRESS[2]:10.43.0.1/24\n";
+        let c = parse_connection(show).unwrap();
+        assert_eq!((&*c.name, &*c.uuid), ("my:net", "1111"));
+        assert_eq!(c.address, Ipv4Addr::new(10, 42, 0, 1));
+        assert!(parse_connection(&show.replace("IP4", "IP6")).is_none());
         let connecting = show.replace("100", "70");
         assert!(parse_connection(&connecting).is_none());
     }
@@ -691,6 +755,36 @@ mod tests {
         radio.free().await;
         assert_eq!(nm.count("connection up uuid Home-uuid ifname lo"), 1);
         assert_eq!(nm.active().as_deref(), Some("Home"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_hotspot_leaves_the_network_alone() {
+        let (nm, radio) = FakeNm::new();
+        nm.set(|s| s.failing = vec!["device wifi hotspot"]);
+        assert!(start_hotspot(radio.lease().unwrap()).await.is_err());
+        radio.free().await;
+        assert_eq!(nm.count("connection up"), 0);
+        assert_eq!(nm.active().as_deref(), Some("Home"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_link_right_after_another_still_goes_back() {
+        let (nm, radio) = FakeNm::new();
+        nm.set(|s| s.deactivation = Duration::from_secs(3));
+        let guard = join_wifi(radio.lease().unwrap(), "phone", "secret");
+        drop(guard.await.unwrap());
+        radio.free().await;
+        // The interface is still on the phone's network.
+        drop(start_hotspot(radio.lease().unwrap()).await.unwrap());
+        radio.free().await;
+        assert_eq!(nm.active().as_deref(), Some("Home"));
+
+        // Long after that it is the user's choice to be on none.
+        tokio::time::sleep(RETURN_LIMIT).await;
+        nm.set(|s| s.active = None);
+        drop(start_hotspot(radio.lease().unwrap()).await.unwrap());
+        radio.free().await;
+        assert_eq!(nm.active(), None);
     }
 
     #[tokio::test(start_paused = true)]

@@ -22,7 +22,7 @@ use super::{
 #[cfg(all(feature = "experimental", target_os = "linux"))]
 use super::{
     Radio, RadioLease, UpgradeTimes, accept_introduction, connect_to_host, ends_session,
-    introduce_ourselves, is_not_an_error, keepalive_ticks, peer_closed,
+    introduce_ourselves, introduction_acknowledged, is_not_an_error, keepalive_ticks, peer_closed,
 };
 use crate::channel::{self, ChannelMessage, MessageClient, TransferAction, TransferKind};
 use crate::hdl::TextPayloadInfo;
@@ -2478,11 +2478,20 @@ impl InboundRequest<crate::hdl::MigratableStream> {
         info!(
             "BWU: phone hosts {medium:?} '{ssid}' (gateway {gateway}:{port}, freq {freq} MHz, unencrypted={offer_disables_enc}); joining"
         );
+        let intro = Self::bwu_frame(
+            EventType::ClientIntroduction,
+            None,
+            Some(ClientIntroduction {
+                endpoint_id: Some(String::from_utf8_lossy(&local_eid).to_string()),
+                supports_disabling_encryption: Some(offer_disables_enc),
+            }),
+        );
         let connect = async {
             let guard = crate::hdl::join_wifi(lease, &ssid, &password).await?;
             times.join = times.lap();
-            let tcp = connect_to_host(gw, port, &guard.ifname).await?;
+            let mut tcp = connect_to_host(gw, port, &guard.ifname).await?;
             times.connect = times.lap();
+            introduce_ourselves(&mut tcp, &intro).await?;
             Ok::<_, anyhow::Error>((guard, tcp))
         };
         let (guard, mut tcp) = match self.while_serving(connect).await? {
@@ -2497,15 +2506,9 @@ impl InboundRequest<crate::hdl::MigratableStream> {
         let _ = tcp.set_nodelay(true);
         info!("BWU: connected outbound to phone at {gw}:{port} over '{ssid}'");
 
-        let intro = Self::bwu_frame(
-            EventType::ClientIntroduction,
-            None,
-            Some(ClientIntroduction {
-                endpoint_id: Some(String::from_utf8_lossy(&local_eid).to_string()),
-                supports_disabling_encryption: Some(offer_disables_enc),
-            }),
-        );
-        introduce_ourselves(&mut tcp, &intro, wants_ack).await?;
+        if wants_ack {
+            introduction_acknowledged(&mut tcp).await?;
+        }
         times.introduction = times.lap();
 
         // Drain the BLE channel while it's still encrypted, then close & swap.

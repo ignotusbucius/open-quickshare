@@ -169,29 +169,36 @@ fn is_introduction(data: &[u8]) -> bool {
     })
 }
 
-/// Introduce ourselves on a new channel the peer listens on. From here on the
-/// peer may already have switched to it, so any failure ends the session: the
-/// old channel can't be relied on any more.
-pub(crate) async fn introduce_ourselves<S: AsyncRead + AsyncWrite + Unpin>(
-    stream: &mut S,
+/// Introduce ourselves on a new channel the peer listens on. If this fails, the
+/// peer can't have read all of it and is still on the old channel: the new one
+/// is of no use, like one that couldn't be connected.
+pub(crate) async fn introduce_ourselves<W: AsyncWrite + Unpin>(
+    stream: &mut W,
     introduction: &OfflineFrame,
-    wants_ack: bool,
 ) -> Result<(), anyhow::Error> {
-    let introduce = async {
-        send_plain_frame(stream, &introduction.encode_to_vec()).await?;
-        // Only sent by a peer that announced it. Left unread, it would be taken
-        // for the first frame of the session on this channel.
-        if wants_ack {
-            let answer = read_plain_frame(stream).await?;
-            // Google's has no body.
-            let event = upgrade_frame(&answer).map(|f| f.event_type());
-            if event != Some(EventType::ClientIntroductionAck) {
-                return Err(anyhow!("not a CLIENT_INTRODUCTION_ACK"));
-            }
+    let introduction = introduction.encode_to_vec();
+    tokio::time::timeout(INTRODUCTION_LIMIT, send_plain_frame(stream, &introduction))
+        .await
+        .map_err(|_| anyhow!("couldn't introduce ourselves in time"))?
+}
+
+/// Wait for the peer's answer to our introduction. Only sent by a peer that
+/// announced it; left unread, it would be taken for the first frame of the
+/// session on this channel. The peer may have switched to the new channel by
+/// now, so any failure ends the session: the old one can't be relied on.
+pub(crate) async fn introduction_acknowledged<R: AsyncRead + Unpin>(
+    stream: &mut R,
+) -> Result<(), anyhow::Error> {
+    let answer = async {
+        let answer = read_plain_frame(stream).await?;
+        // Google's has no body.
+        let event = upgrade_frame(&answer).map(|f| f.event_type());
+        if event != Some(EventType::ClientIntroductionAck) {
+            return Err(anyhow!("not a CLIENT_INTRODUCTION_ACK"));
         }
         Ok(())
     };
-    match tokio::time::timeout(INTRODUCTION_LIMIT, introduce).await {
+    match tokio::time::timeout(INTRODUCTION_LIMIT, answer).await {
         Ok(r) => r.map_err(|e| e.context(SessionLost)),
         Err(_) => Err(anyhow!("introduction not acknowledged in time").context(SessionLost)),
     }
@@ -264,5 +271,27 @@ impl std::fmt::Display for UpgradeTimes {
             "join {} ms, connect {} ms, introduction {} ms, drain {} ms",
             self.join, self.connect, self.introduction, self.drain
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn an_introduction_that_does_not_get_through_leaves_the_session_alone() {
+        let introduction = OfflineFrame {
+            version: Some(1),
+            v1: None,
+        };
+        let (mut reset, peer) = tokio::io::duplex(64);
+        drop(peer);
+        let (mut stalled, _peer) = tokio::io::duplex(2);
+        for channel in [&mut reset, &mut stalled] {
+            let e = introduce_ourselves(channel, &introduction)
+                .await
+                .unwrap_err();
+            assert!(!ends_session(&e), "{e}");
+        }
     }
 }

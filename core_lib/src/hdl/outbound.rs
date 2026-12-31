@@ -21,7 +21,8 @@ use tokio::sync::broadcast::Sender;
 use super::info::{InternalFileInfo, TransferMetadata, TransferPayload, TransferPayloadKind};
 use super::{
     Commands, GOODBYE_LIMIT, InnerState, SessionLost, TransferState, UpgradeTimes, WRITE_LIMIT,
-    ends_session, introduce_ourselves, keepalive_ticks, peer_closed, progress_due,
+    ends_session, introduce_ourselves, introduction_acknowledged, keepalive_ticks, peer_closed,
+    progress_due,
 };
 #[cfg(all(feature = "experimental", target_os = "linux"))]
 use super::{Radio, accept_introduction, connect_to_host};
@@ -1262,7 +1263,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                                 )
                                 .await
                                 {
-                                    Ok(Ok(s)) => Ok(s),
+                                    Ok(Ok(mut s)) => {
+                                        introduce_ourselves(&mut s, &self.introduction())
+                                            .await
+                                            .map(|()| s)
+                                            .map_err(|e| e.to_string())
+                                    }
                                     Ok(Err(e)) => Err(e.to_string()),
                                     Err(_) => {
                                         Err(format!("timed out after {}ms", timeout.as_millis()))
@@ -1472,11 +1478,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
             return Ok(false);
         };
         let mut times = UpgradeTimes::start();
+        let intro = self.introduction();
         let connect = async {
             let guard = crate::hdl::join_wifi(lease, ssid, password).await?;
             times.join = times.lap();
-            let tcp = connect_to_host(gw, port, &guard.ifname).await?;
+            let mut tcp = connect_to_host(gw, port, &guard.ifname).await?;
             times.connect = times.lap();
+            introduce_ourselves(&mut tcp, &intro).await?;
             Ok::<_, anyhow::Error>((guard, tcp))
         };
         let (guard, tcp) = match self.while_serving(connect).await? {
@@ -1555,27 +1563,33 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
         Ok(())
     }
 
-    /// Common tail of a client-role upgrade: introduce ourselves on the new TCP
-    /// channel, drain the BLE channel, and swap the socket.
+    /// What we introduce ourselves with on a new channel (plaintext).
+    fn introduction(&self) -> OfflineFrame {
+        use location_nearby_connections::bandwidth_upgrade_negotiation_frame::{
+            ClientIntroduction, EventType,
+        };
+        Self::bwu_frame(
+            EventType::ClientIntroduction,
+            None,
+            Some(ClientIntroduction {
+                endpoint_id: Some(String::from_utf8_lossy(&self.endpoint_id).to_string()),
+                supports_disabling_encryption: Some(self.bwu_offer_disables_encryption),
+            }),
+        )
+    }
+
+    /// Common tail of a client-role upgrade, once we have introduced ourselves
+    /// on the new TCP channel: drain the BLE channel, and swap the socket.
     async fn finish_upgrade_over(
         &mut self,
         mut tcp: tokio::net::TcpStream,
         wants_ack: bool,
         mut times: UpgradeTimes,
     ) -> Result<bool, anyhow::Error> {
-        use location_nearby_connections::bandwidth_upgrade_negotiation_frame::EventType;
-
         let _ = tcp.set_nodelay(true);
-        // Introduce ourselves on the new channel (plaintext).
-        let intro = Self::bwu_frame(
-            EventType::ClientIntroduction,
-            None,
-            Some(location_nearby_connections::bandwidth_upgrade_negotiation_frame::ClientIntroduction {
-                endpoint_id: Some(String::from_utf8_lossy(&self.endpoint_id).to_string()),
-                supports_disabling_encryption: Some(self.bwu_offer_disables_encryption),
-            }),
-        );
-        introduce_ourselves(&mut tcp, &intro, wants_ack).await?;
+        if wants_ack {
+            introduction_acknowledged(&mut tcp).await?;
+        }
         times.introduction = times.lap();
 
         // Drain the BLE channel: our LAST_WRITE, then respond to the phone's

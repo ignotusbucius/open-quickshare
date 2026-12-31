@@ -541,6 +541,8 @@ impl<A: BleAdapter> ReceiverAdvertiser<A> {
     /// timeout is 120s, and a hung call parked the advertiser for good once --
     /// with zero instances on the air and no error logged.
     const REGISTER_TIMEOUT: Duration = Duration::from_secs(15);
+    /// Hard cap on asking for that count before the registration is replaced.
+    const COUNT_LIMIT: Duration = Duration::from_secs(5);
     /// Delay before retrying a registration that outright failed.
     const RETRY: Duration = Duration::from_secs(3);
     /// Pause between dropping a consumed registration and registering anew.
@@ -654,13 +656,7 @@ impl<A: BleAdapter> ReceiverAdvertiser<A> {
                         // Watchdog: instances vanishing under us (a bluetoothd
                         // restart, a Release we never saw) would otherwise go
                         // unnoticed -- the handles we hold don't know.
-                        let live = self.adapter.registered().await;
-                        if live < handles.len() {
-                            warn!(
-                                "{RX_INNER_NAME}: only {live} advertising instance(s) on the adapter, expected {}; re-registering",
-                                handles.len()
-                            );
-                            reach.gatt_in_doubt();
+                        if self.adapter.registered().await < handles.len() {
                             break;
                         }
                         reach.find_connections(&self.adapter, &ctk).await;
@@ -673,6 +669,20 @@ impl<A: BleAdapter> ReceiverAdvertiser<A> {
                             break;
                         }
                     }
+                }
+            }
+
+            // Whatever the reason was: new advertisements would hide that
+            // bluetoothd was restarted.
+            let live = tokio::time::timeout(Self::COUNT_LIMIT, self.adapter.registered());
+            if let Some(live) = ctk.run_until_cancelled(live).await {
+                let live = live.unwrap_or(0);
+                if live < handles.len() {
+                    warn!(
+                        "{RX_INNER_NAME}: only {live} advertising instance(s) on the adapter, expected {}; re-registering",
+                        handles.len()
+                    );
+                    reach.gatt_in_doubt();
                 }
             }
 
@@ -1078,6 +1088,25 @@ mod tests {
         assert_eq!(s.adapter.registrations(), 4);
         assert!(!s.found());
         assert!(s.reach.status().borrow().gatt.is_none());
+
+        // Also if they are renewed for another reason before the regular check,
+        // whether direct links are forced by then or only later.
+        for forced_first in [true, false] {
+            let s = setup(false, |_| {}).await;
+            s.adapter.set(|a| a.vanished = true);
+            if forced_first {
+                s.forced.send_replace(true);
+            } else {
+                s.cycle.notify_one();
+            }
+            seconds(1).await;
+            s.adapter.set(|a| a.vanished = false);
+            seconds(5).await;
+            s.forced.send_replace(true);
+            seconds(30).await;
+            assert!(!s.found());
+            assert!(s.reach.status().borrow().gatt.is_none());
+        }
     }
 
     #[tokio::test(start_paused = true)]

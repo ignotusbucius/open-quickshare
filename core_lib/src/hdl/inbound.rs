@@ -1,6 +1,6 @@
-use std::fs::File;
+use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::FileExt;
-use std::path::PathBuf;
+use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, anyhow};
@@ -16,7 +16,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::broadcast::{Receiver, Sender};
 
-use super::{InnerState, TransferState};
+use super::{InnerState, TransferState, file_name};
 use crate::channel::{self, ChannelMessage, MessageClient, TransferAction, TransferKind};
 use crate::hdl::TextPayloadInfo;
 use crate::hdl::info::{InternalFileInfo, TransferMetadata, TransferPayload, TransferPayloadKind};
@@ -46,50 +46,24 @@ type HmacSha256 = Hmac<Sha256>;
 const SANE_FRAME_LENGTH: i32 = 5 * 1024 * 1024;
 const SANITY_DURATION: Duration = Duration::from_micros(10);
 
-#[cfg(test)]
-mod dest_name_tests {
-    use super::dest_file_name;
-
-    #[test]
-    fn fixes_generic_extension_from_mime() {
-        // The observed case: a PDF sent as a .tmp cache file.
-        assert_eq!(
-            dest_file_name("cache123.tmp", "application/pdf"),
-            "cache123.pdf"
-        );
-        // No extension + a known MIME type → gains the right one.
-        assert!(dest_file_name("noext", "application/pdf").ends_with(".pdf"));
-        // A good, specific extension is left alone.
-        assert_eq!(dest_file_name("photo.jpg", "image/jpeg"), "photo.jpg");
-        assert_eq!(dest_file_name("real.pdf", "application/pdf"), "real.pdf");
-        // Unknown/default MIME type → keep the sender's name untouched.
-        assert_eq!(
-            dest_file_name("data.tmp", "application/octet-stream"),
-            "data.tmp"
-        );
-    }
+/// What the name of a file is decided from.
+#[derive(Debug)]
+struct IncomingFile {
+    payload_id: i64,
+    /// Raw `FileMetadata.name`.
+    intro_name: String,
+    /// The name the user was asked about, before any clash suffix.
+    provisional: String,
+    /// Only the first frame of a payload can give a better name.
+    header_seen: bool,
 }
 
-/// Pick the on-disk name for a received file: keep the sender's name, but if its
-/// extension is missing or generic (e.g. a `.tmp` cache file), fix it from the
-/// declared MIME type so e.g. a PDF sent as `cache123.tmp` lands as `cache123.pdf`.
-fn dest_file_name(name: &str, mime_type: &str) -> String {
-    let path = std::path::Path::new(name);
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase());
-    let generic = matches!(
-        ext.as_deref(),
-        None | Some("tmp") | Some("bin") | Some("dat")
-    );
-    if !generic || mime_type.is_empty() || mime_type == "application/octet-stream" {
-        return name.to_string();
-    }
-    match mime_guess::get_mime_extensions_str(mime_type).and_then(|exts| exts.first()) {
-        Some(good) => path.with_extension(good).to_string_lossy().into_owned(),
-        None => name.to_string(),
-    }
+/// The name of a created file, as shown to the user.
+fn saved_name(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// If `buf` begins with a complete `[len][OfflineFrame]` that is a bandwidth-upgrade
@@ -204,6 +178,9 @@ pub struct InboundRequest<S = TcpStream> {
     pub state: InnerState,
     sender: Sender<ChannelMessage>,
     receiver: Receiver<ChannelMessage>,
+    /// All files of the transfer, in the order of the introduction, which is
+    /// also the order of the names in `payload` and of `saved_paths`.
+    incoming_files: Vec<IncomingFile>,
     /// Set (BLE sessions) to enable offering a Wi-Fi bandwidth upgrade once the
     /// encrypted connection is established.
     bwu_tcp_port: Option<u16>,
@@ -264,6 +241,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
             sender,
             rx_buf: Vec::new(),
             receiver,
+            incoming_files: Vec::new(),
             bwu_tcp_port: None,
             bwu_pending: false,
             bwu_attempts: 0,
@@ -492,6 +470,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
                             debug!("inbound: got: {:?}", channel_msg);
                             match action {
                                 TransferAction::ConsentAccept => {
+                                    // The window and the notification both offer
+                                    // Accept; a second one would truncate the
+                                    // files already being written.
+                                    if self.state.state != TransferState::WaitingForUserConsent {
+                                        debug!("ignoring Accept in {:?}", self.state.state);
+                                        return Ok(());
+                                    }
                                     self.accept_transfer().await?;
                                 },
                                 TransferAction::ConsentDecline => {
@@ -980,6 +965,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
                     chunk.body.as_ref().map(|b| b.len()).unwrap_or(0)
                 );
 
+                // Before the chunk is counted: the bandwidth-upgrade loops log
+                // this error and go on, and AUTO_RESUME would skip the chunk.
+                if header.r#type() == payload_header::PayloadType::File {
+                    let accepted = self
+                        .state
+                        .transferred_files
+                        .get(&header.id())
+                        .ok_or_else(|| anyhow!("File payload ID ({}) is not known", header.id()))?
+                        .file
+                        .is_some();
+                    if !accepted {
+                        return Err(anyhow!("File payload ID ({}) is not accepted", header.id()));
+                    }
+                }
+
                 // Track chunk counts per payload for the AUTO_RESUME answer
                 // after a mid-transfer channel switch.
                 *self
@@ -1141,13 +1141,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
                         trace!("Processing PayloadType::File");
                         let payload_id = header.id();
 
-                        let file_internal = self
-                            .state
-                            .transferred_files
-                            .get_mut(&payload_id)
-                            .ok_or_else(|| {
-                                anyhow!("File payload ID ({}) is not known", payload_id)
-                            })?;
+                        let file_internal = self.state.transferred_files.get(&payload_id).unwrap();
 
                         let current_offset = file_internal.bytes_transferred;
                         if chunk.offset() != current_offset {
@@ -1167,7 +1161,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
                             ));
                         }
 
+                        self.apply_header_name(payload_id, header.file_name());
+
                         if !chunk.body().is_empty() {
+                            let file_internal =
+                                self.state.transferred_files.get_mut(&payload_id).unwrap();
                             file_internal
                                 .file
                                 .as_ref()
@@ -1412,6 +1410,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
             .as_ref()
             .ok_or_else(|| anyhow!("Missing required fields"))?;
 
+        let mut ids = HashSet::with_capacity(introduction.file_metadata.len());
+        if !introduction
+            .file_metadata
+            .iter()
+            .all(|file| ids.insert(file.payload_id()))
+        {
+            self.reject_transfer(None).await?;
+            return Err(anyhow!("Two files share a payload ID"));
+        }
+
         // No need to inform the channel here, we'll do it anyway with files info
         self.update_state(
             |e| {
@@ -1423,69 +1431,30 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
 
         if !introduction.file_metadata.is_empty() && introduction.text_metadata.is_empty() {
             trace!("process_introduction: handling file_metadata");
+            let download_dir = get_download_dir();
             let mut files_name = Vec::with_capacity(introduction.file_metadata.len());
-            let mut saved_paths = Vec::with_capacity(introduction.file_metadata.len());
             let mut total_bytes: u64 = 0;
 
             for file in &introduction.file_metadata {
-                let resolved_name = dest_file_name(file.name(), file.mime_type());
-                info!("File name: {} (as {})", file.name(), resolved_name);
+                let provisional = file_name::provisional(file.name(), file.mime_type());
+                info!("File name: {} (as {})", file.name(), provisional);
 
-                let mut dest = get_download_dir();
-                dest.push(&resolved_name);
-
-                info!("Destination: {:?}", dest);
-                if dest.exists() {
-                    let mut counter = 1;
-                    dest.pop();
-
-                    loop {
-                        // How name conflict resolution happens in most software,
-                        // lorem.txt
-                        // lorem (1).txt
-                        // ...
-                        let incremented_file_path = {
-                            let file_path = PathBuf::from(&resolved_name);
-
-                            let incremented_file_stem = format!(
-                                "{} ({counter})",
-                                file_path
-                                    .file_stem()
-                                    .and_then(|it| it.to_str())
-                                    .expect("Must be UTF-8 since Path is derived from String"),
-                            );
-
-                            let incremented_file_path =
-                                file_path.with_file_name(incremented_file_stem);
-
-                            file_path
-                                .extension()
-                                .map(|it| incremented_file_path.with_extension(it))
-                                .unwrap_or_else(|| incremented_file_path)
-                        };
-
-                        dest.push(incremented_file_path);
-                        if !dest.exists() {
-                            break;
-                        }
-                        dest.pop();
-                        counter += 1;
-                    }
-
-                    info!("New destination: {:?}", dest);
-                }
-
-                saved_paths.push(dest.to_string_lossy().into_owned());
                 let info = InternalFileInfo {
                     payload_id: file.payload_id(),
-                    file_url: dest,
+                    file_url: download_dir.join(&provisional),
                     bytes_transferred: 0,
                     total_size: file.size(),
                     file: None,
                 };
                 total_bytes += info.total_size as u64;
                 self.state.transferred_files.insert(file.payload_id(), info);
-                files_name.push(resolved_name.clone());
+                files_name.push(provisional.clone());
+                self.incoming_files.push(IncomingFile {
+                    payload_id: file.payload_id(),
+                    intro_name: file.name().to_owned(),
+                    provisional,
+                    header_seen: false,
+                });
             }
 
             let metadata = TransferMetadata {
@@ -1494,8 +1463,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
                 payload_kind: TransferPayloadKind::Files,
                 payload_preview: Default::default(),
                 payload: Some(TransferPayload::Files(files_name)),
-                destination: Some(get_download_dir().to_string_lossy().into_owned()),
-                saved_paths: Some(saved_paths),
+                destination: Some(download_dir.to_string_lossy().into_owned()),
+                saved_paths: None,
                 pin_code: self.state.pin_code.clone(),
                 total_bytes,
                 ack_bytes: Default::default(),
@@ -1633,16 +1602,112 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
         }
     }
 
-    async fn accept_transfer(&mut self) -> Result<(), anyhow::Error> {
-        let ids: Vec<i64> = self.state.transferred_files.keys().cloned().collect();
+    /// Create the accepted files, all or none, and put their real names and
+    /// paths in the metadata.
+    fn create_files(&mut self) -> std::io::Result<()> {
+        let mut names = Vec::with_capacity(self.incoming_files.len());
+        let mut paths = Vec::with_capacity(self.incoming_files.len());
+        // Without it, hundreds of equal names would each retry all the numbers
+        // before theirs, and the sender gives up waiting for the answer.
+        let mut next_numbers: HashMap<&str, u32> = HashMap::new();
 
-        for id in ids {
-            let mfi = self.state.transferred_files.get_mut(&id).unwrap();
-
-            let file = File::create(&mfi.file_url)?;
-            info!("Created file: {:?}", file);
-            mfi.file = Some(file);
+        for incoming in &self.incoming_files {
+            let info = self
+                .state
+                .transferred_files
+                .get_mut(&incoming.payload_id)
+                .unwrap();
+            let created = file_name::create_unique(
+                info.file_url.parent().unwrap(),
+                &incoming.provisional,
+                next_numbers.entry(&incoming.provisional).or_default(),
+                None,
+            );
+            match created {
+                Ok(created) => {
+                    let (file, path) = created.expect("None is only for an own file");
+                    info!("Created file: {:?}", file);
+                    names.push(saved_name(&path));
+                    paths.push(path.to_string_lossy().into_owned());
+                    info.file = Some(file);
+                    info.file_url = path;
+                }
+                Err(e) => {
+                    for info in self.state.transferred_files.values_mut() {
+                        if let Some(file) = info.file.take()
+                            && let Err(e) = file_name::remove_if_unused(&info.file_url, &file)
+                        {
+                            warn!("Couldn't remove {:?}: {e}", info.file_url);
+                        }
+                    }
+                    return Err(e);
+                }
+            }
         }
+
+        if !names.is_empty()
+            && let Some(tmd) = self.state.transfer_metadata.as_mut()
+        {
+            tmd.payload = Some(TransferPayload::Files(names));
+            tmd.saved_paths = Some(paths);
+        }
+
+        Ok(())
+    }
+
+    /// On the first frame of a file, move it to the name in the frame's header
+    /// if that is better than the one from the introduction.
+    fn apply_header_name(&mut self, payload_id: i64, header_name: &str) {
+        let Some(index) = self
+            .incoming_files
+            .iter()
+            .position(|incoming| incoming.payload_id == payload_id)
+        else {
+            return;
+        };
+        let incoming = &mut self.incoming_files[index];
+        if std::mem::replace(&mut incoming.header_seen, true) {
+            return;
+        }
+        let Some(name) =
+            file_name::better(&incoming.intro_name, &incoming.provisional, header_name)
+        else {
+            return;
+        };
+
+        let info = self.state.transferred_files.get_mut(&payload_id).unwrap();
+        let dir = info.file_url.parent().unwrap();
+        let (file, path) = match file_name::create_unique(dir, &name, &mut 0, info.file.as_ref()) {
+            Ok(Some(created)) => created,
+            Ok(None) => return,
+            Err(e) => {
+                warn!("Couldn't create {name:?}, keeping {:?}: {e}", info.file_url);
+                return;
+            }
+        };
+        info!("Header name: {:?} instead of {:?}", path, info.file_url);
+
+        // Not broadcast here: the next message carries the names, and an extra
+        // one could push a waiting Cancel out of the shared channel.
+        if let Some(tmd) = self.state.transfer_metadata.as_mut() {
+            if let Some(TransferPayload::Files(names)) = tmd.payload.as_mut() {
+                names[index] = saved_name(&path);
+            }
+            if let Some(paths) = tmd.saved_paths.as_mut() {
+                paths[index] = path.to_string_lossy().into_owned();
+            }
+        }
+
+        let old_path = std::mem::replace(&mut info.file_url, path);
+        if let Some(old_file) = info.file.replace(file)
+            && let Err(e) = file_name::remove_if_unused(&old_path, &old_file)
+        {
+            warn!("Couldn't remove {old_path:?}: {e}");
+        }
+    }
+
+    async fn accept_transfer(&mut self) -> Result<(), anyhow::Error> {
+        self.create_files()?;
 
         let frame = sharing_nearby::Frame {
             version: Some(sharing_nearby::frame::Version::V1.into()),
@@ -2615,5 +2680,408 @@ mod read_frame_tests {
 
         drop(tx);
         assert!(read_frame_resumable(&mut rx, &mut buf).await.is_err());
+    }
+}
+
+#[cfg(test)]
+mod received_file_tests {
+    use tokio::io::DuplexStream;
+    use tokio::sync::broadcast::error::TryRecvError;
+
+    use super::*;
+    use crate::hdl::file_name::tests::TempDir;
+
+    const PDF: &str = "application/pdf";
+
+    struct Transfer {
+        request: InboundRequest<DuplexStream>,
+        peer: DuplexStream,
+        messages: Receiver<ChannelMessage>,
+        dir: TempDir,
+    }
+
+    fn introduction(files: &[(i64, &str, &str)]) -> sharing_nearby::V1Frame {
+        sharing_nearby::V1Frame {
+            introduction: Some(sharing_nearby::IntroductionFrame {
+                file_metadata: files
+                    .iter()
+                    .map(|(id, name, mime_type)| sharing_nearby::FileMetadata {
+                        payload_id: Some(*id),
+                        name: Some((*name).into()),
+                        mime_type: Some((*mime_type).into()),
+                        size: Some(4),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn frame(id: i64, header_name: &str, offset: i64, body: &[u8], last: bool) -> OfflineFrame {
+        OfflineFrame {
+            version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
+            v1: Some(location_nearby_connections::V1Frame {
+                r#type: Some(
+                    location_nearby_connections::v1_frame::FrameType::PayloadTransfer.into(),
+                ),
+                payload_transfer: Some(PayloadTransferFrame {
+                    packet_type: Some(PacketType::Data.into()),
+                    payload_header: Some(PayloadHeader {
+                        id: Some(id),
+                        r#type: Some(payload_header::PayloadType::File.into()),
+                        file_name: Some(header_name.into()),
+                        ..Default::default()
+                    }),
+                    payload_chunk: Some(PayloadChunk {
+                        offset: Some(offset),
+                        flags: Some(last.into()),
+                        body: Some(body.into()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        }
+    }
+
+    impl Transfer {
+        fn new() -> Self {
+            let (ours, peer) = tokio::io::duplex(64 * 1024);
+            let (sender, messages) = tokio::sync::broadcast::channel(64);
+            let mut request = InboundRequest::new(ours, "test".into(), sender);
+            request.plaintext_channel = true;
+            Self {
+                request,
+                peer,
+                messages,
+                dir: TempDir::new(),
+            }
+        }
+
+        /// A transfer of 4-byte files that waits for consent.
+        async fn introduced(files: &[(i64, &str, &str)]) -> Self {
+            let mut transfer = Self::new();
+            transfer
+                .request
+                .process_introduction(&introduction(files))
+                .await
+                .unwrap();
+            // Away from the real download folder, before anything is written.
+            for info in transfer.request.state.transferred_files.values_mut() {
+                info.file_url = transfer.dir.path().join(info.file_url.file_name().unwrap());
+            }
+            transfer
+        }
+
+        /// Send Accept over the channel, like the window does.
+        async fn accept(&mut self) {
+            self.request
+                .sender
+                .send(ChannelMessage {
+                    id: "test".into(),
+                    msg: channel::Message::Lib {
+                        action: TransferAction::ConsentAccept,
+                    },
+                })
+                .unwrap();
+            while !self.request.receiver.is_empty() {
+                self.request.handle().await.unwrap();
+            }
+        }
+
+        async fn receive(&mut self, id: i64, header_name: &str, body: &[u8; 4]) {
+            self.request
+                .process_offline_frame(frame(id, header_name, 0, body, false))
+                .await
+                .unwrap();
+        }
+
+        /// The empty last frame. The one of the last file ends the session.
+        async fn finish(&mut self, id: i64) -> Result<(), anyhow::Error> {
+            self.request
+                .process_offline_frame(frame(id, "", 4, &[], true))
+                .await
+        }
+
+        fn write(&self, name: &str, content: &str) {
+            std::fs::write(self.dir.path().join(name), content).unwrap();
+        }
+
+        fn read(&self, name: &str) -> String {
+            std::fs::read_to_string(self.dir.path().join(name)).unwrap()
+        }
+
+        /// The published names. Checks that `saved_paths` agrees with them.
+        fn published(&self) -> Vec<String> {
+            published(
+                self.request.state.transfer_metadata.as_ref().unwrap(),
+                self.dir.path(),
+            )
+        }
+
+        /// The metadata sent to the user interface since the last call.
+        fn sent(&mut self) -> Vec<(TransferState, TransferMetadata)> {
+            let mut sent = Vec::new();
+            loop {
+                match self.messages.try_recv() {
+                    Ok(message) => {
+                        if let Some(client) = message.msg.as_client() {
+                            sent.push((
+                                client.state.clone().unwrap(),
+                                client.metadata.clone().unwrap(),
+                            ));
+                        }
+                    }
+                    Err(TryRecvError::Empty) => return sent,
+                    Err(e) => panic!("{e}"),
+                }
+            }
+        }
+    }
+
+    fn names(metadata: &TransferMetadata) -> Vec<String> {
+        match &metadata.payload {
+            Some(TransferPayload::Files(names)) => names.clone(),
+            other => panic!("not files: {other:?}"),
+        }
+    }
+
+    fn published(metadata: &TransferMetadata, dir: &Path) -> Vec<String> {
+        let names = names(metadata);
+        let paths: Vec<String> = names
+            .iter()
+            .map(|name| dir.join(name).to_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(metadata.saved_paths.as_ref(), Some(&paths));
+        names
+    }
+
+    #[tokio::test]
+    async fn header_name_replaces_an_opaque_introduction_name() {
+        let mut transfer = Transfer::introduced(&[(1, "123.jpg", "image/jpeg")]).await;
+        assert!(transfer.dir.names().is_empty());
+        let sent = transfer.sent();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, TransferState::WaitingForUserConsent);
+        assert_eq!(names(&sent[0].1), ["123.jpg"]);
+        assert_eq!(sent[0].1.saved_paths, None);
+
+        transfer.accept().await;
+        assert_eq!(transfer.published(), ["123.jpg"]);
+
+        for (offset, header_name, body) in [(0, "IMG_1.jpg", b"ab"), (2, "IMG_2.jpg", b"cd")] {
+            transfer
+                .request
+                .process_offline_frame(frame(1, header_name, offset, body, false))
+                .await
+                .unwrap();
+        }
+        assert_eq!(transfer.published(), ["IMG_1.jpg"]);
+        assert_eq!(transfer.dir.names(), ["IMG_1.jpg"]);
+        assert_eq!(transfer.read("IMG_1.jpg"), "abcd");
+
+        assert!(transfer.finish(1).await.is_err());
+        let (state, metadata) = transfer.sent().pop().unwrap();
+        assert_eq!(state, TransferState::Finished);
+        assert_eq!(published(&metadata, transfer.dir.path()), ["IMG_1.jpg"]);
+    }
+
+    #[tokio::test]
+    async fn better_name_that_exists_gets_a_suffix() {
+        let mut transfer = Transfer::introduced(&[(1, "123.jpg", "image/jpeg")]).await;
+        transfer.write("IMG.jpg", "old");
+        transfer.accept().await;
+        transfer.receive(1, "IMG.jpg", b"data").await;
+
+        assert_eq!(transfer.published(), ["IMG (1).jpg"]);
+        assert_eq!(transfer.dir.names(), ["IMG (1).jpg", "IMG.jpg"]);
+        assert_eq!(transfer.read("IMG.jpg"), "old");
+        assert_eq!(transfer.read("IMG (1).jpg"), "data");
+    }
+
+    #[tokio::test]
+    async fn file_put_at_the_provisional_path_is_kept() {
+        let mut transfer = Transfer::introduced(&[(1, "123.jpg", "image/jpeg")]).await;
+        transfer.accept().await;
+        std::fs::remove_file(transfer.dir.path().join("123.jpg")).unwrap();
+        transfer.write("123.jpg", "theirs");
+        transfer.receive(1, "IMG.jpg", b"data").await;
+
+        assert_eq!(transfer.published(), ["IMG.jpg"]);
+        assert_eq!(transfer.read("123.jpg"), "theirs");
+        assert_eq!(transfer.read("IMG.jpg"), "data");
+    }
+
+    #[tokio::test]
+    async fn second_accept_does_nothing() {
+        let mut transfer =
+            Transfer::introduced(&[(1, "a.txt", "text/plain"), (2, "b.txt", "text/plain")]).await;
+        transfer.accept().await;
+        transfer.receive(1, "", b"aaaa").await;
+        transfer.finish(1).await.unwrap();
+        transfer
+            .request
+            .process_offline_frame(frame(2, "", 0, b"bb", false))
+            .await
+            .unwrap();
+
+        transfer.accept().await;
+        assert_eq!(transfer.request.state.state, TransferState::ReceivingFiles);
+        assert_eq!(transfer.dir.names(), ["a.txt", "b.txt"]);
+        assert_eq!(transfer.read("a.txt"), "aaaa");
+        assert_eq!(transfer.read("b.txt"), "bb");
+    }
+
+    #[tokio::test]
+    async fn own_file_is_not_a_clash_for_the_better_name() {
+        for (existing, intro_name, mime_type, header_name, expected) in [
+            (
+                "123.jpg",
+                "123.jpg",
+                "image/jpeg",
+                "123 (1).jpg",
+                "123 (1).jpg",
+            ),
+            ("cache.pdf", "cache.tmp", PDF, "cache.pdf", "cache (1).pdf"),
+            (
+                "Invoice.pdf",
+                "Invoice (1).tmp",
+                PDF,
+                "Invoice.pdf",
+                "Invoice (1).pdf",
+            ),
+        ] {
+            let mut transfer = Transfer::introduced(&[(1, intro_name, mime_type)]).await;
+            transfer.write(existing, "old");
+            transfer.accept().await;
+            assert_eq!(transfer.published(), [expected]);
+            transfer.receive(1, header_name, b"data").await;
+
+            assert_eq!(transfer.published(), [expected]);
+            assert_eq!(transfer.dir.names(), [expected, existing]);
+            assert_eq!(transfer.read(existing), "old");
+            assert_eq!(transfer.read(expected), "data");
+        }
+    }
+
+    #[tokio::test]
+    async fn better_name_waits_for_the_next_message() {
+        let mut transfer = Transfer::introduced(&[(1, "123.jpg", "image/jpeg")]).await;
+        transfer.accept().await;
+        transfer.sent();
+
+        transfer
+            .request
+            .process_offline_frame(frame(1, "IMG.jpg", 0, &[], false))
+            .await
+            .unwrap();
+        assert_eq!(transfer.dir.names(), ["IMG.jpg"]);
+        assert!(transfer.sent().is_empty());
+
+        transfer.receive(1, "", b"data").await;
+        let sent = transfer.sent();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(published(&sent[0].1, transfer.dir.path()), ["IMG.jpg"]);
+    }
+
+    #[tokio::test]
+    async fn equal_names_are_numbered_in_introduction_order() {
+        let files = [1, 2, 3].map(|id| (id, "a.jpg", "image/jpeg"));
+
+        let mut transfer = Transfer::introduced(&files).await;
+        transfer.accept().await;
+        assert_eq!(transfer.published(), ["a.jpg", "a (1).jpg", "a (2).jpg"]);
+        let (state, metadata) = transfer.sent().pop().unwrap();
+        assert_eq!(state, TransferState::ReceivingFiles);
+        assert_eq!(
+            published(&metadata, transfer.dir.path()),
+            ["a.jpg", "a (1).jpg", "a (2).jpg"]
+        );
+
+        let mut transfer = Transfer::introduced(&files).await;
+        transfer.write("a (1).jpg", "old");
+        transfer.accept().await;
+        assert_eq!(transfer.published(), ["a.jpg", "a (2).jpg", "a (3).jpg"]);
+        assert_eq!(transfer.read("a (1).jpg"), "old");
+    }
+
+    #[tokio::test]
+    async fn failed_accept_leaves_nothing_behind() {
+        let mut transfer =
+            Transfer::introduced(&[(1, "a.txt", "text/plain"), (2, "b.txt", "text/plain")]).await;
+        let second = transfer.request.state.transferred_files.get_mut(&2);
+        second.unwrap().file_url = transfer.dir.path().join("missing/b.txt");
+
+        assert!(transfer.request.accept_transfer().await.is_err());
+        assert!(transfer.dir.names().is_empty());
+
+        // No accept response either.
+        let Transfer {
+            request, mut peer, ..
+        } = transfer;
+        drop(request);
+        let mut answer = Vec::new();
+        peer.read_to_end(&mut answer).await.unwrap();
+        assert!(answer.is_empty());
+    }
+
+    #[tokio::test]
+    async fn equal_names_keep_their_contents_in_any_order() {
+        let mut transfer =
+            Transfer::introduced(&[(1, "a.txt", "text/plain"), (2, "a.txt", "text/plain")]).await;
+        transfer.accept().await;
+        transfer.receive(2, "", b"2222").await;
+        transfer.finish(2).await.unwrap();
+        transfer.receive(1, "", b"1111").await;
+        assert!(transfer.finish(1).await.is_err());
+
+        assert_eq!(transfer.request.state.state, TransferState::Finished);
+        assert_eq!(transfer.published(), ["a.txt", "a (1).txt"]);
+        assert_eq!(transfer.read("a.txt"), "1111");
+        assert_eq!(transfer.read("a (1).txt"), "2222");
+    }
+
+    #[tokio::test]
+    async fn frames_before_acceptance_are_refused() {
+        let mut transfer = Transfer::introduced(&[(1, "123.jpg", "image/jpeg")]).await;
+        for refused in [
+            frame(1, "IMG.jpg", 0, b"data", false),
+            frame(1, "IMG.jpg", 0, &[], true),
+        ] {
+            let result = transfer.request.process_offline_frame(refused).await;
+            assert!(result.is_err());
+        }
+
+        assert!(transfer.dir.names().is_empty());
+        assert_eq!(
+            transfer.request.state.state,
+            TransferState::WaitingForUserConsent
+        );
+        assert!(!transfer.request.state.payload_chunk_counts.contains_key(&1));
+    }
+
+    #[tokio::test]
+    async fn duplicate_payload_ids_are_rejected() {
+        let mut transfer = Transfer::new();
+        let files = [(1, "a.txt", "text/plain"), (1, "b.txt", "text/plain")];
+        let result = transfer
+            .request
+            .process_introduction(&introduction(&files))
+            .await;
+        assert!(result.is_err());
+        assert!(transfer.request.state.transferred_files.is_empty());
+        // The user is not asked.
+        assert!(transfer.sent().is_empty());
+    }
+
+    #[tokio::test]
+    async fn accepted_file_without_frames_exists() {
+        let mut transfer = Transfer::introduced(&[(1, "empty.txt", "text/plain")]).await;
+        transfer.accept().await;
+        assert_eq!(transfer.dir.names(), ["empty.txt"]);
+        assert_eq!(transfer.read("empty.txt"), "");
     }
 }

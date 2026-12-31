@@ -10,9 +10,10 @@ use hkdf::Hkdf;
 use num_bigint::{BigUint, ToBigInt};
 use p256::elliptic_curve::Generate;
 use p256::{PublicKey, SecretKey};
+use rand::distr::Alphanumeric;
 use rand::{Rng, RngExt};
 use serde::{Deserialize, Serialize};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
 
 use crate::CUSTOM_DOWNLOAD;
@@ -82,21 +83,31 @@ pub fn gen_mdns_name(endpoint_id: [u8; 4]) -> String {
     URL_SAFE_NO_PAD.encode(&name_b)
 }
 
-/// The 16 identity bytes (2-byte salt + 14-byte metadata-key hash) this run
-/// presents in every advertisement. Random per run, but the *same* over mDNS
-/// and BLE: the phone can't tell that two advertisements with different
-/// identity bytes are the same device, and lists it twice.
-pub static ENDPOINT_IDENTITY: once_cell::sync::Lazy<[u8; 16]> =
-    once_cell::sync::Lazy::new(|| rand::rng().random());
+/// A random endpoint id: what a phone recognises this device by. Persist it
+/// and hand it to [`RQS::set_endpoint_id`](crate::RQS::set_endpoint_id), or
+/// every start looks like a new device.
+pub fn gen_endpoint_id() -> [u8; 4] {
+    let mut rng = rand::rng();
+    std::array::from_fn(|_| rng.sample(Alphanumeric))
+}
 
-pub fn gen_mdns_endpoint_info(device_type: u8, device_name: &str) -> String {
+/// The 16 identity bytes (2-byte salt + 14-byte metadata-key hash) presented
+/// in every advertisement. Opaque to phones, but they must be the *same* over
+/// mDNS and BLE and across restarts: a phone lists an endpoint whose bytes
+/// changed as another device. Hence derived from the endpoint id.
+pub fn endpoint_identity(endpoint_id: [u8; 4]) -> [u8; 16] {
+    let digest = Sha256::digest(endpoint_id);
+    std::array::from_fn(|i| digest[i])
+}
+
+pub fn gen_mdns_endpoint_info(endpoint_id: [u8; 4], device_type: u8, device_name: &str) -> String {
     let mut record = Vec::new();
 
     // 1 byte: Version(3 bits)|Visibility(1 bit)|Device Type(3 bits)|Reserved(1 bits)
     // Device types: unknown=0, phone=1, tablet=2, laptop=3
     record.push(device_type << 1);
 
-    record.extend_from_slice(ENDPOINT_IDENTITY.as_slice());
+    record.extend_from_slice(&endpoint_identity(endpoint_id));
 
     let device_name = device_name.as_bytes();
     let length = device_name.len() as u8;
@@ -330,7 +341,7 @@ mod tests {
         dbg!(&device_type);
         dbg!(device_type.clone() as u8);
 
-        let info = gen_mdns_endpoint_info(device_type.clone() as u8, device_name);
+        let info = gen_mdns_endpoint_info(*b"AB12", device_type.clone() as u8, device_name);
         let parse_info = parse_mdns_endpoint_info(&info).unwrap();
 
         assert_eq!(parse_info.1, device_name);

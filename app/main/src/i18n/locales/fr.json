@@ -76,6 +76,10 @@
 
   "settings": "Paramètres",
   "device_name_hint": "Affiché aux appareils à proximité. Pleinement appliqué après un redémarrage.",
+  "device_id": "Identifiant de l'appareil",
+  "device_id_hint": "Permet aux autres appareils de reconnaître celui-ci. Après une réinitialisation, ils le voient comme un nouvel appareil.",
+  "device_id_reset": "Réinitialiser",
+  "device_id_reset_done": "Identifiant réinitialisé. Redémarrez l'application pour utiliser le nouveau.",
   "language": "Langue",
   "language_hint": "Le menu de la zone de notification suit après un redémarrage",
   "language_system": "Système",

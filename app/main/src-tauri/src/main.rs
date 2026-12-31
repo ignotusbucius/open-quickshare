@@ -24,8 +24,8 @@ use tokio::sync::{broadcast, mpsc, watch};
 use crate::logger::set_up_logging;
 use crate::notification::{send_request_notification, send_temporarily_notification};
 use crate::store::{
-    get_bind, get_device_name, get_download_path, get_port, get_realclose, get_visibility,
-    init_default, set_visibility,
+    get_bind, get_device_name, get_download_path, get_or_create_device_id, get_port, get_realclose,
+    get_visibility, init_default, set_visibility,
 };
 
 #[cfg(target_os = "linux")]
@@ -210,6 +210,7 @@ async fn run() -> Result<(), anyhow::Error> {
             let bind = get_bind(app.app_handle());
             let download_path = get_download_path(app.app_handle());
             let device_name = get_device_name(app.app_handle());
+            let device_id = get_or_create_device_id(app.app_handle());
 
             let app_handle = app.app_handle().clone();
             // This is not optimal, but until I find a better way to init log
@@ -221,6 +222,7 @@ async fn run() -> Result<(), anyhow::Error> {
                     // Start the Quick Share service
                     let mut rqs = RQS::new(visibility, port_number, download_path, device_name);
                     rqs.set_bind(&bind);
+                    rqs.set_endpoint_id(device_id);
                     let (sender_file, ble_receiver) = rqs.run().await.unwrap();
 
                     // Define state for tauri app
@@ -236,6 +238,8 @@ async fn run() -> Result<(), anyhow::Error> {
             });
 
             spawn_receiver_tasks(app.app_handle());
+            #[cfg(unix)]
+            quit_on_signal(app.app_handle());
 
             #[cfg(target_os = "linux")]
             appearance::follow_system(app.app_handle());
@@ -436,13 +440,51 @@ fn open_main_window(app_handle: &AppHandle) {
     warn!("open_main_window: no main window found");
 }
 
+/// Quit properly on SIGTERM (logout, `systemctl stop`, `kill`) and SIGINT
+/// (Ctrl-C): dying on the spot would skip the mDNS goodbye, and phones would
+/// keep listing a PC that is gone.
+#[cfg(unix)]
+fn quit_on_signal(app_handle: &AppHandle) {
+    use tokio::signal::unix::{signal, SignalKind};
+
+    let app_handle = app_handle.clone();
+    tauri::async_runtime::spawn(async move {
+        let (mut term, mut int) = match (
+            signal(SignalKind::terminate()),
+            signal(SignalKind::interrupt()),
+        ) {
+            (Ok(term), Ok(int)) => (term, int),
+            (Err(e), _) | (_, Err(e)) => {
+                warn!("quit_on_signal: can't listen for signals: {e}");
+                return;
+            }
+        };
+        let name = tokio::select! {
+            _ = term.recv() => "SIGTERM",
+            _ = int.recv() => "SIGINT",
+        };
+        info!("{name} received, quitting");
+        kill_app(&app_handle);
+    });
+}
+
+/// How long quitting waits for the service to stop. Bluetooth teardown can
+/// hang on D-Bus, and a process that ignores SIGTERM holds up a logout.
+const STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 fn kill_app(app_handle: &AppHandle) {
     let state: tauri::State<'_, AppState> = app_handle.state();
 
     tokio::task::block_in_place(|| {
         #[allow(clippy::await_holding_lock)]
         tauri::async_runtime::block_on(async move {
-            let _ = state.rqs.lock().unwrap().stop().await;
+            let mut rqs = state.rqs.lock().unwrap();
+            if tokio::time::timeout(STOP_TIMEOUT, rqs.stop())
+                .await
+                .is_err()
+            {
+                warn!("kill_app: the service didn't stop within {STOP_TIMEOUT:?}, quitting anyway");
+            }
         });
     });
 

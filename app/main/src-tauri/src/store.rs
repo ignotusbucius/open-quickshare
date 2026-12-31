@@ -106,6 +106,33 @@ pub fn get_device_name(app_handle: &AppHandle) -> Option<String> {
         .filter(|s| !s.trim().is_empty())
 }
 
+/// The id phones recognise this device by. Picked at random on the first start
+/// and kept from then on; "Reset" in Settings removes it, so the next start
+/// picks a new one.
+pub fn get_or_create_device_id(app_handle: &AppHandle) -> [u8; 4] {
+    let store = _get_store(app_handle);
+
+    if let Some(id) = store
+        .get("device_id")
+        .and_then(|json| json.as_str().and_then(parse_device_id))
+    {
+        return id;
+    }
+
+    let id = rqs_lib::utils::gen_endpoint_id();
+    store.set("device_id", String::from_utf8_lossy(&id));
+    if let Err(e) = store.save() {
+        warn!("couldn't save the device id, the next start will pick another: {e}");
+    }
+    id
+}
+
+/// Exactly four ASCII letters or digits; the settings file can be hand-edited.
+fn parse_device_id(id: &str) -> Option<[u8; 4]> {
+    let id: [u8; 4] = id.as_bytes().try_into().ok()?;
+    id.iter().all(u8::is_ascii_alphanumeric).then_some(id)
+}
+
 pub fn get_download_path(app_handle: &AppHandle) -> Option<PathBuf> {
     let store = _get_store(app_handle);
 
@@ -136,4 +163,17 @@ pub fn get_startminimized(app_handle: &AppHandle) -> bool {
         .get("startminimized")
         .and_then(|json| json.as_bool())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_device_id;
+
+    #[test]
+    fn only_a_well_formed_device_id_is_reused() {
+        assert_eq!(parse_device_id("aB12"), Some(*b"aB12"));
+        for bad in ["", "abc", "abcde", "ab-1", "é12"] {
+            assert_eq!(parse_device_id(bad), None, "{bad:?}");
+        }
+    }
 }

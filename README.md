@@ -142,6 +142,8 @@ Beyond the transport stack, the desktop app covers the everyday details:
   configurable.
 - **Looks right everywhere** — full dark‑mode support following the system theme, and a
   custom device name so your phone sees something nicer than a hostname.
+- **Recognized after a restart** — the PC keeps the same device ID from one start to the
+  next, so phones don't list it as a new device; reset it any time in Settings.
 - **In your language** — English, German, Spanish, French, Lithuanian, Polish and Brazilian
   Portuguese, following the system language or picked in Settings. The translations were
   drafted by machine and are waiting for native speakers: corrections and new languages

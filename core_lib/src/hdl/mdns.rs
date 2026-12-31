@@ -158,7 +158,7 @@ impl MDnsServer {
         info!(
             "Broadcasting with: device_name={device_name}, instance={name}, host_name={host_name}"
         );
-        let endpoint_info = gen_mdns_endpoint_info(device_type as u8, &device_name);
+        let endpoint_info = gen_mdns_endpoint_info(endpoint_id, device_type as u8, &device_name);
 
         let properties = [("n", endpoint_info)];
         let si = ServiceInfo::new(

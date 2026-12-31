@@ -76,6 +76,10 @@
 
   "settings": "Ajustes",
   "device_name_hint": "Es lo que ven los dispositivos cercanos. Se aplica por completo tras reiniciar.",
+  "device_id": "ID del dispositivo",
+  "device_id_hint": "Permite que otros dispositivos reconozcan a este. Tras restablecerlo, lo verán como un dispositivo nuevo.",
+  "device_id_reset": "Restablecer",
+  "device_id_reset_done": "ID del dispositivo restablecido. Reinicia la aplicación para usar el nuevo.",
   "language": "Idioma",
   "language_hint": "El menú de la bandeja cambia tras reiniciar",
   "language_system": "Sistema",

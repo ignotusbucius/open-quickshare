@@ -10,8 +10,6 @@ use channel::ChannelMessage;
 use hdl::BleAdvertiser;
 use hdl::MDnsDiscovery;
 use once_cell::sync::Lazy;
-use rand::RngExt;
-use rand::distr::Alphanumeric;
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -70,6 +68,9 @@ pub struct RQS {
 
     pub port_number: Option<u32>,
 
+    /// What phones recognise this device by, over mDNS and BLE alike.
+    endpoint_id: [u8; 4],
+
     pub message_sender: broadcast::Sender<ChannelMessage>,
 }
 
@@ -117,8 +118,16 @@ impl RQS {
             visibility_receiver,
             ble_sender,
             port_number,
+            endpoint_id: utils::gen_endpoint_id(),
             message_sender,
         }
+    }
+
+    /// Present this endpoint id instead of a random one, so phones recognise
+    /// the device from one start to the next. Get one from
+    /// [`utils::gen_endpoint_id`] and persist it. Call before `run()`.
+    pub fn set_endpoint_id(&mut self, endpoint_id: [u8; 4]) {
+        self.endpoint_id = endpoint_id;
     }
 
     /// Restrict the Wi-Fi-LAN receiver to the given interface names and/or
@@ -136,11 +145,7 @@ impl RQS {
         self.tracker = Some(tracker.clone());
         self.ctoken = Some(ctoken.clone());
 
-        let endpoint_id: Vec<u8> = rand::rng()
-            .sample_iter(Alphanumeric)
-            .take(4)
-            .map(u8::from)
-            .collect();
+        let endpoint_id = self.endpoint_id;
         let listeners = Listeners::bind(self.port_number.unwrap_or(0) as u16).await?;
         let binded_port = listeners.port();
 
@@ -153,7 +158,7 @@ impl RQS {
         let send_channel = mpsc::channel(10);
         // Start TcpServer in own "task"
         let mut server = TcpServer::new(
-            endpoint_id[..4].try_into()?,
+            endpoint_id,
             listeners,
             self.message_sender.clone(),
             send_channel.1,
@@ -174,7 +179,7 @@ impl RQS {
 
         // Start MDnsServer in own "task"
         let mut mdns = MDnsServer::new(
-            endpoint_id[..4].try_into()?,
+            endpoint_id,
             binded_port,
             self.ble_sender.subscribe(),
             self.visibility_sender.clone(),
@@ -195,7 +200,6 @@ impl RQS {
             // "Hidden from everyone" toggle takes effect immediately and a
             // start-Invisible session can still become visible without a restart.
             {
-                let rx_endpoint_id: [u8; 4] = endpoint_id[..4].try_into()?;
                 let rx_device_name = DEVICE_NAME.read().unwrap().clone();
 
                 // L2CAP CoC listener: phones that support it connect straight
@@ -224,7 +228,7 @@ impl RQS {
                 // Same advertisement bytes are used for the BLE advert and served
                 // over GATT slot 0, so the phone reads a consistent endpoint.
                 let advert = crate::hdl::receiver_service_data(
-                    rx_endpoint_id,
+                    endpoint_id,
                     crate::utils::DeviceType::Laptop as u8,
                     &rx_device_name,
                     l2cap_psm,
@@ -271,7 +275,7 @@ impl RQS {
                 let adv_vis = self.visibility_receiver.clone();
                 tracker.spawn(async move {
                     match crate::hdl::ReceiverAdvertiser::new(
-                        rx_endpoint_id,
+                        endpoint_id,
                         crate::utils::DeviceType::Laptop as u8,
                         &rx_device_name,
                         l2cap_psm,

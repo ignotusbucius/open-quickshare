@@ -44,6 +44,8 @@ mod mdns;
 pub use mdns::*;
 mod outbound;
 pub use outbound::*;
+mod session;
+pub(crate) use session::*;
 
 #[allow(dead_code)]
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]

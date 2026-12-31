@@ -16,7 +16,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::broadcast::{Receiver, Sender};
 
-use super::{InnerState, TransferState};
+use super::{InnerState, TransferState, progress_due};
 use crate::channel::{self, ChannelMessage, MessageClient, TransferAction, TransferKind};
 use crate::hdl::TextPayloadInfo;
 use crate::hdl::info::{InternalFileInfo, TransferMetadata, TransferPayload, TransferPayloadKind};
@@ -1174,17 +1174,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
                                 .unwrap()
                                 .write_all_at(chunk.body(), current_offset as u64)?;
                             file_internal.bytes_transferred += chunk_size as i64;
-                            let file_done =
-                                file_internal.bytes_transferred >= file_internal.total_size;
 
-                            let now = tokio::time::Instant::now();
-                            let should_emit = file_done
-                                || self.last_progress_emit.is_none_or(|t| {
-                                    now.duration_since(t) >= Duration::from_millis(50)
+                            let complete =
+                                self.state.transfer_metadata.as_ref().is_some_and(|t| {
+                                    t.ack_bytes + chunk_size as u64 >= t.total_bytes
                                 });
-                            if should_emit {
-                                self.last_progress_emit = Some(now);
-                            }
+                            let should_emit = progress_due(&mut self.last_progress_emit, complete);
 
                             self.update_state(
                                 |e| {

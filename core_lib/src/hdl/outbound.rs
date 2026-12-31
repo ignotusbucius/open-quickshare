@@ -20,7 +20,7 @@ use tokio::sync::broadcast::error::TryRecvError;
 use tokio::sync::broadcast::{Receiver, Sender};
 
 use super::info::{InternalFileInfo, TransferMetadata, TransferPayload, TransferPayloadKind};
-use super::{InnerState, TransferState};
+use super::{InnerState, TransferState, progress_due};
 use crate::channel::{self, ChannelMessage, MessageClient, TransferAction, TransferKind};
 use crate::location_nearby_connections::bandwidth_upgrade_negotiation_frame::upgrade_path_info::Medium;
 use crate::location_nearby_connections::connection_response_frame::ResponseStatus;
@@ -1968,16 +1968,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                         tokio::time::timeout(CHUNK_WRITE_TIMEOUT, self.encrypt_and_send(&wrapper))
                             .await
                             .map_err(|_| anyhow!("chunk write stalled (peer stopped reading)"))??;
-                        let file_done = curr_state.bytes_transferred + bytes_read as i64
-                            >= curr_state.total_size;
-                        let now = tokio::time::Instant::now();
-                        let should_emit = file_done
-                            || self
-                                .last_progress_emit
-                                .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(50));
-                        if should_emit {
-                            self.last_progress_emit = Some(now);
-                        }
+                        let complete = self
+                            .state
+                            .transfer_metadata
+                            .as_ref()
+                            .is_some_and(|t| t.ack_bytes + bytes_read as u64 >= t.total_bytes);
+                        let should_emit = progress_due(&mut self.last_progress_emit, complete);
                         self.update_state(
                             |e| {
                                 if let Some(mu) = e.transferred_files.get_mut(&current) {

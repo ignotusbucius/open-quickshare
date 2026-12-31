@@ -28,7 +28,7 @@ use bluer::{
 };
 use futures::StreamExt;
 use once_cell::sync::Lazy;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
@@ -612,7 +612,11 @@ pub async fn dial(
 /// outbound -> `[u32 len][OfflineFrame]` wrapped as `[u32][svc hash][entry]`;
 /// phone -> service-hash entries unwrapped back to the duplex (and acked), the
 /// client-role twin of `l2cap::serve_weave_messages`.
-async fn bridge(mut stream: Stream, local: tokio::io::DuplexStream, mut leftover: Vec<u8>) {
+pub(super) async fn bridge<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    local: tokio::io::DuplexStream,
+    mut leftover: Vec<u8>,
+) {
     let (mut local_rd, mut local_wr) = tokio::io::split(local);
     let mut out_buf: Vec<u8> = Vec::new();
     let mut rbuf = [0u8; 2048];

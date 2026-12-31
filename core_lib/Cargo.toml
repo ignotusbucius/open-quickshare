@@ -54,6 +54,9 @@ tokio-util = { version = "0.7", features = ["rt"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = "1.15"
 
+[dev-dependencies]
+tokio = { version = "1.43", features = ["test-util"] }
+
 [build-dependencies]
 prost-build = "0.14"
 

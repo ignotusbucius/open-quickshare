@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use bluer::l2cap::{Security, SecurityLevel, Socket, SocketAddr, Stream};
 use bluer::{Adapter, AddressType};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::broadcast::Sender;
 use tokio_util::sync::CancellationToken;
 
@@ -316,7 +316,10 @@ async fn serve_ble_socket(
 }
 
 /// Sends one `[u32 BE length][packet]` frame.
-pub(crate) async fn send_frame(stream: &mut Stream, packet: &[u8]) -> Result<(), anyhow::Error> {
+pub(crate) async fn send_frame<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    packet: &[u8],
+) -> Result<(), anyhow::Error> {
     let mut framed = Vec::with_capacity(4 + packet.len());
     framed.extend_from_slice(&(packet.len() as u32).to_be_bytes());
     framed.extend_from_slice(packet);
@@ -327,21 +330,30 @@ pub(crate) async fn send_frame(stream: &mut Stream, packet: &[u8]) -> Result<(),
 /// Weave-style messages over u32 frames, bridged to the inbound handshake
 /// through an in-memory duplex exactly like the GATT weave socket.
 async fn serve_weave_messages(
-    mut stream: Stream,
-    mut leftover: Vec<u8>,
+    stream: Stream,
+    leftover: Vec<u8>,
     first_msg: Option<Vec<u8>>,
     sender: Sender<ChannelMessage>,
     tcp_port: u16,
     local_eid: Option<[u8; 4]>,
 ) -> Result<(), anyhow::Error> {
     let (inbound_side, local) = tokio::io::duplex(64 * 1024);
-    let (mut local_rd, mut local_wr) = tokio::io::split(local);
     tokio::spawn(run_inbound(
         crate::hdl::MigratableStream::Ble(inbound_side),
         sender,
         tcp_port,
         local_eid,
     ));
+    bridge_weave_messages(stream, leftover, first_msg, local).await
+}
+
+async fn bridge_weave_messages<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    mut leftover: Vec<u8>,
+    first_msg: Option<Vec<u8>>,
+    local: tokio::io::DuplexStream,
+) -> Result<(), anyhow::Error> {
+    let (mut local_rd, mut local_wr) = tokio::io::split(local);
 
     // Introduce ourselves right away; the phone waits ~4s for this.
     stream.write_all(&build_intro_frame()).await?;
@@ -421,28 +433,42 @@ async fn serve_weave_messages(
 }
 
 /// Reads one `[u32 BE length][payload]` frame; `Ok(None)` on clean EOF.
-pub(crate) async fn read_frame(
-    stream: &mut Stream,
+///
+/// Cancel-safe: the bridges drop this whenever we have something to send, and a
+/// frame that is only partly there stays in `leftover` until the next call.
+pub(crate) async fn read_frame<S: AsyncRead + Unpin>(
+    stream: &mut S,
     leftover: &mut Vec<u8>,
 ) -> Result<Option<Vec<u8>>, anyhow::Error> {
-    let mut len_bytes = [0u8; 4];
-    if leftover.is_empty() {
-        // Distinguish clean EOF from a mid-frame error.
-        match stream.read_exact(&mut len_bytes).await {
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-            Err(e) => return Err(e.into()),
+    loop {
+        let mut want = 4;
+        if let Some(len_bytes) = leftover.first_chunk::<4>() {
+            let len = u32::from_be_bytes(*len_bytes) as usize;
+            if len == 0 || len > 1 << 20 {
+                anyhow::bail!("implausible frame length {len}");
+            }
+            want += len;
+            if leftover.len() >= want {
+                let msg = leftover[4..want].to_vec();
+                leftover.drain(..want);
+                return Ok(Some(msg));
+            }
         }
-    } else {
-        read_exact_lo(stream, leftover, &mut len_bytes).await?;
+        let missing = want - leftover.len();
+        leftover.reserve(missing);
+        if (&mut *stream)
+            .take(missing as u64)
+            .read_buf(leftover)
+            .await?
+            == 0
+        {
+            // Distinguish clean EOF from a mid-frame error.
+            if leftover.is_empty() {
+                return Ok(None);
+            }
+            return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+        }
     }
-    let len = u32::from_be_bytes(len_bytes) as usize;
-    if len == 0 || len > 1 << 20 {
-        anyhow::bail!("implausible frame length {len}");
-    }
-    let mut msg = vec![0u8; len];
-    read_exact_lo(stream, leftover, &mut msg).await?;
-    Ok(Some(msg))
 }
 
 /// The C++ dialect: BleL2capPacket commands, bare or u16-length-prefixed.
@@ -587,5 +613,65 @@ async fn run_inbound(
                 warn!("{INNER_NAME}: BWU failed, staying on L2CAP: {e}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One message of the phone, as it goes over the link.
+    fn framed(entry: &[u8]) -> Vec<u8> {
+        let mut frame = ((3 + entry.len()) as u32).to_be_bytes().to_vec();
+        frame.extend_from_slice(&SVC_HASH);
+        frame.extend_from_slice(entry);
+        frame
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_frame_in_pieces_survives_our_own_writes() {
+        // What we receive over, and what we send over.
+        for sending in [false, true] {
+            let (link, mut phone) = tokio::io::duplex(4096);
+            let (local, mut session) = tokio::io::duplex(4096);
+            tokio::spawn(async move {
+                if sending {
+                    crate::hdl::ble_client::bridge(link, local, Vec::new()).await;
+                } else {
+                    let _ = bridge_weave_messages(link, Vec::new(), None, local).await;
+                }
+            });
+            let entry = b"\x00\x00\x00\x05hello";
+            let frame = framed(entry);
+            // Cut inside the length, and inside the message.
+            for cut in [2, 9] {
+                let (first, second) = frame.split_at(cut);
+                phone.write_all(first).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                session.write_all(b"\x00\x00\x00\x02ok").await.unwrap();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                phone.write_all(second).await.unwrap();
+                let mut got = [0u8; 9];
+                tokio::time::timeout(Duration::from_secs(5), session.read_exact(&mut got))
+                    .await
+                    .expect("the frame is lost")
+                    .unwrap();
+                assert_eq!(&got, entry);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn tells_the_end_from_a_broken_off_frame() {
+        let mut leftover = b"\x00\x00\x00\x02ok\x00".to_vec();
+        let mut end = &[][..];
+        let frame = read_frame(&mut end, &mut leftover).await.unwrap();
+        assert_eq!(frame.as_deref(), Some(&b"ok"[..]));
+        assert!(read_frame(&mut end, &mut leftover).await.is_err());
+        leftover.clear();
+        assert!(read_frame(&mut end, &mut leftover).await.unwrap().is_none());
+        // Over 1 MiB, before a byte of it is read.
+        let mut leftover = vec![0, 0x10, 0, 1];
+        assert!(read_frame(&mut end, &mut leftover).await.is_err());
     }
 }

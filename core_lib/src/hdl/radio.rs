@@ -50,8 +50,9 @@ struct Status {
     returning: Option<(Instant, u64)>,
 }
 
-/// A network this machine was told to go back to.
+/// A network this machine was told to go back to, after the lease of `turn`.
 struct Restore {
+    turn: u64,
     since: Instant,
     ifname: String,
     uuid: String,
@@ -59,8 +60,9 @@ struct Restore {
 
 pub struct Radio {
     status: watch::Sender<Status>,
-    /// The latest one. NetworkManager only gets to it once the interface is off
-    /// the network before, and shows no sign of it until then.
+    /// The latest one, until it is done. NetworkManager only gets to it once
+    /// the interface is off the network before, and shows no sign of it until
+    /// then.
     restore: Mutex<Option<Restore>>,
     run: Box<dyn Fn(Vec<String>) -> Reply + Send + Sync>,
 }
@@ -190,6 +192,15 @@ impl Radio {
             }
             end
         });
+    }
+
+    /// The machine got back after the lease of `turn`. If it is on no network
+    /// from now on, that is the user's choice.
+    fn restored(&self, turn: u64) {
+        let mut restore = self.restore.lock().unwrap();
+        if restore.as_ref().is_some_and(|r| r.turn == turn) {
+            *restore = None;
+        }
     }
 
     /// The network `ifname` may still be on its way back to.
@@ -529,21 +540,26 @@ impl<T> Owner<T> {
                 warn!("Radio: couldn't go back to the previous network: {e}");
             }
             *radio.restore.lock().unwrap() = Some(Restore {
+                turn,
                 since: Instant::now(),
                 ifname: ifname.clone(),
                 uuid: prior.clone(),
             });
         }
         let returning = radio.status.borrow().returning;
+        let profile = self.profile;
         drop(self); // the lease: what follows only watches
 
         if prior.is_some()
             && let Some((since, _)) = returning
         {
             // Back means that a send can go out, which takes an address.
-            let back = async || {
-                let connection = radio.connection(&ifname).await;
-                matches!(connection, Ok(Some(c)) if c.address.is_some())
+            let back = async || match radio.connection(&ifname).await {
+                Ok(Some(c)) if profile != Some(c.name.as_str()) => {
+                    radio.restored(turn);
+                    c.address.is_some()
+                }
+                _ => false,
             };
             let _ = tokio::time::timeout_at(since + RETURN_LIMIT, async {
                 while !back().await {
@@ -878,6 +894,31 @@ mod tests {
         drop(start_hotspot(radio.lease().unwrap()).await.unwrap());
         radio.free().await;
         assert_eq!(nm.active(), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_network_left_after_the_return_stays_left() {
+        // The second one has no IPv4 address.
+        for address in ["127.0.0.1", ""] {
+            let (nm, radio) = FakeNm::new();
+            let guard = join_wifi(radio.lease().unwrap(), "phone", "secret");
+            let guard = guard.await.unwrap();
+            nm.set(|s| s.address = address.to_owned());
+            drop(guard);
+            radio.free().await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert_eq!(nm.active().as_deref(), Some("Home"));
+
+            // The user disconnects, and the next link follows soon after.
+            nm.set(|s| {
+                s.active = None;
+                s.address = "127.0.0.1".to_owned();
+            });
+            drop(start_hotspot(radio.lease().unwrap()).await.unwrap());
+            radio.free().await;
+            assert_eq!(nm.active(), None);
+            assert_eq!(nm.count("connection up uuid"), 1);
+        }
     }
 
     #[tokio::test(start_paused = true)]

@@ -426,7 +426,7 @@ async fn a_failed_join_is_reported_and_followed_by_no_offer_of_our_own() {
         consent(&mut r, LARGE).await;
         requested(&mut r).await;
         let mut offer = hotspot_offer(1, false);
-        r.nm.set(|nm| nm.slow = vec![("connection up Home", Duration::from_secs(3))]);
+        r.nm.set(|nm| nm.slow = vec![("connection up uuid", Duration::from_secs(3))]);
         match case {
             0 => {
                 r.nm.set(|nm| nm.failing = vec!["connection up packet-qs-join"])
@@ -552,7 +552,7 @@ async fn stopping_ends_an_idle_receive_and_takes_its_link_down() {
     );
     assert!(r.radio.lease().is_none());
 
-    r.nm.set(|nm| nm.slow = vec![("connection up Home", Duration::from_secs(3))]);
+    r.nm.set(|nm| nm.slow = vec![("connection up uuid", Duration::from_secs(3))]);
     let start = Instant::now();
     ctk.cancel();
     r.radio.close();

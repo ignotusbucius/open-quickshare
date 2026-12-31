@@ -187,6 +187,31 @@ impl Radio {
     }
 }
 
+/// The Wi-Fi interface.
+struct WifiDevice {
+    ifname: String,
+    /// The name and the UUID of its connection; empty without one.
+    connection: String,
+    uuid: String,
+}
+
+/// Finds it in what `nmcli -t -f GENERAL.DEVICE,... device show` lists for all
+/// interfaces. The list of active connections wouldn't do: a VPN over Wi-Fi is
+/// listed there with the same interface, and names are not unique.
+fn parse_wifi_device(out: &str) -> Option<WifiDevice> {
+    out.split("GENERAL.DEVICE:").skip(1).find_map(|device| {
+        let value = |field: &str| {
+            let value = device.lines().find_map(|l| l.strip_prefix(field));
+            value.unwrap_or_default().to_owned()
+        };
+        (value("GENERAL.TYPE:") == "wifi").then(|| WifiDevice {
+            ifname: device.lines().next().unwrap_or_default().to_owned(),
+            connection: value("GENERAL.CONNECTION:"),
+            uuid: value("GENERAL.CON-UUID:"),
+        })
+    })
+}
+
 /// Reads `nmcli -t -f GENERAL.STATE,GENERAL.CONNECTION,IP4.ADDRESS device show`.
 fn parse_connection(out: &str) -> Option<(String, Ipv4Addr)> {
     let value = |field: &str| {
@@ -267,7 +292,7 @@ pub(crate) struct Owner<T> {
     /// Tells the transfer how it went; gone once that is done.
     report: Option<oneshot::Sender<Result<T, anyhow::Error>>>,
     pub(crate) ifname: String,
-    /// The connection to bring back afterwards.
+    /// The UUID of the connection to bring back afterwards.
     prior: Option<String>,
     /// The profile to delete afterwards, once it may exist.
     profile: Option<&'static str>,
@@ -323,23 +348,22 @@ impl<T> Owner<T> {
         profile: &'static str,
         own_profiles: &[&str],
     ) -> Result<(), anyhow::Error> {
-        let look_up = futures::future::join3(
-            self.command(&["nmcli", "-t", "-f", "DEVICE,TYPE", "device"]),
-            self.active_connections(),
+        let look_up = futures::future::join(
+            self.command(&[
+                "nmcli",
+                "-t",
+                "-f",
+                "GENERAL.DEVICE,GENERAL.TYPE,GENERAL.CONNECTION,GENERAL.CON-UUID",
+                "device",
+                "show",
+            ]),
             self.command(&["nmcli", "connection", "delete", profile]),
         );
-        let (devices, active, _) = self.finish(look_up).await?;
-        self.ifname = devices?
-            .lines()
-            .find_map(|l| l.strip_suffix(":wifi").map(str::to_owned))
-            .ok_or_else(|| anyhow!("no Wi-Fi interface"))?;
-        let suffix = format!(":{}", self.ifname);
-        self.prior = active.ok().and_then(|out| {
-            out.lines()
-                .filter_map(|l| l.strip_suffix(suffix.as_str()))
-                .find(|name| !own_profiles.contains(name))
-                .map(str::to_owned)
-        });
+        let (devices, _) = self.finish(look_up).await?;
+        let wifi = parse_wifi_device(&devices?).ok_or_else(|| anyhow!("no Wi-Fi interface"))?;
+        self.ifname = wifi.ifname;
+        self.prior = Some(wifi.uuid)
+            .filter(|uuid| !uuid.is_empty() && !own_profiles.contains(&wifi.connection.as_str()));
         self.profile = Some(profile);
         Ok(())
     }
@@ -419,13 +443,23 @@ impl<T> Owner<T> {
                 .await;
         }
         let prior = self.prior.take().filter(|_| self.activated);
+        let ifname = std::mem::take(&mut self.ifname);
         if let Some(prior) = &prior {
-            let up = ["nmcli", "--wait", "0", "connection", "up", prior];
+            let up = [
+                "nmcli",
+                "--wait",
+                "0",
+                "connection",
+                "up",
+                "uuid",
+                prior,
+                "ifname",
+                &ifname,
+            ];
             if let Err(e) = self.command(&up).await {
-                warn!("Radio: couldn't go back to '{prior}': {e}");
+                warn!("Radio: couldn't go back to the previous network: {e}");
             }
         }
-        let ifname = std::mem::take(&mut self.ifname);
         drop(self); // the lease: what follows only watches
 
         if prior.is_some() {
@@ -548,8 +582,15 @@ pub(crate) mod testing {
                     s.active = Some(name);
                 }
             };
-            Ok(if text.ends_with("DEVICE,TYPE device") {
-                "eth0:ethernet\nlo:wifi\n".to_owned()
+            Ok(if text.ends_with("device show") {
+                let name = s.active.clone().unwrap_or_default();
+                let uuid = s.active.as_ref().map(|a| format!("{a}-uuid"));
+                format!(
+                    "GENERAL.DEVICE:eth0\nGENERAL.TYPE:ethernet\nGENERAL.CONNECTION:Wired\n\
+                     GENERAL.CON-UUID:Wired-uuid\n\nGENERAL.DEVICE:lo\nGENERAL.TYPE:wifi\n\
+                     GENERAL.CONNECTION:{name}\nGENERAL.CON-UUID:{}\n",
+                    uuid.unwrap_or_default()
+                )
             } else if text.ends_with("connection show --active") {
                 let ours = s.active.as_ref().map(|a| format!("{a}:lo\n"));
                 format!("Wired:eth0\n{}", ours.unwrap_or_default())
@@ -565,10 +606,15 @@ pub(crate) mod testing {
                 s.profiles.insert(named("con-name"));
                 String::new()
             } else if text.contains("connection up") {
-                if !s.profiles.contains(&last) {
+                let name = if text.contains("connection up uuid") {
+                    named("uuid").trim_end_matches("-uuid").to_owned()
+                } else {
+                    last
+                };
+                if !s.profiles.contains(&name) {
                     bail!("unknown connection");
                 }
-                activate(s, last);
+                activate(s, name);
                 String::new()
             } else if text.contains("device wifi hotspot") {
                 let name = named("con-name");
@@ -621,10 +667,36 @@ mod tests {
         assert!(parse_connection(&connecting).is_none());
     }
 
+    #[test]
+    fn finds_the_wifi_connection_itself() {
+        // A VPN runs over the Wi-Fi, whose name has the separator in it.
+        let show = "GENERAL.DEVICE:tun0\nGENERAL.TYPE:tun\nGENERAL.CONNECTION:Work\n\
+                    GENERAL.CON-UUID:1111\n\nGENERAL.DEVICE:wlp2s0\nGENERAL.TYPE:wifi\n\
+                    GENERAL.CONNECTION:Lab:5G\nGENERAL.CON-UUID:2222\n\n\
+                    GENERAL.DEVICE:p2p-dev-wlp2s0\nGENERAL.TYPE:wifi-p2p\n\
+                    GENERAL.CONNECTION:\nGENERAL.CON-UUID:\n";
+        let wifi = parse_wifi_device(show).unwrap();
+        assert_eq!(wifi.ifname, "wlp2s0");
+        assert_eq!((&*wifi.connection, &*wifi.uuid), ("Lab:5G", "2222"));
+
+        let idle = show.replace("Lab:5G", "").replace("2222", "");
+        assert_eq!(parse_wifi_device(&idle).unwrap().uuid, "");
+        assert!(parse_wifi_device(&show.replace(":wifi\n", ":ethernet\n")).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn goes_back_to_the_same_profile_on_the_same_interface() {
+        let (nm, radio) = FakeNm::new();
+        drop(start_hotspot(radio.lease().unwrap()).await.unwrap());
+        radio.free().await;
+        assert_eq!(nm.count("connection up uuid Home-uuid ifname lo"), 1);
+        assert_eq!(nm.active().as_deref(), Some("Home"));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_second_taker_is_refused_until_the_clean_up_is_done() {
         let (nm, radio) = FakeNm::new();
-        nm.set(|s| s.slow = vec![("connection up Home", Duration::from_secs(3))]);
+        nm.set(|s| s.slow = vec![("connection up uuid", Duration::from_secs(3))]);
         let guard = join_wifi(radio.lease().unwrap(), "phone", "secret")
             .await
             .unwrap();
@@ -716,7 +788,7 @@ mod tests {
         let guard = join_wifi(radio.lease().unwrap(), "phone", "secret")
             .await
             .unwrap();
-        nm.set(|s| s.slow = vec![("connection up Home", Duration::from_secs(3600))]);
+        nm.set(|s| s.slow = vec![("connection up uuid", Duration::from_secs(3600))]);
         drop(guard);
         let start = Instant::now();
         radio.free_or_give_up().await;
@@ -791,7 +863,7 @@ mod tests {
         let guard = join_wifi(radio.lease().unwrap(), "phone", "secret")
             .await
             .unwrap();
-        nm.set(|s| s.slow = vec![("connection up Home", Duration::from_secs(20))]);
+        nm.set(|s| s.slow = vec![("connection up uuid", Duration::from_secs(20))]);
         drop(guard);
         let start = Instant::now();
         radio.back_on_network().await;

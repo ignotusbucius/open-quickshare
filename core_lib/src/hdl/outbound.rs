@@ -16,12 +16,11 @@ use rand::RngExt;
 use sha2::{Digest, Sha256, Sha512};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::broadcast::error::TryRecvError;
-use tokio::sync::broadcast::{Receiver, Sender};
+use tokio::sync::broadcast::Sender;
 
 use super::info::{InternalFileInfo, TransferMetadata, TransferPayload, TransferPayloadKind};
-use super::{InnerState, TransferState, progress_due};
-use crate::channel::{self, ChannelMessage, MessageClient, TransferAction, TransferKind};
+use super::{Commands, GOODBYE_LIMIT, InnerState, SessionLost, TransferState, progress_due};
+use crate::channel::{self, ChannelMessage, MessageClient, TransferKind};
 use crate::location_nearby_connections::bandwidth_upgrade_negotiation_frame::upgrade_path_info::Medium;
 use crate::location_nearby_connections::connection_response_frame::ResponseStatus;
 use crate::location_nearby_connections::payload_transfer_frame::{
@@ -42,14 +41,14 @@ use crate::sharing_nearby::{
     FileMetadata, IntroductionFrame, file_metadata, paired_key_result_frame,
 };
 use crate::utils::{
-    DeviceType, RemoteDeviceInfo, encode_point, gen_ecdsa_keypair, gen_random, hkdf_extract_expand,
-    p256_public_key, stream_read_exact, to_four_digit_string,
+    DeviceType, RemoteDeviceInfo, SANE_FRAME_LENGTH, encode_point, gen_ecdsa_keypair, gen_random,
+    hkdf_extract_expand, p256_public_key, read_frame_resumable, stream_read_exact,
+    to_four_digit_string,
 };
 use crate::{DEVICE_NAME, location_nearby_connections, sharing_nearby};
 
 type HmacSha256 = Hmac<Sha256>;
 
-const SANE_FRAME_LENGTH: i32 = 5 * 1024 * 1024;
 const SANITY_DURATION: Duration = Duration::from_micros(10);
 
 /// Classifies a transport as low-bandwidth (BLE) or not, and lets a BLE link be
@@ -147,6 +146,8 @@ const BWU_MAX_FALLBACKS: u8 = 4;
 /// A single chunk write that blocks this long means the peer stopped reading;
 /// abort cleanly instead of hanging the transfer (and the UI).
 const CHUNK_WRITE_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long the receiver gets to finish and hang up after the last file.
+const CLOSE_GRACE: Duration = Duration::from_secs(15);
 /// Payload chunk size over a pure-BLE link. Each file chunk becomes one
 /// length-prefixed frame on the L2CAP socket; a frame larger than the BLE MTU
 /// (~4 KB here) is never delivered/parsed by the phone — it accepts the
@@ -169,9 +170,14 @@ pub enum OutboundPayload {
 pub struct OutboundRequest<S = TcpStream> {
     endpoint_id: [u8; 4],
     socket: S,
+    /// The frame currently being read off `socket` (see `read_frame`).
+    rx_buf: Vec<u8>,
+    /// Set while a frame is being written. Still set afterwards, the frame was
+    /// cut off, and nothing may follow it.
+    writing: bool,
     pub state: InnerState,
     sender: Sender<ChannelMessage>,
-    receiver: Receiver<ChannelMessage>,
+    commands: Commands,
     payload: OutboundPayload,
     /// Mediums advertised to the peer in the ConnectionRequest. Defaults to
     /// Wi-Fi-LAN (the mDNS/TCP send path); a BLE send sets `[Ble, WifiLan]` so
@@ -219,12 +225,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
         payload: OutboundPayload,
         rdi: RemoteDeviceInfo,
     ) -> Self {
-        let receiver = sender.subscribe();
+        let commands = Commands::subscribe(&sender, id.clone());
         let OutboundPayload::Files(files) = &payload;
 
         Self {
             endpoint_id,
             socket,
+            rx_buf: Vec::new(),
+            writing: false,
             state: InnerState {
                 id,
                 server_seq: 0,
@@ -246,7 +254,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                 ..Default::default()
             },
             sender,
-            receiver,
+            commands,
             payload,
             mediums: vec![Medium::WifiLan.into()],
             pending_bwu: None,
@@ -269,61 +277,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
     }
 
     pub async fn handle(&mut self) -> Result<(), anyhow::Error> {
-        // Buffer for the 4-byte length
-        let mut length_buf = [0u8; 4];
-
         tokio::select! {
-            i = self.receiver.recv() => {
-                match i {
-                    Ok(channel_msg) => {
-                        if channel_msg.id != self.state.id {
-                            return Ok(());
-                        }
-
-                        if let channel::Message::Lib { action }  = &channel_msg.msg {
-                            debug!("outbound: got: {:?}", channel_msg);
-                            match action {
-                                TransferAction::TransferCancel => {
-                                    self.update_state(
-                                        |e| {
-                                            e.state = TransferState::Cancelled;
-                                        },
-                                        true,
-                                    ).await;
-                                    self.disconnection().await?;
-                                    return Err(anyhow!(crate::errors::AppError::NotAnError));
-                                },
-                                _ => {}
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        error!("inbound: channel error: {}", e);
-                    }
-                }
+            biased;
+            _ = self.commands.cancel.cancelled() => {
+                Err(self.end_session(TransferState::Cancelled).await)
             },
-            h = stream_read_exact(&mut self.socket, &mut length_buf) => {
-                h?;
-
-                self._handle(length_buf).await?
+            frame = read_frame_resumable(&mut self.socket, &mut self.rx_buf) => {
+                self._handle(frame?).await
             }
         }
-
-        Ok(())
     }
 
-    pub async fn _handle(&mut self, length_buf: [u8; 4]) -> Result<(), anyhow::Error> {
-        let msg_length = u32::from_be_bytes(length_buf) as usize;
-        // Ensure the message length is not unreasonably big to avoid allocation attacks
-        if msg_length > SANE_FRAME_LENGTH as usize {
-            error!("Message length too big");
-            return Err(anyhow!("value"));
-        }
-
-        // Allocate buffer for the actual message and read it
-        let mut frame_data = vec![0u8; msg_length];
-        stream_read_exact(&mut self.socket, &mut frame_data).await?;
-
+    pub async fn _handle(&mut self, frame_data: Vec<u8>) -> Result<(), anyhow::Error> {
         let current_state = &self.state;
         // Now determine what will be the request type based on current state
         match current_state.state {
@@ -762,8 +727,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                 }
             }
             location_nearby_connections::v1_frame::FrameType::KeepAlive => {
-                trace!("Sending keepalive");
-                self.send_keepalive(true).await?;
+                self.answer_keepalive(v1_frame).await?;
             }
             location_nearby_connections::v1_frame::FrameType::BandwidthUpgradeNegotiation => {
                 // The phone can start the upgrade negotiation while our state
@@ -795,15 +759,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
 
         if v1_frame.r#type() == sharing_nearby::v1_frame::FrameType::Cancel {
             info!("Transfer canceled");
-            self.update_state(
-                |e| {
-                    e.state = TransferState::Cancelled;
-                },
-                true,
-            )
-            .await;
-            self.disconnection().await?;
-            return Err(anyhow!(crate::errors::AppError::NotAnError));
+            return Err(self.end_session(TransferState::Cancelled).await);
         }
 
         match self.state.state {
@@ -1065,16 +1021,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
 
     /// Read one encrypted frame from the current channel, decrypt it (advancing
     /// client_seq), and return the OfflineFrame without dispatching to the
-    /// payload state machine.
+    /// payload state machine. Cancel-safe: a frame that is only partly there
+    /// stays in `rx_buf`.
     async fn read_encrypted_offline_frame(&mut self) -> Result<OfflineFrame, anyhow::Error> {
-        let mut len_buf = [0u8; 4];
-        stream_read_exact(&mut self.socket, &mut len_buf).await?;
-        let msg_len = u32::from_be_bytes(len_buf) as usize;
-        if msg_len == 0 || msg_len > SANE_FRAME_LENGTH as usize {
-            return Err(anyhow!("bad frame length {msg_len}"));
+        let data = read_frame_resumable(&mut self.socket, &mut self.rx_buf)
+            .await
+            .map_err(|e| e.context(SessionLost))?;
+        if data.is_empty() {
+            return Err(anyhow!("bad frame length 0"));
         }
-        let mut data = vec![0u8; msg_len];
-        stream_read_exact(&mut self.socket, &mut data).await?;
         if self.plaintext_channel {
             return Ok(OfflineFrame::decode(&*data)?);
         }
@@ -1748,10 +1703,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                             "Payload {total} bytes is too large to send over Bluetooth; \
                              put both devices on the same Wi-Fi and send over Wi-Fi instead"
                         );
-                        self.update_state(|e| e.state = TransferState::Cancelled, true)
-                            .await;
-                        self.disconnection().await?;
-                        return Err(anyhow!(crate::errors::AppError::NotAnError));
+                        return Err(self.end_session(TransferState::Cancelled).await);
                     }
                 }
 
@@ -1780,42 +1732,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                         Some(i) => i,
                         None => {
                             info!("All files have been transferred");
-                            // Let the RECEIVER hang up first. Windows finalizes the share
-                            // after the payload completes, and a DISCONNECTION frame from
-                            // us in that window makes it abort with "Can't complete
-                            // transfer" (observed: it slams the socket shut the same
-                            // second ours lands). Android receivers close / send their own
-                            // disconnection within ~1s of the last chunk, so waiting first
-                            // costs nothing there. Only if the peer holds the socket open
-                            // past the grace period do we announce our own disconnection
-                            // (the previous behavior) so nobody waits on us forever.
-                            // "Written" isn't "received": over Wi-Fi megabytes can
-                            // still sit in our socket's send queue. Start the grace
-                            // only once the phone's TCP stack has everything.
-                            self.wait_until_sent().await;
-                            let peer_closed =
-                                self.wait_for_peer_close(Duration::from_secs(15)).await;
-                            if !peer_closed {
-                                // Windows never sends a DISCONNECTION frame as a
-                                // sender and treats receiving one as a broken
-                                // transfer ("Can't complete") even with the file
-                                // already saved — mirror its etiquette: linger,
-                                // then hang up silently. Android peers keep the
-                                // announced disconnection (proven behavior).
-                                if peer_is_windows {
-                                    debug!("windows peer: closing quietly, no disconnection frame");
-                                } else {
-                                    debug!(
-                                        "peer still connected after grace; sending disconnection"
-                                    );
-                                    self.disconnection().await?;
-                                    self.wait_for_peer_close(Duration::from_secs(2)).await;
-                                }
-                            }
-                            // An Android receiver confirms by hanging up within a
-                            // second or two of the last byte. If it never did, it
-                            // did not complete the share — don't claim success.
-                            let confirmed = peer_closed || peer_is_windows;
+                            let confirmed = self.close_finished_send(peer_is_windows).await;
                             if !confirmed {
                                 warn!(
                                     "receiver never confirmed the transfer; reporting it as failed"
@@ -1832,8 +1749,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                                 true,
                             )
                             .await;
-                            // Breaking instead of NotAnError to allow peacefull termination
-                            break;
+                            // Reading on would keep the Wi-Fi link up, and other
+                            // sends waiting, for as long as the peer likes.
+                            return Err(anyhow!(crate::errors::AppError::NotAnError));
                         }
                     };
 
@@ -1842,40 +1760,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                         // Since this task's runtime is blocked with the outer loop,
                         // OutboundRequest::handle() will not be called again.
                         // Thus, we need to check for cancellation here.
-                        match self.receiver.try_recv() {
-                            Ok(channel_msg) => {
-                                if channel_msg.id == self.state.id {
-                                    // TODO: if-let chains will be available in 1.88
-                                    if let channel::Message::Lib { action } = &channel_msg.msg {
-                                        debug!("outbound: got: {:?}", channel_msg);
-                                        match action {
-                                            TransferAction::TransferCancel => {
-                                                self.update_state(
-                                                    |e| {
-                                                        e.state = TransferState::Cancelled;
-                                                    },
-                                                    true,
-                                                )
-                                                .await;
-                                                self.disconnection().await?;
-                                                return Err(anyhow!(
-                                                    crate::errors::AppError::NotAnError
-                                                ));
-                                            }
-                                            _ => {}
-                                        }
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                match e {
-                                    TryRecvError::Empty => {}
-                                    e => {
-                                        error!("inbound: channel error: {}", e)
-                                    }
-                                };
-                            }
-                        };
+                        if self.commands.cancel.is_cancelled() {
+                            return Err(self.end_session(TransferState::Cancelled).await);
+                        }
 
                         // Workaround to limit scope of the immutable borrow on self
                         let (curr_state, buffer, bytes_read) = {
@@ -2045,34 +1932,28 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                     "Cannot process: consent denied: {:?}",
                     v1_frame.connection_response.as_ref().unwrap().status()
                 );
-                self.update_state(
-                    |e| {
-                        e.state = TransferState::Rejected;
-                    },
-                    true,
-                )
-                .await;
-                self.disconnection().await?;
-                return Err(anyhow!(crate::errors::AppError::NotAnError));
+                Err(self.end_session(TransferState::Rejected).await)
             }
             sharing_nearby::connection_response_frame::Status::Unknown => {
                 error!("Unknown consent type: aborting");
-                self.update_state(
-                    |e| {
-                        e.state = TransferState::Disconnected;
-                    },
-                    true,
-                )
-                .await;
-                self.disconnection().await?;
-                return Err(anyhow!(crate::errors::AppError::NotAnError));
+                Err(self.end_session(TransferState::Disconnected).await)
             }
         }
+    }
 
-        Ok(())
+    /// End the session in `state` and tell the peer. The peer may be gone
+    /// already or no longer read, which must not change how the session ends.
+    async fn end_session(&mut self, state: TransferState) -> anyhow::Error {
+        self.update_state(|e| e.state = state, true).await;
+        let _ = tokio::time::timeout(GOODBYE_LIMIT, self.disconnection()).await;
+        anyhow!(crate::errors::AppError::NotAnError)
     }
 
     async fn disconnection(&mut self) -> Result<(), anyhow::Error> {
+        // The peer expects a handshake message until the keys exist.
+        if self.state.encrypt_key.is_none() {
+            return Ok(());
+        }
         let frame = location_nearby_connections::OfflineFrame {
             version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
             v1: Some(location_nearby_connections::V1Frame {
@@ -2094,28 +1975,59 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
     }
 
     /// After the last payload chunk, give the receiver time to finish writing
-    /// the file and close the connection on its own. We drain (and discard) any
-    /// trailing frames it sends — its own keep-alives / disconnection — and
-    /// return as soon as the peer closes (EOF) or `grace` elapses. This prevents
-    /// a fast caller from ripping the TCP socket down before the phone has
-    /// finalized the transfer.
-    /// Drain incoming frames until the peer closes the connection or `grace`
-    /// elapses, ACKING ITS KEEPALIVES along the way — a receiver that pings
-    /// every 5s (Windows) tears the session down if the pings go unanswered
-    /// while it finalizes. Returns `true` if the peer closed (EOF or an
-    /// explicit DISCONNECTION frame).
+    /// the file and close the connection on its own, then hang up. Returns
+    /// whether it has everything.
+    async fn close_finished_send(&mut self, peer_is_windows: bool) -> bool {
+        // Let the RECEIVER hang up first. Windows finalizes the share
+        // after the payload completes, and a DISCONNECTION frame from
+        // us in that window makes it abort with "Can't complete
+        // transfer" (observed: it slams the socket shut the same
+        // second ours lands). Android receivers close / send their own
+        // disconnection within ~1s of the last chunk, so waiting first
+        // costs nothing there. Only if the peer holds the socket open
+        // past the grace period do we announce our own disconnection
+        // (the previous behavior) so nobody waits on us forever.
+        // "Written" isn't "received": over Wi-Fi megabytes can
+        // still sit in our socket's send queue. Start the grace
+        // only once the phone's TCP stack has everything.
+        let mut sent = self.wait_until_sent().await;
+        if self.wait_for_peer_close(CLOSE_GRACE, &mut sent).await {
+            return true;
+        }
+        // Windows never sends a DISCONNECTION frame as a
+        // sender and treats receiving one as a broken
+        // transfer ("Can't complete") even with the file
+        // already saved — mirror its etiquette: linger,
+        // then hang up silently. Hanging up takes the link down as well, so
+        // the file must have arrived by then.
+        if peer_is_windows {
+            debug!("windows peer: closing quietly, no disconnection frame");
+            return sent;
+        }
+        // Android peers keep the announced disconnection (proven behavior).
+        // They confirm by hanging up within a second or two of the last byte.
+        // One that never did, did not complete the share — don't claim success.
+        debug!("peer still connected after grace; sending disconnection");
+        let goodbye = tokio::time::timeout(GOODBYE_LIMIT, self.disconnection()).await;
+        if matches!(goodbye, Ok(Ok(()))) {
+            self.wait_for_peer_close(GOODBYE_LIMIT, &mut sent).await;
+        }
+        false
+    }
+
     /// Wait (bounded) until the transport's send queue is empty, i.e. the peer's
     /// TCP stack has acknowledged every byte. Gives up if the queue stops
-    /// shrinking for 10 s. No-op where the transport can't tell (BLE).
-    async fn wait_until_sent(&mut self) {
+    /// shrinking for 10 s, and returns `false` then. No-op where the transport
+    /// can't tell (BLE).
+    async fn wait_until_sent(&mut self) -> bool {
         let Some(mut last) = self.socket.unsent_bytes() else {
-            return;
+            return true;
         };
         let mut last_progress = tokio::time::Instant::now();
         while last > 0 {
             if last_progress.elapsed() > Duration::from_secs(10) {
                 warn!("send queue stuck at {last} unsent bytes; continuing");
-                return;
+                return false;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
             let now = self.socket.unsent_bytes().unwrap_or(0);
@@ -2125,14 +2037,34 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
             last = now;
         }
         debug!("send queue drained");
+        true
     }
 
-    async fn wait_for_peer_close(&mut self, grace: Duration) -> bool {
+    /// Whether the peer's TCP stack has all we wrote, as far as we can tell.
+    fn all_sent(&self) -> bool {
+        self.socket.unsent_bytes().unwrap_or(0) == 0
+    }
+
+    /// Drain incoming frames until the peer closes the connection or `grace`
+    /// elapses, ACKING ITS KEEPALIVES along the way — a receiver that pings
+    /// every 5s (Windows) tears the session down if the pings go unanswered
+    /// while it finalizes. Returns `true` if the peer closed (EOF or an
+    /// explicit DISCONNECTION frame). `sent` is set once the send queue is seen
+    /// empty; our own answers go through that queue too, so it stays set.
+    async fn wait_for_peer_close(&mut self, grace: Duration, sent: &mut bool) -> bool {
         let deadline = tokio::time::Instant::now() + grace;
         loop {
-            match tokio::time::timeout_at(deadline, self.read_encrypted_offline_frame()).await {
-                Err(_) => return false, // grace elapsed, peer still connected
-                Ok(Err(e)) => {
+            *sent = *sent || self.all_sent();
+            let frame = tokio::select! {
+                _ = tokio::time::sleep_until(deadline) => {
+                    *sent = *sent || self.all_sent();
+                    return false; // grace elapsed, peer still connected
+                }
+                _ = tokio::time::sleep(Duration::from_millis(100)), if !*sent => continue,
+                frame = self.read_encrypted_offline_frame() => frame,
+            };
+            match frame {
+                Err(e) => {
                     // A clean close (EOF/reset) is how a receiver that finished
                     // hangs up. Anything else (garbage, a bad MAC, a plaintext
                     // teardown) is not a confirmation.
@@ -2152,11 +2084,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                     }
                     return closed;
                 }
-                Ok(Ok(frame)) => {
+                Ok(frame) => {
                     if let Some(v1) = frame.v1.as_ref() {
                         match v1.r#type() {
                             location_nearby_connections::v1_frame::FrameType::KeepAlive => {
-                                let _ = self.send_keepalive(true).await;
+                                *sent = *sent || self.all_sent();
+                                // A peer that no longer reads can block this.
+                                let answer = self.answer_keepalive(v1);
+                                if tokio::time::timeout_at(deadline, answer).await.is_err() {
+                                    return false;
+                                }
                             }
                             location_nearby_connections::v1_frame::FrameType::Disconnection => {
                                 debug!("peer sent DISCONNECTION during close-wait");
@@ -2368,6 +2305,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
         Ok(())
     }
 
+    /// Answer a ping, but not the answer to one of ours: two sides doing that
+    /// would never stop.
+    async fn answer_keepalive(
+        &mut self,
+        ping: &location_nearby_connections::V1Frame,
+    ) -> Result<(), anyhow::Error> {
+        if ping.keep_alive.as_ref().is_some_and(|k| k.ack()) {
+            return Ok(());
+        }
+        trace!("Sending keepalive");
+        self.send_keepalive(true).await
+    }
+
     async fn send_keepalive(&mut self, ack: bool) -> Result<(), anyhow::Error> {
         let ack_frame = location_nearby_connections::OfflineFrame {
             version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
@@ -2400,8 +2350,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
         prefixed_length.extend_from_slice(&length_bytes);
         prefixed_length.extend_from_slice(&data);
 
-        self.socket.write_all(&prefixed_length).await?;
-        self.socket.flush().await?;
+        // The peer would read whatever follows a frame that was cut off, by a
+        // time limit or a cancelled upgrade, as the rest of it.
+        if std::mem::replace(&mut self.writing, true) {
+            return Err(anyhow!("an earlier frame was cut off").context(SessionLost));
+        }
+        let write = async {
+            self.socket.write_all(&prefixed_length).await?;
+            self.socket.flush().await
+        };
+        write
+            .await
+            .map_err(|e| anyhow::Error::from(e).context(SessionLost))?;
+        self.writing = false;
 
         Ok(())
     }

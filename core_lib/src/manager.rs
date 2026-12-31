@@ -113,7 +113,7 @@ impl TcpServer {
                                             break;
                                         }
 
-                                        if ir.state.state != TransferState::Finished {
+                                        if !ir.state.state.is_final() {
                                             let _ = esender.send(ChannelMessage {
                                                 id: remote_addr.to_string(),
                                                 msg: channel::Message::Client(MessageClient {

@@ -230,15 +230,18 @@ impl RQS {
                     l2cap_psm,
                 );
 
+                let receives = crate::hdl::BleReceives {
+                    sender: self.message_sender.clone(),
+                    tcp_port: binded_port,
+                    tracker: tracker.clone(),
+                    ctk: ctoken.clone(),
+                };
+
                 if let Some((server, _)) = l2cap {
                     let l2cap_advert = advert.clone();
-                    let l2cap_sender = self.message_sender.clone();
-                    let l2cap_tcp_port = binded_port;
-                    let lctk = ctoken.clone();
+                    let l2cap_receives = receives.clone();
                     tracker.spawn(async move {
-                        server
-                            .run(l2cap_advert, l2cap_sender, l2cap_tcp_port, lctk)
-                            .await;
+                        server.run(l2cap_advert, l2cap_receives).await;
                     });
                 }
 
@@ -246,19 +249,10 @@ impl RQS {
                 // reads slot 0 for our advertisement, then drives the weave data
                 // socket which we bridge to the inbound handshake.
                 let gatt_advert = advert.clone();
-                let gatt_sender = self.message_sender.clone();
-                let gatt_tcp_port = binded_port;
-                let gctk = ctoken.clone();
                 tracker.spawn(async move {
-                    match crate::hdl::ReceiverGattServer::new(
-                        gatt_advert,
-                        gatt_sender,
-                        gatt_tcp_port,
-                    )
-                    .await
-                    {
+                    match crate::hdl::ReceiverGattServer::new(gatt_advert, receives).await {
                         Ok(srv) => {
-                            if let Err(e) = srv.run(gctk).await {
+                            if let Err(e) = srv.run().await {
                                 error!("ReceiverGattServer: {}", e);
                             }
                         }

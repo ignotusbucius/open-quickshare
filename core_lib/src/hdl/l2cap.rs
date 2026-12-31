@@ -4,12 +4,8 @@ use std::time::Duration;
 use bluer::l2cap::{Security, SecurityLevel, Socket, SocketAddr, Stream};
 use bluer::{Adapter, AddressType};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::broadcast::Sender;
-use tokio_util::sync::CancellationToken;
 
-use crate::channel::ChannelMessage;
-use crate::errors::AppError;
-use crate::hdl::{BleScanSuppressor, InboundRequest, cycle_advert_when_peer_gone};
+use crate::hdl::{BleReceives, BleScanSuppressor, ble_session_id, cycle_advert_when_peer_gone};
 
 const INNER_NAME: &str = "L2capServer";
 
@@ -153,13 +149,8 @@ impl L2capServer {
         ))
     }
 
-    pub async fn run(
-        self,
-        advert: Vec<u8>,
-        sender: Sender<ChannelMessage>,
-        tcp_port: u16,
-        ctk: CancellationToken,
-    ) {
+    pub async fn run(self, advert: Vec<u8>, receives: BleReceives) {
+        let ctk = receives.ctk.clone();
         info!("{INNER_NAME}: accepting Quick Share connections");
         loop {
             tokio::select! {
@@ -171,15 +162,13 @@ impl L2capServer {
                     Ok((stream, peer)) => {
                         info!("{INNER_NAME}: connection from {}", peer.addr);
                         let advert = advert.clone();
-                        let sender = sender.clone();
+                        let receives = receives.clone();
                         let adapter = self.adapter.clone();
                         tokio::spawn(async move {
                             // Scanning steals airtime from the link, exactly
                             // as it does from GATT sessions.
                             let _suppressor = BleScanSuppressor::new();
-                            if let Err(e) =
-                                serve_connection(stream, &advert, sender, tcp_port).await
-                            {
+                            if let Err(e) = serve_connection(stream, &advert, &receives).await {
                                 debug!("{INNER_NAME}: connection from {} ended: {e}", peer.addr);
                             }
                             // The LE connection carrying this socket consumed
@@ -221,8 +210,7 @@ async fn read_exact_lo(
 async fn serve_connection(
     mut stream: Stream,
     advert: &[u8],
-    sender: Sender<ChannelMessage>,
-    tcp_port: u16,
+    receives: &BleReceives,
 ) -> Result<(), anyhow::Error> {
     // Sniff the dialect from the first four bytes (see the type-level docs).
     let mut head = [0u8; 4];
@@ -233,14 +221,14 @@ async fn serve_connection(
     if head[0] == 0x00 && head[1] == 0x00 {
         // u32-BE frame lengths: the GmsCore BLE-socket stream.
         debug!("{INNER_NAME}: client speaks u32-framed packets");
-        serve_ble_socket(stream, leftover, advert, sender, tcp_port).await
+        serve_ble_socket(stream, leftover, advert, receives).await
     } else if head[0] == 0x00 {
         // u16-BE packet lengths around the command protocol.
         debug!("{INNER_NAME}: client speaks length-prefixed command packets");
-        serve_commands(stream, leftover, true, advert, sender, tcp_port).await
+        serve_commands(stream, leftover, true, advert, receives).await
     } else {
         debug!("{INNER_NAME}: client speaks bare command packets");
-        serve_commands(stream, leftover, false, advert, sender, tcp_port).await
+        serve_commands(stream, leftover, false, advert, receives).await
     }
 }
 
@@ -255,8 +243,7 @@ async fn serve_ble_socket(
     mut stream: Stream,
     mut leftover: Vec<u8>,
     advert: &[u8],
-    sender: Sender<ChannelMessage>,
-    tcp_port: u16,
+    receives: &BleReceives,
 ) -> Result<(), anyhow::Error> {
     loop {
         let Some(msg) = read_frame(&mut stream, &mut leftover).await? else {
@@ -270,8 +257,7 @@ async fn serve_ble_socket(
         // Weave-style messages: [00 00 00|service_hash][data].
         if msg.len() >= 3 && (msg[..3] == [0, 0, 0] || msg[..3] == SVC_HASH) {
             let local_eid = crate::hdl::blea::endpoint_id_from_service_data(advert);
-            return serve_weave_messages(stream, leftover, Some(msg), sender, tcp_port, local_eid)
-                .await;
+            return serve_weave_messages(stream, leftover, Some(msg), receives, local_eid).await;
         }
 
         // Otherwise: a u32-framed BleL2capPacket command.
@@ -307,8 +293,7 @@ async fn serve_ble_socket(
                 // service-hash-tagged entries) -- not the bare endpoint
                 // channel.
                 let local_eid = crate::hdl::blea::endpoint_id_from_service_data(advert);
-                return serve_weave_messages(stream, leftover, None, sender, tcp_port, local_eid)
-                    .await;
+                return serve_weave_messages(stream, leftover, None, receives, local_eid).await;
             }
             other => anyhow::bail!("unsupported framed command {other:?}"),
         }
@@ -329,21 +314,19 @@ pub(crate) async fn send_frame<S: AsyncWrite + Unpin>(
 
 /// Weave-style messages over u32 frames, bridged to the inbound handshake
 /// through an in-memory duplex exactly like the GATT weave socket.
-async fn serve_weave_messages(
-    stream: Stream,
+async fn serve_weave_messages<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
     leftover: Vec<u8>,
     first_msg: Option<Vec<u8>>,
-    sender: Sender<ChannelMessage>,
-    tcp_port: u16,
+    receives: &BleReceives,
     local_eid: Option<[u8; 4]>,
 ) -> Result<(), anyhow::Error> {
     let (inbound_side, local) = tokio::io::duplex(64 * 1024);
-    tokio::spawn(run_inbound(
+    receives.start(
         crate::hdl::MigratableStream::Ble(inbound_side),
-        sender,
-        tcp_port,
+        ble_session_id("ble-l2cap"),
         local_eid,
-    ));
+    );
     bridge_weave_messages(stream, leftover, first_msg, local).await
 }
 
@@ -477,8 +460,7 @@ async fn serve_commands(
     mut leftover: Vec<u8>,
     length_prefixed: bool,
     advert: &[u8],
-    sender: Sender<ChannelMessage>,
-    tcp_port: u16,
+    receives: &BleReceives,
 ) -> Result<(), anyhow::Error> {
     loop {
         let packet: Vec<u8> = if length_prefixed {
@@ -558,13 +540,12 @@ async fn serve_commands(
                     );
                 }
                 let local_eid = crate::hdl::blea::endpoint_id_from_service_data(advert);
-                run_inbound(
+                let receive = receives.start(
                     crate::hdl::MigratableStream::L2cap(stream),
-                    sender,
-                    tcp_port,
+                    ble_session_id("ble-l2cap"),
                     local_eid,
-                )
-                .await;
+                );
+                let _ = receive.await;
                 return Ok(());
             }
             other => anyhow::bail!("unsupported command {other}"),
@@ -586,34 +567,6 @@ async fn send_packet(
         stream.write_all(packet).await?;
     }
     Ok(())
-}
-
-/// Runs the transport-generic inbound handshake; the Wi-Fi bandwidth upgrade
-/// works the same as from the GATT weave path.
-async fn run_inbound(
-    socket: crate::hdl::MigratableStream,
-    sender: Sender<ChannelMessage>,
-    tcp_port: u16,
-    local_eid: Option<[u8; 4]>,
-) {
-    let mut ir = InboundRequest::new(socket, "ble-l2cap".to_string(), sender);
-    ir.set_bwu_tcp_port(tcp_port);
-    if let Some(eid) = local_eid {
-        ir.set_local_endpoint_id(eid);
-    }
-    loop {
-        if let Err(e) = ir.handle().await {
-            if !matches!(e.downcast_ref(), Some(AppError::NotAnError)) {
-                debug!("{INNER_NAME}: inbound ended: {e}");
-            }
-            break;
-        }
-        if ir.take_bwu_pending() || ir.bwu_retry_due() {
-            if let Err(e) = ir.do_bwu().await {
-                warn!("{INNER_NAME}: BWU failed, staying on L2CAP: {e}");
-            }
-        }
-    }
 }
 
 #[cfg(test)]

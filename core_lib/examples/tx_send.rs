@@ -13,9 +13,29 @@ extern crate log;
 use std::time::Duration;
 
 use rqs_lib::channel::{ChannelMessage, Message};
-use rqs_lib::hdl::{OutboundPayload, OutboundRequest, TransferState, dial, scan_once};
+use rqs_lib::errors::AppError;
+use rqs_lib::hdl::{
+    MigratableStream, OutboundPayload, OutboundRequest, TransferState, dial, scan_once,
+};
 use tokio::sync::broadcast;
 use tracing_subscriber::EnvFilter;
+
+/// Runs the transfer to its end and returns the state it ended in. Takes the
+/// request, so that what it holds is cleaned up before the process exits.
+async fn transfer(
+    mut or: OutboundRequest<MigratableStream>,
+) -> Result<TransferState, anyhow::Error> {
+    or.send_connection_request().await?;
+    or.send_ukey2_client_init().await?;
+    loop {
+        if let Err(e) = or.handle().await {
+            return match e.downcast_ref() {
+                Some(AppError::NotAnError) => Ok(or.state.state.clone()),
+                None => Err(e.context(format!("send failed in state {:?}", or.state.state))),
+            };
+        }
+    }
+}
 
 #[tokio::main]
 async fn main() -> Result<(), anyhow::Error> {
@@ -119,29 +139,11 @@ async fn main() -> Result<(), anyhow::Error> {
     );
     or.set_mediums(mediums);
 
-    or.send_connection_request().await?;
-    or.send_ukey2_client_init().await?;
-
-    loop {
-        match or.handle().await {
-            Ok(()) => {
-                if matches!(
-                    or.state.state,
-                    TransferState::Finished | TransferState::Cancelled | TransferState::Rejected
-                ) {
-                    break;
-                }
-            }
-            Err(e) => {
-                if e.to_string().contains("NotAnError") {
-                    break;
-                }
-                error!("send failed in state {:?}: {e}", or.state.state);
-                std::process::exit(1);
-            }
+    match transfer(or).await? {
+        TransferState::Finished => {
+            info!("done");
+            Ok(())
         }
+        state => anyhow::bail!("not sent: {state:?}"),
     }
-
-    info!("done: final state {:?}", or.state.state);
-    Ok(())
 }

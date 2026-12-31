@@ -11,15 +11,22 @@ use rqs_lib::hdl::{allow_network_changes, join_wifi, start_hotspot};
 
 /// Keeps the profiles as files, and is as slow as the real one: a profile only
 /// exists some time after the command creating it started. The user's own only
-/// comes back when asked for by UUID, as if it didn't autoconnect.
+/// comes back when asked for by UUID, as if it didn't autoconnect. With a file
+/// `switched`, the user has picked another network meanwhile.
 const FAKE_NMCLI: &str = r#"#!/bin/sh
 PATH=/usr/bin:/bin
 cd "$(dirname "$0")"
+if [ "$*" = "-t -f UUID,DEVICE,NAME connection show --active" ]; then
+  echo "11111111-aaaa:eth0:Wired"
+  if [ -e switched ]; then echo "33333333-cccc:wlan0:Cafe"
+  elif [ -e packet-qs-join ]; then echo "44444444-dddd:wlan0:packet-qs-join"
+  elif [ -e packet-qs-hotspot ]; then echo "55555555-eeee:wlan0:packet-qs-hotspot"
+  else echo "22222222-bbbb:wlan0:Home\:5G"; fi
+  exit
+fi
 echo "$*" >> log
 case "$*" in
   "-t -f DEVICE,TYPE device") echo "wlan0:wifi" ;;
-  "-t -f UUID,DEVICE connection show --active")
-    echo "11111111-aaaa:eth0"; echo "22222222-bbbb:wlan0" ;;
   "-g IP4.ADDRESS"*) echo "192.168.49.2/24" ;;
   "connection up uuid 22222222-bbbb") sleep 0.3; echo "restored" >> log ;;
   "connection add"*) sleep 0.6; touch packet-qs-join ;;
@@ -82,6 +89,24 @@ fn stopping_restores_the_previous_wifi() {
             "connection delete packet-qs-hotspot\nconnection up uuid 22222222-bbbb\nrestored\n"
         );
         drop(hosted);
+
+        // The user has picked another network meanwhile: that one stays.
+        for host in [true, false] {
+            allow_network_changes();
+            let (_hosted, _joined);
+            if host {
+                _hosted = start_hotspot().await.unwrap();
+            } else {
+                _joined = join_wifi("DIRECT-phone", "password").await.unwrap();
+            }
+            std::fs::write(dir.join("switched"), "").unwrap();
+            take_log();
+            RQS::default().begin_stop().await;
+            assert!(!left_behind());
+            let calls = take_log();
+            assert!(!calls.contains("connection up"), "{calls}");
+            std::fs::remove_file(dir.join("switched")).unwrap();
+        }
 
         // A session still running must not take the PC off its Wi-Fi again.
         assert!(join_wifi("DIRECT-phone", "password").await.is_err());

@@ -38,6 +38,7 @@ fn changes() -> MutexGuard<'static, Changes> {
 struct Change {
     /// The NetworkManager profile to delete, which also deactivates it.
     con_name: &'static str,
+    ifname: String,
     /// UUID of the connection to bring back up afterwards. NetworkManager only
     /// does that by itself for profiles that autoconnect.
     prior: Option<String>,
@@ -57,12 +58,19 @@ impl Change {
             return;
         }
         let delete = ["connection", "delete", self.con_name];
+        let mut user_switched = false;
         // A setup command may be under way. Deleting the profile makes it give
         // up, but if it hadn't created the profile yet that achieved nothing:
         // repeat until a deletion came after its end. Not forever, as the
         // command's task may belong to a runtime nobody drives any more.
         for _ in 0..50 {
             let idle = tokio::time::timeout(Duration::from_millis(200), self.setup.lock()).await;
+            // The prior connection is still active if the setup didn't get far.
+            user_switched = active_connection(&self.ifname)
+                .await
+                .is_some_and(|(uuid, name)| {
+                    name != self.con_name && Some(&uuid) != self.prior.as_ref()
+                });
             if let Err(e) = nmcli(&delete).await {
                 debug!("Network: {e}");
             }
@@ -70,7 +78,12 @@ impl Change {
                 break;
             }
         }
-        if let Some(prior) = &self.prior
+        if user_switched {
+            info!(
+                "Network: {} was switched meanwhile, leaving it",
+                self.ifname
+            );
+        } else if let Some(prior) = &self.prior
             && let Err(e) = nmcli(&["connection", "up", "uuid", prior]).await
         {
             warn!("Network: couldn't go back to '{prior}': {e}");
@@ -87,13 +100,18 @@ struct NetworkChange(Arc<Change>);
 
 impl NetworkChange {
     /// To be called before touching the network. Fails while stopping.
-    fn begin(con_name: &'static str, prior: Option<String>) -> Result<Self, anyhow::Error> {
+    fn begin(
+        con_name: &'static str,
+        ifname: &str,
+        prior: Option<String>,
+    ) -> Result<Self, anyhow::Error> {
         let mut changes = changes();
         if changes.stopping {
             anyhow::bail!("the service is stopping");
         }
         let change = Arc::new(Change {
             con_name,
+            ifname: ifname.to_string(),
             prior,
             ended: AtomicBool::new(false),
             setup: Default::default(),
@@ -217,8 +235,21 @@ impl std::fmt::Debug for JoinGuard {
     }
 }
 
-/// The Wi-Fi interface, and the UUID of the connection active on it. Not its
-/// name: that needn't be unique, and nmcli escapes some characters in it.
+/// UUID and name of the connection active on an interface. To refer to it use
+/// the UUID: names needn't be unique, and nmcli escapes some characters in them.
+async fn active_connection(ifname: &str) -> Option<(String, String)> {
+    let fields = "UUID,DEVICE,NAME";
+    let active = nmcli(&["-t", "-f", fields, "connection", "show", "--active"])
+        .await
+        .ok()?;
+    active.lines().find_map(|l| {
+        let (uuid, rest) = l.split_once(':')?;
+        let name = rest.strip_prefix(ifname)?.strip_prefix(':')?;
+        Some((uuid.to_owned(), name.to_owned()))
+    })
+}
+
+/// The Wi-Fi interface, and the UUID of the connection active on it.
 async fn wifi_interface() -> Result<(String, Option<String>), anyhow::Error> {
     let devs = nmcli(&["-t", "-f", "DEVICE,TYPE", "device"]).await?;
     let ifname = devs
@@ -226,14 +257,8 @@ async fn wifi_interface() -> Result<(String, Option<String>), anyhow::Error> {
         .find_map(|l| l.strip_suffix(":wifi").map(str::to_owned))
         .ok_or_else(|| anyhow::anyhow!("no Wi-Fi interface"))?;
 
-    let active = nmcli(&["-t", "-f", "UUID,DEVICE", "connection", "show", "--active"])
-        .await
-        .unwrap_or_default();
-    let uuid = active
-        .lines()
-        .filter_map(|l| l.split_once(':'))
-        .find_map(|(uuid, device)| (device == ifname).then(|| uuid.to_owned()));
-    Ok((ifname, uuid))
+    let prior = active_connection(&ifname).await.map(|(uuid, _)| uuid);
+    Ok((ifname, prior))
 }
 
 /// Joins a peer-hosted Wi-Fi network (the phone's Wi-Fi Direct group appears
@@ -248,7 +273,7 @@ pub async fn join_wifi(ssid: &str, password: &str) -> Result<JoinGuard, anyhow::
 
     let guard = JoinGuard {
         ssid: ssid.to_string(),
-        change: NetworkChange::begin(JOIN_CON_NAME, prior)?,
+        change: NetworkChange::begin(JOIN_CON_NAME, &ifname, prior)?,
     };
 
     // Create a profile directly instead of `device wifi connect`: the latter
@@ -385,7 +410,7 @@ pub async fn start_hotspot() -> Result<HotspotGuard, anyhow::Error> {
     };
 
     // 2.4GHz for reach and because every client supports it.
-    let change = NetworkChange::begin(CON_NAME, prior)?;
+    let change = NetworkChange::begin(CON_NAME, &ifname, prior)?;
     change
         .setup(&[
             "device", "wifi", "hotspot", "ifname", &ifname, "con-name", CON_NAME, "ssid", &ssid,

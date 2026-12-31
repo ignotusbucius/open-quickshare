@@ -299,32 +299,39 @@ fn spawn_receiver_tasks(app_handle: &AppHandle) {
     let capp_handle = app_handle.clone();
     tauri::async_runtime::spawn(async move {
         let state: tauri::State<'_, AppState> = capp_handle.state();
-        let mut receiver = state.message_sender.subscribe();
+        let receiver = state.message_sender.subscribe();
 
-        loop {
-            let rinfo = receiver.recv().await;
+        forward_messages(receiver, |info| {
+            if FrontChannelMessage::lib_state(&info) == Some(TransferState::WaitingForUserConsent) {
+                let name = FrontChannelMessage::lib_source_name(&info)
+                    .unwrap_or_else(|| i18n::tr(&capp_handle, "unknown_device", &[]));
+                send_request_notification(name, info.id.clone(), &capp_handle);
+            }
+            rs2js_channelmessage(info, &capp_handle);
+        })
+        .await;
+    });
 
-            match rinfo {
-                Ok(info) => {
-                    if FrontChannelMessage::lib_state(&info)
-                        == Some(TransferState::WaitingForUserConsent)
-                    {
-                        let name = FrontChannelMessage::lib_source_name(&info)
-                            .unwrap_or_else(|| i18n::tr(&capp_handle, "unknown_device", &[]));
-                        send_request_notification(name, info.id.clone(), &capp_handle);
+    #[cfg(target_os = "linux")]
+    {
+        let capp_handle = app_handle.clone();
+        tauri::async_runtime::spawn(async move {
+            let state: tauri::State<'_, AppState> = capp_handle.state();
+            let mut receiver = state.message_sender.subscribe();
+
+            loop {
+                match receiver.recv().await {
+                    Ok(info) => {
+                        if let Some(front) = FrontChannelMessage::from_lib(info) {
+                            dbus::transfer_changed(&capp_handle, &front).await;
+                        }
                     }
-                    #[cfg(target_os = "linux")]
-                    if let Some(front) = FrontChannelMessage::from_lib(info.clone()) {
-                        dbus::transfer_changed(&capp_handle, &front).await;
-                    }
-                    rs2js_channelmessage(info, &capp_handle);
-                }
-                Err(e) => {
-                    error!("RecvError: message_sender: {e}");
+                    Err(broadcast::error::RecvError::Closed) => return,
+                    Err(e) => warn!("dbus: signals lost: {e}"),
                 }
             }
-        }
-    });
+        });
+    }
 
     let capp_handle = app_handle.clone();
     tauri::async_runtime::spawn(async move {
@@ -397,6 +404,23 @@ fn spawn_receiver_tasks(app_handle: &AppHandle) {
     });
 }
 
+/// Hand every message to the window. Takes a plain function on purpose: the
+/// channel holds only a few messages, so waiting for anything else here, like a
+/// session bus that stalls, would lose the end of a transfer. The window then
+/// keeps that transfer open and allows no other send.
+async fn forward_messages(
+    mut receiver: broadcast::Receiver<ChannelMessage>,
+    mut show: impl FnMut(ChannelMessage),
+) {
+    loop {
+        match receiver.recv().await {
+            Ok(info) => show(info),
+            Err(broadcast::error::RecvError::Closed) => return,
+            Err(e) => error!("RecvError: message_sender: {e}"),
+        }
+    }
+}
+
 fn handle_window_event(w: &Window, event: &WindowEvent) {
     if let tauri::WindowEvent::CloseRequested { api, .. } = event {
         if get_realclose(w.app_handle()) {
@@ -447,4 +471,46 @@ fn kill_app(app_handle: &AppHandle) {
     });
 
     app_handle.exit(-1);
+}
+
+#[cfg(test)]
+mod tests {
+    use rqs_lib::channel::{Message, MessageClient, TransferKind};
+
+    use super::*;
+
+    fn message(id: &str, state: TransferState) -> ChannelMessage {
+        ChannelMessage {
+            id: id.to_owned(),
+            msg: Message::Client(MessageClient {
+                kind: TransferKind::Outbound,
+                state: Some(state),
+                metadata: None,
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stalled_session_bus_costs_the_window_no_event() {
+        // As many as the library's channel holds.
+        let (sender, _) = broadcast::channel(50);
+        // The signals' own task, stuck in its first one for good.
+        let mut signals = sender.subscribe();
+        tokio::spawn(async move {
+            let _ = signals.recv().await;
+            std::future::pending::<()>().await;
+        });
+        let mut shown = Vec::new();
+        let forward = forward_messages(sender.subscribe(), |m| shown.push(m));
+        let transfers = async move {
+            let _ = sender.send(message("ble://phone", TransferState::Disconnected));
+            for _ in 0..100 {
+                let _ = sender.send(message("another", TransferState::ReceivingFiles));
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::join!(forward, transfers);
+        assert_eq!(shown.len(), 101);
+        assert_eq!(shown[0].id, "ble://phone");
+    }
 }

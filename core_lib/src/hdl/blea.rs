@@ -584,7 +584,7 @@ impl<A: BleAdapter> ReceiverAdvertiser<A> {
             // connectable set while a previous LE connection is still winding
             // down).
             let (handles, both) = loop {
-                let generation = reach.generation();
+                let generation = reach.registering();
                 match self.register_all().await {
                     Ok(handles) => {
                         // Another Open QuickShare can't decode the header alone,
@@ -951,10 +951,13 @@ mod tests {
         seconds(8).await;
         assert!(s.found());
         assert_eq!(s.adapter.registrations(), 4);
+        // That was while the link was open, so it takes another one.
         s.disconnect();
-        seconds(10).await;
-        assert!(s.found());
-        assert_eq!(s.adapter.registrations(), 4);
+        for _ in 0..10 {
+            seconds(1).await;
+            assert!(s.found());
+        }
+        assert_eq!(s.adapter.registrations(), 6);
 
         s.connect();
         seconds(29).await;
@@ -964,15 +967,40 @@ mod tests {
         // Registering while the link is open may never get on the air.
         s.cycle.notify_one();
         seconds(5).await;
-        assert_eq!(s.adapter.registrations(), 6);
+        assert_eq!(s.adapter.registrations(), 8);
         assert!(!s.found());
         // Nor does the end of the link bring back what it used up.
         s.disconnect();
         seconds(1).await;
         assert!(!s.found());
         seconds(2).await;
-        assert_eq!(s.adapter.registrations(), 8);
+        assert_eq!(s.adapter.registrations(), 10);
         assert!(s.found());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_short_connection_costs_one_new_advertisement() {
+        // Found at the regular check, and gone before it counts.
+        let s = setup(true, |_| {}).await;
+        s.adapter.set(|a| a.connected = vec![PHONE]);
+        seconds(30).await;
+        assert_eq!(s.adapter.registrations(), 2);
+        s.disconnect();
+        for _ in 0..10 {
+            seconds(1).await;
+            assert!(s.found());
+        }
+        assert_eq!(s.adapter.registrations(), 4);
+
+        // Not a second one if the end of a session has asked for it already.
+        let s = setup(true, |_| {}).await;
+        s.connect();
+        seconds(5).await;
+        s.disconnect();
+        seconds(2).await;
+        s.cycle.notify_one();
+        seconds(15).await;
+        assert_eq!(s.adapter.registrations(), 4);
     }
 
     #[tokio::test(start_paused = true)]

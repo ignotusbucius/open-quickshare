@@ -24,6 +24,9 @@ const INNER_NAME: &str = "BleReach";
 /// moment only to read our advertisement; announcing us over mDNS then would
 /// lead them to the LAN.
 const LINGER_LIMIT: Duration = Duration::from_secs(30);
+/// How long whoever served a connection may take to renew the advertisements
+/// after its end. They wait for that as well.
+const RENEW_GRACE: Duration = Duration::from_secs(5);
 /// How often a connection is checked.
 const LINGER_POLL: Duration = Duration::from_millis(500);
 /// Hard cap on listing the connected devices.
@@ -157,8 +160,12 @@ impl BleReach {
         self.status.send_modify(|s| s.gatt = None);
     }
 
-    /// To be asked before registering advertisements, for [`Self::registered`].
-    pub(crate) fn generation(&self) -> u64 {
+    /// To be called before registering advertisements, for [`Self::registered`].
+    pub(crate) fn registering(&self) -> u64 {
+        self.status.send_modify(|s| {
+            s.registrations += 1;
+            s.renew = false;
+        });
         self.status.borrow().generation
     }
 
@@ -182,7 +189,9 @@ impl BleReach {
         loop {
             let outdated = {
                 let s = status.borrow_and_update();
-                s.registered != s.generation && s.lingering == 0 && s.powered != Some(false)
+                (s.registered != s.generation || s.renew)
+                    && s.lingering == 0
+                    && s.powered != Some(false)
             };
             if *forced.borrow_and_update() && outdated {
                 return;
@@ -265,9 +274,27 @@ impl BleReach {
                         s.generation += 1;
                     });
                 }
+                counted
             };
-            ctk.run_until_cancelled(watch).await;
+            let counted = ctk.run_until_cancelled(watch).await;
+            // Before the wait below: the peer may come back during it.
             reach.watched.lock().unwrap().remove(&peer);
+            if counted == Some(false) {
+                ctk.run_until_cancelled(reach.renew_unless_done()).await;
+            }
+        });
+    }
+
+    /// A short connection used up an advertisement as well. Usually it is renewed
+    /// by whoever served the peer, but not if the peer never asked for anything,
+    /// or if they gave up waiting for it to disconnect.
+    async fn renew_unless_done(&self) {
+        let before = self.status.borrow().registrations;
+        tokio::time::sleep(RENEW_GRACE).await;
+        self.status.send_if_modified(|s| {
+            let missing = s.registrations == before;
+            s.renew |= missing;
+            missing
         });
     }
 

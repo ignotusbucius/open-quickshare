@@ -52,6 +52,10 @@ pub struct BleStatus {
     pub generation: u64,
     /// The generation of the latest registration.
     pub registered: u64,
+    /// How often we have begun to register advertisements.
+    pub registrations: u64,
+    /// Whether to register them again, though not in enough doubt to need mDNS.
+    pub renew: bool,
 }
 
 impl BleStatus {

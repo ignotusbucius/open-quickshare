@@ -20,21 +20,32 @@ pub fn restore(app_handle: &AppHandle) -> bool {
         return false;
     };
     let backup = path.with_extension("json.bak");
-    let restored = restore_damaged(&path, &backup);
-    let _ = BACKUP.set(backup);
-    restored
+    match restore_damaged(&path, &backup) {
+        Ok(restored) => {
+            let _ = BACKUP.set(backup);
+            restored
+        }
+        // The backup is all there is now: this run must not overwrite it.
+        Err(e) => {
+            eprintln!("couldn't restore the damaged settings: {e}");
+            false
+        }
+    }
 }
 
-fn restore_damaged(path: &Path, backup: &Path) -> bool {
+fn restore_damaged(path: &Path, backup: &Path) -> std::io::Result<bool> {
     let intact = |bytes: &[u8]| serde_json::from_slice::<Settings>(bytes).is_ok();
     // No file at all is a first start, or the user's way to start over.
     match std::fs::read(path) {
         Ok(bytes) if !intact(&bytes) => {}
-        _ => return false,
+        _ => return Ok(false),
     }
     match std::fs::read(backup) {
-        Ok(bytes) if intact(&bytes) => std::fs::write(path, bytes).is_ok(),
-        _ => false,
+        // Replacing it also works if only the file itself is read-only.
+        Ok(bytes) if intact(&bytes) => std::fs::write(path, &bytes)
+            .or_else(|_| replace_file(path, &bytes))
+            .map(|()| true),
+        _ => Ok(false),
     }
 }
 
@@ -253,19 +264,25 @@ mod tests {
         let (current, saved) = (r#"{"port":1}"#, r#"{"port":2}"#);
         replace_file(&backup, saved.as_bytes()).unwrap();
 
-        assert!(!restore_damaged(&path, &backup));
+        assert!(!restore_damaged(&path, &backup).unwrap());
         assert!(!path.exists());
         std::fs::write(&path, current).unwrap();
-        assert!(!restore_damaged(&path, &backup));
+        assert!(!restore_damaged(&path, &backup).unwrap());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), current);
         for damaged in ["", r#"{"port":"#] {
             std::fs::write(&path, damaged).unwrap();
-            assert!(restore_damaged(&path, &backup), "{damaged:?}");
+            assert!(restore_damaged(&path, &backup).unwrap(), "{damaged:?}");
             assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
         }
         std::fs::write(&path, "").unwrap();
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&path, permissions).unwrap();
+        assert!(restore_damaged(&path, &backup).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
+        std::fs::write(&path, "").unwrap();
         std::fs::write(&backup, "").unwrap();
-        assert!(!restore_damaged(&path, &backup));
+        assert!(!restore_damaged(&path, &backup).unwrap());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -12,6 +12,7 @@ use rqs_lib::hdl::{allow_network_changes, join_wifi, start_hotspot};
 /// Keeps the profiles as files, and is as slow as the real one: a profile only
 /// exists some time after the command creating it started.
 const FAKE_NMCLI: &str = r#"#!/bin/sh
+PATH=/usr/bin:/bin
 cd "$(dirname "$0")"
 echo "$*" >> log
 case "$*" in
@@ -32,9 +33,10 @@ fn stopping_restores_the_previous_wifi() {
     let nmcli = dir.join("nmcli");
     std::fs::write(&nmcli, FAKE_NMCLI).unwrap();
     std::fs::set_permissions(&nmcli, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap());
+    // Nothing but the fake: if it can't be executed (a noexec temp directory),
+    // the real nmcli must not be found instead and switch the host's Wi-Fi.
     // SAFETY: the only test of this binary, and no other thread runs yet.
-    unsafe { std::env::set_var("PATH", path) };
+    unsafe { std::env::set_var("PATH", &dir) };
 
     // What was logged since the last call.
     let mut seen = 0;

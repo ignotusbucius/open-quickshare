@@ -419,3 +419,37 @@ impl RQS {
         DEVICE_NAME.read().unwrap().clone()
     }
 }
+
+#[cfg(all(test, feature = "experimental", target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_returns_once_the_radio_is_free() {
+        use tokio::time::{Duration, Instant, sleep};
+
+        // The download path is shared by the process, other tests included.
+        let downloads = Some(std::env::temp_dir());
+        let mut rqs = RQS::new(Visibility::Invisible, None, downloads, None);
+        let (tracker, ctoken) = (TaskTracker::new(), CancellationToken::new());
+        rqs.tracker = Some(tracker.clone());
+        rqs.ctoken = Some(ctoken.clone());
+        let radio = hdl::Radio::shared();
+        let lease = radio.lease().unwrap();
+        // A receive that notices the stop, and whose link takes 5 s to go.
+        tracker.spawn(async move {
+            ctoken.cancelled().await;
+            assert!(hdl::Radio::shared().lease().is_none());
+            tokio::spawn(async move {
+                sleep(Duration::from_secs(5)).await;
+                drop(lease);
+            });
+        });
+        let start = Instant::now();
+        rqs.stop().await;
+        assert_eq!(start.elapsed(), Duration::from_secs(5));
+        assert!(radio.lease().is_none(), "a stopped service takes no radio");
+        radio.open();
+        assert!(radio.lease().is_some());
+    }
+}

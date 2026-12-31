@@ -2655,3 +2655,6 @@ impl InboundRequest<crate::hdl::MigratableStream> {
         Ok(())
     }
 }
+
+#[cfg(all(test, feature = "experimental", target_os = "linux"))]
+mod direct_link_tests;

@@ -50,6 +50,10 @@ mod outbound;
 pub use outbound::*;
 mod session;
 pub(crate) use session::*;
+#[cfg(all(test, feature = "experimental", target_os = "linux"))]
+pub(crate) mod testing;
+#[cfg(all(test, feature = "experimental", target_os = "linux"))]
+pub(crate) use radio::testing::FakeNm;
 
 /// An id for a transfer arriving over BLE, which has no address to name it.
 /// Unique, so that answering an old request can't accept a newer one.

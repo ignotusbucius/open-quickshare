@@ -466,3 +466,272 @@ impl TcpServer {
         });
     }
 }
+
+#[cfg(all(test, feature = "experimental", target_os = "linux"))]
+mod tests {
+    use std::sync::Mutex;
+    use std::sync::atomic::Ordering;
+
+    use tokio::sync::{broadcast, mpsc};
+    use tokio::time::{Instant, sleep, timeout};
+
+    use super::*;
+    use crate::channel::TransferAction;
+    use crate::hdl::testing::*;
+    use crate::hdl::{FakeNm, join_wifi};
+    use crate::sharing_nearby::connection_response_frame::Status;
+
+    const CARD: &str = "ble://phone";
+
+    async fn server() -> (TcpServer, broadcast::Receiver<ChannelMessage>) {
+        let listeners = Listeners::bind(0).await.unwrap();
+        let (sender, ui) = broadcast::channel(256);
+        let (_, connect) = mpsc::channel(1);
+        let mut server = TcpServer::new(*b"TEST", listeners, sender, connect).unwrap();
+        server.radio = FakeNm::new().1;
+        (server, ui)
+    }
+
+    fn info(file: &TestFile) -> SendInfo {
+        SendInfo {
+            id: CARD.to_owned(),
+            name: "phone".to_owned(),
+            addr: String::new(),
+            ob: OutboundPayload::Files(vec![file.path()]),
+            ble: true,
+            endpoint_id: Some(hex::encode(b"PHNE")),
+        }
+    }
+
+    fn device() -> RemoteDeviceInfo {
+        RemoteDeviceInfo {
+            name: "phone".to_owned(),
+            device_type: crate::DeviceType::Phone,
+        }
+    }
+
+    fn finals(ui: &mut broadcast::Receiver<ChannelMessage>) -> Vec<TransferState> {
+        let mut states = states(ui, CARD);
+        states.retain(TransferState::is_final);
+        states
+    }
+
+    /// Bluetooth without a radio: these are in reach, and dialling an address
+    /// below 10 fails.
+    struct FakeBle {
+        in_reach: Vec<BleTarget>,
+        scan: Duration,
+        dialled: Mutex<Vec<u8>>,
+        line: Mutex<Option<MigratableStream>>,
+    }
+
+    impl FakeBle {
+        fn new(in_reach: &[u8]) -> (Self, tokio::io::DuplexStream) {
+            let (ours, theirs) = tokio::io::duplex(4096);
+            let target = |addr: &u8| BleTarget {
+                addr: bluer::Address::new([*addr; 6]),
+                addr_type: bluer::AddressType::LeRandom,
+                psm: Some(0x80),
+                bt_mac: None,
+                endpoint_id: *b"PHNE",
+                rdi: device(),
+            };
+            let ble = Self {
+                in_reach: in_reach.iter().map(target).collect(),
+                scan: Duration::from_secs(1),
+                dialled: Mutex::default(),
+                line: Mutex::new(Some(MigratableStream::Ble(ours))),
+            };
+            (ble, theirs)
+        }
+    }
+
+    impl Dialler for &FakeBle {
+        async fn scan(
+            &self,
+            name: &str,
+            endpoint_id: Option<[u8; 4]>,
+        ) -> Result<Vec<BleTarget>, anyhow::Error> {
+            assert_eq!((name, endpoint_id), ("phone", Some(*b"PHNE")));
+            sleep(self.scan).await;
+            Ok(self.in_reach.clone())
+        }
+
+        async fn dial(&self, target: &BleTarget) -> Result<MigratableStream, anyhow::Error> {
+            sleep(Duration::from_secs(5)).await;
+            let addr = target.addr.0[0];
+            self.dialled.lock().unwrap().push(addr);
+            if addr < 10 {
+                anyhow::bail!("no answer");
+            }
+            Ok(self.line.lock().unwrap().take().unwrap())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_next_candidate_is_dialled_when_one_fails() {
+        let file = TestFile::new(10);
+        let (ble, _far) = FakeBle::new(&[1, 11]);
+        let dialled = TcpServer::dial_patiently(&&ble, &info(&file)).await;
+        assert!(dialled.is_ok());
+        assert_eq!(*ble.dialled.lock().unwrap(), [1, 11]);
+
+        let (ble, _far) = FakeBle::new(&[1, 2]);
+        let dialled = TcpServer::dial_patiently(&&ble, &info(&file)).await;
+        assert!(dialled.is_err());
+        assert_eq!(*ble.dialled.lock().unwrap(), [1, 2, 1, 2, 1, 2]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn quitting_ends_a_scan_or_a_dial() {
+        let (server, mut ui) = server().await;
+        let file = TestFile::new(10);
+        for scan in [60, 0] {
+            let (mut ble, _far) = FakeBle::new(&[11]);
+            ble.scan = Duration::from_secs(scan);
+            let ctk = CancellationToken::new();
+            let start = Instant::now();
+            let send = server.send_to_nearby(async { Ok(&ble) }, ctk.clone(), info(&file));
+            let quit = async {
+                sleep(Duration::from_secs(2)).await;
+                ctk.cancel();
+            };
+            let (sent, ()) = tokio::join!(send, quit);
+            assert!(sent.is_ok());
+            assert_eq!(start.elapsed(), Duration::from_secs(2));
+            assert!(finals(&mut ui).is_empty());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_receiver_that_does_not_get_ready_is_given_up_on() {
+        // It never answers, or stops in the middle of the handshake.
+        for steps in [0, 4] {
+            let (server, mut ui) = server().await;
+            let file = TestFile::new(10);
+            let (ours, theirs) = tokio::io::duplex(64 * 1024);
+            let (other, _events) = broadcast::channel(50);
+            let mut receiver = InboundRequest::new(theirs, "theirs".to_owned(), other);
+            let start = Instant::now();
+            let line = MigratableStream::Ble(ours);
+            let send = server.send_over_ble(CancellationToken::new(), info(&file), line, device());
+            let receive = async {
+                for _ in 0..steps {
+                    receiver.handle().await.unwrap();
+                }
+            };
+            let both = async { tokio::join!(send, receive) };
+            timeout(Duration::from_secs(300), both)
+                .await
+                .expect("the send never ends");
+            assert_eq!(start.elapsed(), BLE_HANDSHAKE_LIMIT);
+            assert_eq!(finals(&mut ui), [TransferState::Disconnected]);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_other_user_can_take_their_time() {
+        let (server, mut ui) = server().await;
+        let file = TestFile::new(10);
+        let (ours, theirs) = tokio::io::duplex(64 * 1024);
+        let (other, _events) = broadcast::channel(50);
+        let mut receiver = InboundRequest::new(theirs, "theirs".to_owned(), other.clone());
+        let start = Instant::now();
+        let line = MigratableStream::Ble(ours);
+        let send = server.send_over_ble(CancellationToken::new(), info(&file), line, device());
+        let receive = async { while receiver.handle().await.is_ok() {} };
+        let user = async {
+            sleep(Duration::from_secs(90)).await;
+            command(&other, "theirs", TransferAction::ConsentDecline);
+        };
+        tokio::join!(send, receive, user);
+        assert!(start.elapsed() >= Duration::from_secs(90));
+        assert_eq!(finals(&mut ui), [TransferState::Rejected]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_send_reports_one_final_state() {
+        let (server, mut ui) = server().await;
+        let file = TestFile::new(10);
+        let send = |line| {
+            let or = OutboundRequest::keyed(line, CARD, &server.sender, vec![file.path()]);
+            let limit = Some(BLE_HANDSHAKE_LIMIT);
+            server.drive_outbound(CancellationToken::new(), or, CARD.to_owned(), limit)
+        };
+
+        // The other user cancels just before the limit and stops reading, so
+        // that the limit passes during our goodbye.
+        let (line, mut peer, control) = Line::new();
+        let start = Instant::now();
+        let cancelled = async {
+            sleep(Duration::from_millis(29_500)).await;
+            control.blocked.store(true, Ordering::Relaxed);
+            peer.send_sharing(&cancel()).await;
+        };
+        tokio::join!(send(line), cancelled);
+        assert_eq!(start.elapsed(), BLE_HANDSHAKE_LIMIT);
+        assert_eq!(finals(&mut ui), [TransferState::Cancelled]);
+
+        // The retry under the same id. This one is declined by a device that
+        // hangs up at once, so that the goodbye fails.
+        let (line, mut peer, _control) = Line::new();
+        let declined = async {
+            peer.send_sharing(&paired_key_result()).await;
+            for _ in 0..4 {
+                peer.recv().await.unwrap(); // the introduction
+            }
+            peer.send_sharing(&response(Status::Reject)).await;
+            drop(peer);
+        };
+        tokio::join!(send(line), declined);
+        assert_eq!(finals(&mut ui), [TransferState::Rejected]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lan_send_waits_for_the_way_back_to_the_network() {
+        let (mut server, mut ui) = server().await;
+        let (nm, radio) = FakeNm::new();
+        server.radio = radio.clone();
+        let file = TestFile::new(10);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut si = info(&file);
+        si.ble = false;
+        si.addr = listener.local_addr().unwrap().to_string();
+
+        // Back after 4 s, or not at all, or the service stops meanwhile.
+        for (back, stop, dials_after) in [
+            (4, None, Some(4)),
+            (3600, None, Some(15)),
+            (3600, Some(2), None),
+        ] {
+            let guard = join_wifi(radio.lease().unwrap(), "phone", "secret")
+                .await
+                .unwrap();
+            nm.set(|nm| nm.activation = Duration::from_secs(back));
+            drop(guard);
+            let start = Instant::now();
+            let ctk = CancellationToken::new();
+            let send = server.connect(ctk.clone(), si.clone());
+            let receive = async {
+                if let Some(stop) = stop {
+                    sleep(Duration::from_secs(stop)).await;
+                    ctk.cancel();
+                }
+                let Ok(Ok((tcp, _))) = timeout(Duration::from_secs(60), listener.accept()).await
+                else {
+                    return None;
+                };
+                let dialled = start.elapsed().as_secs();
+                ctk.cancel();
+                Some((dialled, tcp))
+            };
+            let (sent, dialled) = tokio::join!(send, receive);
+            assert!(sent.is_ok());
+            assert_eq!(dialled.map(|(after, _)| after), dials_after);
+            nm.set(|nm| nm.activation = Duration::ZERO);
+            radio.free().await;
+            radio.back_on_network().await;
+        }
+        assert!(finals(&mut ui).is_empty());
+    }
+}

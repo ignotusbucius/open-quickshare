@@ -2588,6 +2588,9 @@ fn extract_ap_credentials(
     ))
 }
 
+#[cfg(all(test, feature = "experimental", target_os = "linux"))]
+mod direct_link_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;

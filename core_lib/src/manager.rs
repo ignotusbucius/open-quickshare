@@ -276,8 +276,8 @@ impl TcpServer {
         ctk: CancellationToken,
         si: SendInfo,
     ) -> Result<(), anyhow::Error> {
-        // Decided once: if the files can't be read for a moment later on, they
-        // must not take another way.
+        // Decided once: which devices will do depends on it, and files that grow
+        // or can't be read for a moment later on must not change that.
         let forced = si.is_forced();
         if si.ble {
             return Box::pin(self.connect_ble(ble, ctk, si, forced)).await;
@@ -531,7 +531,6 @@ impl TcpServer {
         // detached "Unknown" card.
         let report_id = si.id.clone();
         let is_rfcomm = matches!(stream, crate::hdl::MigratableStream::Rfcomm(_));
-        let force_direct = si.force_direct && !small;
         let mut or = OutboundRequest::new(
             self.endpoint_id,
             stream,
@@ -559,7 +558,7 @@ impl TcpServer {
             or.set_mediums(vec![5, 8, 3, 10]);
         }
         // Takes WIFI_LAN out again.
-        or.set_force_direct(force_direct);
+        or.set_force_direct(forced);
 
         self.drive_outbound(ctk, or, report_id, Some(BLE_HANDSHAKE_LIMIT))
             .await;
@@ -1128,25 +1127,30 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_forced_send_stays_forced_if_its_files_cannot_be_read_meanwhile() {
+    async fn whether_a_send_is_forced_does_not_change_on_the_way() {
         let (server, _ui) = server().await;
         let lan = lan().await;
-        for card in [true, false] {
-            let file = TestFile::new(LARGE);
+        for (ble_card, size, new_size, expected) in [
+            (true, LARGE, 0, &[8, 3, 10][..]),
+            (false, LARGE, 0, &[8, 3, 10]),
+            // This may have reached another device of that name.
+            (true, 10, LARGE, &[5, 8, 3, 10]),
+        ] {
+            let file = TestFile::new(size);
             let (ble, far) = FakeBle::new(&[11]);
             let si = SendInfo {
-                ble: card,
+                ble: ble_card,
                 ..forced(&file, &lan)
             };
             // Once the way is chosen.
             let adapter = async {
-                std::fs::remove_file(file.path())?;
+                std::fs::File::create(file.path())?.set_len(new_size)?;
                 Ok(&ble)
             };
             let send = server.connect_with(adapter, CancellationToken::new(), si);
             let (sent, listed) = patiently(async { tokio::join!(send, mediums(far)) }).await;
             assert!(sent.is_ok());
-            assert_eq!(listed, [8, 3, 10]);
+            assert_eq!(listed, expected);
         }
     }
 
@@ -1160,13 +1164,12 @@ mod tests {
             (&small, false, &[10]),
             (&small, true, &[10]),
         ] {
-            let (ours, far) = tokio::io::duplex(64 * 1024);
+            let (ble, far) = FakeBle::new(&[11]);
             let si = SendInfo {
                 force_direct,
                 ..info(file)
             };
-            let line = MigratableStream::Ble(ours);
-            let send = server.send_over_ble(CancellationToken::new(), si, false, line, device());
+            let send = server.connect_with(async { Ok(&ble) }, CancellationToken::new(), si);
             let (_, listed) = patiently(async { tokio::join!(send, mediums(far)) }).await;
             assert_eq!(listed, expected);
         }

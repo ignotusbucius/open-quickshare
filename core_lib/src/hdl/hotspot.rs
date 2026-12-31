@@ -130,7 +130,7 @@ impl NetworkChange {
         let change = Self(reserve(con_name)?);
         // Drop any stale instance first, so that it isn't what gets restored.
         for stale in [CON_NAME, JOIN_CON_NAME] {
-            let _ = nmcli(&["connection", "delete", stale]).await;
+            let _ = change.setup(&["connection", "delete", stale]).await;
         }
         let ifname = wifi_interface().await?;
         let prior = active_connection(&ifname).await?.map(|(uuid, _)| uuid);
@@ -141,7 +141,7 @@ impl NetworkChange {
         Ok((change, ifname))
     }
 
-    /// Runs an nmcli command that sets the network up. On a task of its own:
+    /// Runs an nmcli command that changes something. On a task of its own:
     /// if the caller is cancelled the command still runs, and undoing has to
     /// know.
     async fn setup(&self, args: &[&str]) -> Result<(), anyhow::Error> {

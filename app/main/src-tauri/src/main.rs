@@ -90,6 +90,10 @@ async fn run() -> Result<(), anyhow::Error> {
     // Define tauri async runtime to be tokio
     tauri::async_runtime::set(tokio::runtime::Handle::current());
 
+    // Before anything is written: dying halfway through saving the settings
+    // would lose them all.
+    let quit_signal = quit::quit_on_signal();
+
     // Build and run Tauri app
     tauri::Builder::default()
         .plugin(tauri_plugin_store::Builder::new().build())
@@ -128,7 +132,7 @@ async fn run() -> Result<(), anyhow::Error> {
             notification::notify,
             integration::set_file_manager_menu,
         ])
-        .setup(|app| {
+        .setup(move |app| {
             // Setting up logging inside file for the app
             set_up_logging(app.app_handle())?;
 
@@ -230,7 +234,6 @@ async fn run() -> Result<(), anyhow::Error> {
                     let mut rqs = RQS::new(visibility, port_number, download_path, device_name);
                     rqs.set_bind(&bind);
                     rqs.set_endpoint_id(device_id);
-                    let quit_signal = quit::quit_on_signal();
                     let (rqs, (sender_file, ble_receiver)) =
                         quit::start_service(rqs, &quit_signal).await;
 

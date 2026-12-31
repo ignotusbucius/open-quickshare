@@ -112,8 +112,9 @@ pub async fn start_service(mut rqs: RQS, quit: &CancellationToken) -> (RQS, Serv
     let started = tauri::async_runtime::spawn_blocking(move || {
         tauri::async_runtime::block_on(async move {
             tokio::select! {
-                started = rqs.run() => (rqs, Some(started.unwrap())),
+                biased;
                 _ = quitting.cancelled() => (rqs, None),
+                started = rqs.run() => (rqs, Some(started.unwrap())),
             }
         })
     });

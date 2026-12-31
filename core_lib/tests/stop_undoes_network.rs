@@ -15,7 +15,8 @@ use rqs_lib::hdl::{allow_network_changes, join_wifi, start_hotspot};
 /// for by UUID, as if it didn't autoconnect. The next command starting with what
 /// the file `interrupt` says is ended by a signal (the real one then exits with
 /// 1 or 130, or is killed before it handles them), and with a file `broken` the
-/// active connection can't be queried.
+/// active connection can't be queried. Deleting the profile that the file `hold`
+/// names takes long, once.
 const FAKE_NMCLI: &str = r#"#!/bin/sh
 PATH=/usr/bin:/bin
 cd "$(dirname "$0")"
@@ -44,6 +45,7 @@ case "$*" in
     sleep 0.6; touch packet-qs-hotspot
     printf '55555555-eeee\npacket-qs-hotspot\n' > active ;;
   "connection delete"*)
+    if [ -e hold ] && [ "$(cat hold)" = "$3" ]; then rm hold; sleep 1.3; fi
     sleep 0.1; rm "$3" || exit 10
     if grep -q "$3" active; then printf '\n\n' > active; fi ;;
 esac
@@ -212,6 +214,28 @@ fn stopping_restores_the_previous_wifi() {
             assert!(!left_behind(), "cancelled: {cancelled}");
             assert!(take_log().ends_with("restored\n"));
             drop(session);
+        }
+
+        // Even the removal of leftovers before that must not reach the network
+        // of the next transfer.
+        for (held, cancelled) in [("packet-qs-join", true), ("packet-qs-hotspot", false)] {
+            allow_network_changes();
+            let hold = dir.join("hold");
+            std::fs::write(&hold, held).unwrap();
+            let mut join = Box::pin(join_wifi("DIRECT-phone", "password"));
+            while hold.exists() {
+                tokio::select! { _ = &mut join => panic!(), _ = pause(10) => {} }
+            }
+            let session = (!cancelled).then(|| tokio::spawn(join));
+            RQS::default().begin_stop().await;
+            allow_network_changes();
+            let _joined = join_wifi("DIRECT-phone", "password").await.unwrap();
+            pause(800).await;
+            assert!(left_behind(), "{held}");
+            if let Some(session) = session {
+                assert!(session.await.unwrap().is_err());
+            }
+            RQS::default().begin_stop().await;
         }
 
         // The next transfer waits for the previous one's cleanup.

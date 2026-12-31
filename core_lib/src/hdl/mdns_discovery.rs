@@ -154,11 +154,13 @@ fn withdraw_moved(
 }
 
 /// What to send for a reachable service: if it was known under another IP
-/// address, that one goes first.
+/// address, that one goes first. The address is no longer that of a device that
+/// had it before, whose removal would otherwise take this one off the list.
 fn announce(
     cache: &mut HashMap<String, EndpointInfo>,
     ei: EndpointInfo,
 ) -> impl Iterator<Item = EndpointInfo> + use<> {
+    cache.retain(|name, old| old.id != ei.id || *name == ei.fullname);
     let replaced = cache
         .insert(ei.fullname.clone(), ei.clone())
         .filter(|old| old.id != ei.id)
@@ -191,17 +193,16 @@ mod tests {
 
     #[test]
     fn a_device_back_elsewhere_replaces_its_old_address() {
-        const NAME: &str = "pc._FC9F5ED42C8A._tcp.local.";
         let mut cache = HashMap::new();
-        let mut resolve = |ip: &str, port: u16, reachable: bool| -> Vec<_> {
+        let mut resolve_named = |name: &str, ip: &str, port: u16, reachable: bool| -> Vec<_> {
             let ei = EndpointInfo {
-                fullname: NAME.into(),
+                fullname: name.into(),
                 id: format!("{ip}:{port}"),
                 port: Some(port.to_string()),
                 present: Some(true),
                 ..Default::default()
             };
-            let mut sent: Vec<_> = withdraw_moved(&mut cache, NAME, port).into_iter().collect();
+            let mut sent: Vec<_> = withdraw_moved(&mut cache, name, port).into_iter().collect();
             if reachable {
                 sent.extend(announce(&mut cache, ei));
             }
@@ -209,6 +210,23 @@ mod tests {
             sent.map(|ei| (ei.id, ei.present.is_some())).collect()
         };
         let sent = |id: &str, present| (id.to_string(), present);
+
+        // Another device takes over the address of one that vanished, which
+        // then comes back elsewhere.
+        assert_eq!(
+            resolve_named("a", "10.0.0.5", 7, true),
+            [sent("10.0.0.5:7", true)]
+        );
+        assert_eq!(
+            resolve_named("b", "10.0.0.5", 7, true),
+            [sent("10.0.0.5:7", true)]
+        );
+        assert_eq!(
+            resolve_named("a", "10.0.0.6", 8, true),
+            [sent("10.0.0.6:8", true)]
+        );
+
+        let mut resolve = |ip, port, reachable| resolve_named("pc", ip, port, reachable);
 
         assert_eq!(resolve("10.0.0.1", 1, true), [sent("10.0.0.1:1", true)]);
         // Unchanged, or just not answering for a moment.
@@ -222,7 +240,8 @@ mod tests {
             resolve("10.0.0.9", 2, true),
             [sent("10.0.0.1:2", false), sent("10.0.0.9:2", true)]
         );
-        let left: Vec<_> = cache.into_values().map(|ei| ei.id).collect();
-        assert_eq!(left, ["10.0.0.9:2"]);
+        let mut left: Vec<_> = cache.into_values().map(|ei| ei.id).collect();
+        left.sort();
+        assert_eq!(left, ["10.0.0.5:7", "10.0.0.6:8", "10.0.0.9:2"]);
     }
 }

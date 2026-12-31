@@ -13,7 +13,9 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::hdl::{BleReceives, BleScanSuppressor, ble_session_id, request_advert_cycle};
+use crate::hdl::{
+    BleReceives, BleScanSuppressor, OpenReceive, ble_session_id, request_advert_cycle,
+};
 
 const INNER_NAME: &str = "ReceiverGattServer";
 
@@ -363,6 +365,7 @@ async fn weave_session_inner(
             },
         }
     };
+    let _open = OpenReceive::from(peer);
     let confirm = vec![
         WEAVE_CONTROL | WEAVE_CMD_CONN_CONFIRM,
         (WEAVE_PROTOCOL_VERSION >> 8) as u8,

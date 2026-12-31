@@ -19,6 +19,7 @@
 //! `03`->`17` handshake is symmetric with what the phone sent us as a client.
 
 use std::collections::HashMap;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -177,6 +178,33 @@ impl ReceiverAdvert {
                 device_type: self.device_type,
             },
         })
+    }
+}
+
+/// Peers that are sending us something over Bluetooth right now. The same
+/// device can have more than one connection.
+static OPEN_RECEIVES: Lazy<Mutex<HashMap<Address, usize>>> = Lazy::new(Mutex::default);
+
+/// Marks a peer as sending for as long as it is held.
+#[derive(Debug)]
+pub(crate) struct OpenReceive(Address);
+
+impl From<Address> for OpenReceive {
+    fn from(peer: Address) -> Self {
+        *OPEN_RECEIVES.lock().unwrap().entry(peer).or_default() += 1;
+        Self(peer)
+    }
+}
+
+impl Drop for OpenReceive {
+    fn drop(&mut self) {
+        let mut open = OPEN_RECEIVES.lock().unwrap();
+        if let Some(n) = open.get_mut(&self.0) {
+            *n -= 1;
+            if *n == 0 {
+                open.remove(&self.0);
+            }
+        }
     }
 }
 
@@ -459,6 +487,17 @@ pub async fn ble_discovery(sender: Sender<EndpointInfo>, ctk: CancellationToken)
     info!("{INNER_NAME}: BLE recipient discovery stopped");
 }
 
+/// Disconnect a peer, unless it is sending us something: that link isn't stale.
+/// The dial then goes ahead over it, with its checks of the new channel.
+async fn drop_stale_link(peer: Address, disconnect: impl AsyncFnOnce()) {
+    let receiving = OPEN_RECEIVES.lock().unwrap().contains_key(&peer);
+    if receiving {
+        info!("{INNER_NAME}: {peer} is sending to us; keeping its connection");
+    } else {
+        disconnect().await;
+    }
+}
+
 /// Opens the LE CoC and runs the client half of the data-connection handshake,
 /// returning a [`MigratableStream`] the outbound handshake can drive. A
 /// background task bridges that stream to the raw socket (service-hash framing
@@ -486,9 +525,12 @@ pub async fn dial(
     // Drop any ACL link BlueZ still holds to the phone from discovery: while one
     // is up, the raw L2CAP `connect()` returns instant success on a channel that
     // isn't actually established. Best-effort -- the retry below is the backstop.
-    if let Ok(dev) = adapter.device(target.addr) {
-        let _ = dev.disconnect().await;
-    }
+    drop_stale_link(target.addr, async || {
+        if let Ok(dev) = adapter.device(target.addr) {
+            let _ = dev.disconnect().await;
+        }
+    })
+    .await;
     // Let BlueZ finish winding the scan/disconnect down before we connect.
     tokio::time::sleep(Duration::from_millis(500)).await;
 
@@ -840,6 +882,26 @@ mod tests {
             .expect("bt_mac without PSM should still yield a connectable target");
         assert_eq!(target.psm, None);
         assert!(target.bt_mac.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_is_sending_to_us_is_not_disconnected() {
+        let peer = Address::new([0x5a; 6]);
+        let disconnected = std::cell::Cell::new(0);
+        let dial =
+            async || drop_stale_link(peer, async || disconnected.set(disconnected.get() + 1)).await;
+        dial().await;
+        assert_eq!(disconnected.get(), 1);
+        // The same peer can have two connections open.
+        let first = OpenReceive::from(peer);
+        let second = OpenReceive::from(peer);
+        dial().await;
+        drop(first);
+        dial().await;
+        assert_eq!(disconnected.get(), 1);
+        drop(second);
+        dial().await;
+        assert_eq!(disconnected.get(), 2);
     }
 
     #[test]

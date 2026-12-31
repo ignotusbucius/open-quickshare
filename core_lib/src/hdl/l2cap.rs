@@ -5,7 +5,9 @@ use bluer::l2cap::{Security, SecurityLevel, Socket, SocketAddr, Stream};
 use bluer::{Adapter, AddressType};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::hdl::{BleReceives, BleScanSuppressor, ble_session_id, cycle_advert_when_peer_gone};
+use crate::hdl::{
+    BleReceives, BleScanSuppressor, OpenReceive, ble_session_id, cycle_advert_when_peer_gone,
+};
 
 const INNER_NAME: &str = "L2capServer";
 
@@ -168,9 +170,11 @@ impl L2capServer {
                             // Scanning steals airtime from the link, exactly
                             // as it does from GATT sessions.
                             let _suppressor = BleScanSuppressor::new();
+                            let open = OpenReceive::from(peer.addr);
                             if let Err(e) = serve_connection(stream, &advert, &receives).await {
                                 debug!("{INNER_NAME}: connection from {} ended: {e}", peer.addr);
                             }
+                            drop(open);
                             // The LE connection carrying this socket consumed
                             // a connectable advertising instance, same as any
                             // other connection.

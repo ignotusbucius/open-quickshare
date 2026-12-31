@@ -18,8 +18,13 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::broadcast::Sender;
 
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+use super::accept_introduction;
 use super::info::{InternalFileInfo, TransferMetadata, TransferPayload, TransferPayloadKind};
-use super::{Commands, GOODBYE_LIMIT, InnerState, SessionLost, TransferState, progress_due};
+use super::{
+    Commands, GOODBYE_LIMIT, InnerState, SessionLost, TransferState, UpgradeTimes, ends_session,
+    introduce_ourselves, progress_due,
+};
 use crate::channel::{self, ChannelMessage, MessageClient, TransferKind};
 use crate::location_nearby_connections::bandwidth_upgrade_negotiation_frame::upgrade_path_info::Medium;
 use crate::location_nearby_connections::connection_response_frame::ResponseStatus;
@@ -42,8 +47,7 @@ use crate::sharing_nearby::{
 };
 use crate::utils::{
     DeviceType, RemoteDeviceInfo, SANE_FRAME_LENGTH, encode_point, gen_ecdsa_keypair, gen_random,
-    hkdf_extract_expand, p256_public_key, read_frame_resumable, stream_read_exact,
-    to_four_digit_string,
+    hkdf_extract_expand, p256_public_key, read_frame_resumable, to_four_digit_string,
 };
 use crate::{DEVICE_NAME, location_nearby_connections, sharing_nearby};
 
@@ -90,35 +94,6 @@ impl WifiUpgradable for TcpStream {
     fn unsent_bytes(&self) -> Option<usize> {
         tcp_unsent_bytes(self)
     }
-}
-
-/// Read one plaintext `[u32 len][frame]` message (the new TCP channel during a
-/// bandwidth upgrade, before encryption resumes).
-async fn read_plain_frame<R: tokio::io::AsyncRead + Unpin>(
-    stream: &mut R,
-) -> Result<Vec<u8>, anyhow::Error> {
-    let mut len_buf = [0u8; 4];
-    stream_read_exact(stream, &mut len_buf).await?;
-    let len = u32::from_be_bytes(len_buf) as usize;
-    if len == 0 || len > SANE_FRAME_LENGTH as usize {
-        return Err(anyhow!("bad frame length {len}"));
-    }
-    let mut data = vec![0u8; len];
-    stream_read_exact(stream, &mut data).await?;
-    Ok(data)
-}
-
-/// Write one plaintext `[u32 len][frame]` message.
-async fn send_plain_frame<W: AsyncWrite + Unpin>(
-    stream: &mut W,
-    data: &[u8],
-) -> Result<(), anyhow::Error> {
-    let mut buf = Vec::with_capacity(4 + data.len());
-    buf.extend_from_slice(&(data.len() as u32).to_be_bytes());
-    buf.extend_from_slice(data);
-    stream.write_all(&buf).await?;
-    stream.flush().await?;
-    Ok(())
 }
 
 /// Largest payload we'll attempt over a pure-BLE link when no Wi-Fi upgrade
@@ -997,6 +972,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
 
     /// Plaintext CLIENT_INTRODUCTION_ACK, sent over the newly-established
     /// upgrade channel.
+    #[cfg(all(feature = "experimental", target_os = "linux"))]
     fn bwu_ack_frame() -> OfflineFrame {
         use location_nearby_connections::BandwidthUpgradeNegotiationFrame;
         use location_nearby_connections::bandwidth_upgrade_negotiation_frame::{
@@ -1163,6 +1139,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                     let upi = bwu.upgrade_path_info.as_ref();
                     self.bwu_offer_disables_encryption =
                         upi.and_then(|u| u.supports_disabling_encryption) == Some(true);
+                    let wants_ack =
+                        upi.and_then(|u| u.supports_client_introduction_ack) == Some(true);
                     let medium = upi.map(|u| u.medium());
                     match medium {
                         Some(UpMedium::WifiLan) => {
@@ -1210,6 +1188,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                                 None
                             };
 
+                            let mut times = UpgradeTimes::start();
                             let connect_res = if let Some(reason) = skip_reason {
                                 Err(reason.to_string())
                             } else {
@@ -1235,7 +1214,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                             };
 
                             match connect_res {
-                                Ok(tcp) => return self.finish_upgrade_over(tcp).await,
+                                Ok(tcp) => {
+                                    times.connect = times.lap();
+                                    return self.finish_upgrade_over(tcp, wants_ack, times).await;
+                                }
                                 Err(reason) => {
                                     failed_lan = Some((ip, port));
                                     if self.socket.is_low_bandwidth()
@@ -1311,7 +1293,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                             );
                             #[cfg(all(feature = "experimental", target_os = "linux"))]
                             return self
-                                .join_and_upgrade(&ssid, &password, &gateway, port)
+                                .join_and_upgrade(&ssid, &password, &gateway, port, wants_ack)
                                 .await;
                             #[cfg(not(all(feature = "experimental", target_os = "linux")))]
                             return Ok(false);
@@ -1366,7 +1348,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
         password: &str,
         gateway: &str,
         port: u16,
+        wants_ack: bool,
     ) -> Result<bool, anyhow::Error> {
+        let mut times = UpgradeTimes::start();
         let guard = match crate::hdl::join_wifi(ssid, password).await {
             Ok(g) => g,
             Err(e) => {
@@ -1381,6 +1365,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                 return Ok(false);
             }
         };
+        times.join = times.lap();
         // The phone's listener may lag DHCP by a moment; retry briefly.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
         let tcp = loop {
@@ -1400,9 +1385,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                 }
             }
         };
+        times.connect = times.lap();
         info!("BWU(send): connected to the phone at {gw}:{port} over '{ssid}'");
         self.join_guard = Some(guard);
-        self.finish_upgrade_over(tcp).await
+        self.finish_upgrade_over(tcp, wants_ack, times).await
     }
 
     /// Close out the prior (BLE) channel before swapping sockets: send our
@@ -1486,11 +1472,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
     async fn finish_upgrade_over(
         &mut self,
         mut tcp: tokio::net::TcpStream,
+        wants_ack: bool,
+        mut times: UpgradeTimes,
     ) -> Result<bool, anyhow::Error> {
         use location_nearby_connections::bandwidth_upgrade_negotiation_frame::EventType;
 
         let _ = tcp.set_nodelay(true);
-        // Introduce ourselves on the new channel (plaintext), then read the ack.
+        // Introduce ourselves on the new channel (plaintext).
         let intro = Self::bwu_frame(
             EventType::ClientIntroduction,
             None,
@@ -1499,24 +1487,34 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                 supports_disabling_encryption: Some(self.bwu_offer_disables_encryption),
             }),
         );
-        send_plain_frame(&mut tcp, &intro.encode_to_vec()).await?;
-        // The ack is best-effort (only sent if the phone set supports_client_introduction_ack).
-        let _ = tokio::time::timeout(Duration::from_secs(3), read_plain_frame(&mut tcp)).await;
+        introduce_ourselves(&mut tcp, &intro, wants_ack).await?;
+        times.introduction = times.lap();
 
         // Drain the BLE channel: our LAST_WRITE, then respond to the phone's
         // control frames until it is safe to close the prior channel.
         self.drain_prior_channel().await?;
+        times.drain = times.lap();
 
-        if self.socket.upgrade_to_tcp(tcp) {
+        if self.switch_to(tcp) {
             if self.bwu_offer_disables_encryption {
                 self.plaintext_channel = true;
                 info!("BWU(send): new channel is unencrypted (phone's choice; the link is WPA2)");
             }
-            info!("BWU(send): upgraded to Wi-Fi; payload continues over TCP");
+            info!("BWU(send): upgraded to Wi-Fi ({times}); payload continues over TCP");
             Ok(true)
         } else {
             Ok(false)
         }
+    }
+
+    /// Swap the socket; nothing of the old channel carries over.
+    fn switch_to(&mut self, tcp: tokio::net::TcpStream) -> bool {
+        let switched = self.socket.upgrade_to_tcp(tcp);
+        if switched {
+            self.rx_buf.clear();
+            self.writing = false;
+        }
+        switched
     }
 
     /// Host the upgraded medium ourselves (the dynamic role switch): bring up a
@@ -1538,6 +1536,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
         } else {
             UpMedium::WifiHotspot
         };
+        let mut times = UpgradeTimes::start();
         let guard = match crate::hdl::start_hotspot().await {
             Ok(g) => g,
             Err(e) => {
@@ -1558,6 +1557,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
         };
         let listener =
             tokio::net::TcpListener::bind((guard.gateway, crate::hdl::HOTSPOT_TCP_PORT)).await?;
+        times.join = times.lap();
         let port = listener.local_addr()?.port();
         info!(
             "BWU(send): hosting '{}' as {:?} (gateway {}:{port}); waiting for the phone to join",
@@ -1626,22 +1626,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
             }
         };
 
+        times.connect = times.lap();
+
         // Plaintext CLIENT_INTRODUCTION from the phone → our ACK.
-        let intro = read_plain_frame(&mut tcp).await?;
-        if let Ok(f) = OfflineFrame::decode(&*intro) {
-            debug!(
-                "BWU(send): hosted-channel intro frame type={:?}",
-                f.v1.as_ref().map(|v| v.r#type())
-            );
+        if !accept_introduction(&mut tcp, &Self::bwu_ack_frame()).await? {
+            return Ok(false);
         }
-        send_plain_frame(&mut tcp, &Self::bwu_ack_frame().encode_to_vec()).await?;
+        times.introduction = times.lap();
 
         // Drain the BLE channel, then swap the socket to the hosted TCP link.
         self.drain_prior_channel().await?;
+        times.drain = times.lap();
 
-        if self.socket.upgrade_to_tcp(tcp) {
+        if self.switch_to(tcp) {
             self.hotspot_guard = Some(guard);
-            info!("BWU(send): upgraded to our hosted Wi-Fi; payload continues over TCP");
+            info!("BWU(send): upgraded to our hosted Wi-Fi ({times}); payload continues over TCP");
             Ok(true)
         } else {
             Ok(false)
@@ -1688,6 +1687,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                 } else {
                     match self.try_wifi_upgrade_client().await {
                         Ok(v) => v,
+                        Err(e) if ends_session(&e) => return Err(e),
                         Err(e) => {
                             warn!("BWU(send): upgrade attempt errored ({e}); staying on BLE");
                             false

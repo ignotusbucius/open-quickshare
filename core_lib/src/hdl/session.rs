@@ -1,6 +1,9 @@
 //! What sending and receiving have in common.
 use std::time::Duration;
 
+use anyhow::anyhow;
+use prost::Message;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::broadcast::{Sender, error::RecvError};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -8,9 +11,14 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::channel::{self, ChannelMessage, TransferAction};
 use crate::errors::AppError;
+use crate::location_nearby_connections::OfflineFrame;
+use crate::location_nearby_connections::bandwidth_upgrade_negotiation_frame::EventType;
+use crate::utils::read_frame_resumable;
 
 /// How long a peer that no longer reads can hold up the end of a session.
 pub(crate) const GOODBYE_LIMIT: Duration = Duration::from_secs(2);
+/// How long the introduction on a new channel, and its answer, may take.
+const INTRODUCTION_LIMIT: Duration = Duration::from_secs(10);
 
 /// Context of an error that leaves the session without a channel it can use,
 /// as opposed to one that only ends an attempt to upgrade it.
@@ -100,4 +108,125 @@ pub(crate) fn progress_due(last: &mut Option<Instant>, complete: bool) -> bool {
         *last = Some(now);
     }
     due
+}
+
+/// Read one plaintext `[u32 len][frame]` message (the new TCP channel during a
+/// bandwidth upgrade, before encryption resumes).
+async fn read_plain_frame<R: AsyncRead + Unpin>(stream: &mut R) -> Result<Vec<u8>, anyhow::Error> {
+    read_frame_resumable(stream, &mut Vec::new()).await
+}
+
+/// Write one plaintext `[u32 len][frame]` message.
+async fn send_plain_frame<W: AsyncWrite + Unpin>(
+    stream: &mut W,
+    data: &[u8],
+) -> Result<(), anyhow::Error> {
+    let mut buf = Vec::with_capacity(4 + data.len());
+    buf.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    buf.extend_from_slice(data);
+    stream.write_all(&buf).await?;
+    stream.flush().await?;
+    Ok(())
+}
+
+/// The bandwidth-upgrade event of an encoded `OfflineFrame`, if it is one.
+fn upgrade_event(data: &[u8]) -> Option<EventType> {
+    let v1 = OfflineFrame::decode(data).ok()?.v1?;
+    Some(v1.bandwidth_upgrade_negotiation?.event_type())
+}
+
+/// Introduce ourselves on a new channel the peer listens on. From here on the
+/// peer may already have switched to it, so any failure ends the session: the
+/// old channel can't be relied on any more.
+pub(crate) async fn introduce_ourselves<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    introduction: &OfflineFrame,
+    wants_ack: bool,
+) -> Result<(), anyhow::Error> {
+    let introduce = async {
+        send_plain_frame(stream, &introduction.encode_to_vec()).await?;
+        // Only sent by a peer that announced it. Left unread, it would be taken
+        // for the first frame of the session on this channel.
+        if wants_ack {
+            let answer = read_plain_frame(stream).await?;
+            if upgrade_event(&answer) != Some(EventType::ClientIntroductionAck) {
+                return Err(anyhow!("not a CLIENT_INTRODUCTION_ACK"));
+            }
+        }
+        Ok(())
+    };
+    match tokio::time::timeout(INTRODUCTION_LIMIT, introduce).await {
+        Ok(r) => r.map_err(|e| e.context(SessionLost)),
+        Err(_) => Err(anyhow!("introduction not acknowledged in time").context(SessionLost)),
+    }
+}
+
+/// Take the peer's introduction on a new channel it opened to us, and
+/// acknowledge it. `false` if none came: the peer is then still on the old
+/// channel. Once the ACK is on its way it may not be, so that failure ends the
+/// session.
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+pub(crate) async fn accept_introduction<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    ack: &OfflineFrame,
+) -> Result<bool, anyhow::Error> {
+    match tokio::time::timeout(INTRODUCTION_LIMIT, read_plain_frame(stream)).await {
+        Ok(Ok(f)) if upgrade_event(&f) == Some(EventType::ClientIntroduction) => {}
+        Ok(Ok(_)) => {
+            warn!("BWU: the peer sent something else than its introduction");
+            return Ok(false);
+        }
+        Ok(Err(e)) => {
+            warn!("BWU: no introduction from the peer: {e}");
+            return Ok(false);
+        }
+        Err(_) => {
+            warn!("BWU: no introduction from the peer in time");
+            return Ok(false);
+        }
+    }
+    let ack = ack.encode_to_vec();
+    match tokio::time::timeout(INTRODUCTION_LIMIT, send_plain_frame(stream, &ack)).await {
+        Ok(r) => r.map(|()| true).map_err(|e| e.context(SessionLost)),
+        Err(_) => Err(anyhow!("couldn't acknowledge the introduction").context(SessionLost)),
+    }
+}
+
+/// Where the time of an upgrade went, in milliseconds.
+#[derive(Debug)]
+pub(crate) struct UpgradeTimes {
+    lap: Instant,
+    pub join: u128,
+    pub connect: u128,
+    pub introduction: u128,
+    pub drain: u128,
+}
+
+impl UpgradeTimes {
+    pub fn start() -> Self {
+        Self {
+            lap: Instant::now(),
+            join: 0,
+            connect: 0,
+            introduction: 0,
+            drain: 0,
+        }
+    }
+
+    /// The time since the last call, or since the start.
+    pub fn lap(&mut self) -> u128 {
+        let now = Instant::now();
+        let lap = now.duration_since(std::mem::replace(&mut self.lap, now));
+        lap.as_millis()
+    }
+}
+
+impl std::fmt::Display for UpgradeTimes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "join {} ms, connect {} ms, introduction {} ms, drain {} ms",
+            self.join, self.connect, self.introduction, self.drain
+        )
+    }
 }

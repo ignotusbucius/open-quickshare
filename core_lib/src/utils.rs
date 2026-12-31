@@ -126,16 +126,6 @@ pub fn parse_mdns_endpoint_info(encoded_str: &str) -> Result<(DeviceType, String
     Ok((DeviceType::from_raw_value(device_type), device_name))
 }
 
-pub async fn stream_read_exact<S: tokio::io::AsyncRead + Unpin>(
-    socket: &mut S,
-    buf: &mut [u8],
-) -> Result<(), anyhow::Error> {
-    match socket.read_exact(buf).await {
-        Ok(_) => Ok(()),
-        Err(e) => Err(e.into()),
-    }
-}
-
 /// Read one `[u32 BE len][frame]` off `socket`, accumulating in `rx_buf`.
 ///
 /// Cancel-safe: a partly received frame stays in `rx_buf`, so dropping this

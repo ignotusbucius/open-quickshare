@@ -56,18 +56,20 @@ struct Origin {
 }
 
 impl Origin {
-    /// Whether the interface is on neither the temporary network nor the prior
-    /// one. The latter is still active if the setup didn't get far.
-    async fn user_switched(&self, con_name: &str) -> bool {
+    /// Whether the interface is on the temporary network, or on none. If not,
+    /// the setup didn't get far enough to leave the prior one, or the user has
+    /// picked another: activating the prior one would only interrupt it.
+    async fn is_lost(&self, con_name: &str) -> bool {
         active_connection(&self.ifname)
             .await
-            .is_some_and(|(uuid, name)| name != con_name && Some(&uuid) != self.prior.as_ref())
+            .is_none_or(|(_, name)| name == con_name)
     }
 
     async fn restore(&self) {
-        if let Some(prior) = &self.prior
-            && let Err(e) = nmcli(&["connection", "up", "uuid", prior]).await
-        {
+        let Some(prior) = &self.prior else { return };
+        // Without the interface NetworkManager may pick another adapter.
+        let up = ["connection", "up", "uuid", prior, "ifname", &self.ifname];
+        if let Err(e) = nmcli(&up).await {
             warn!("Network: couldn't go back to '{prior}': {e}");
         }
     }
@@ -81,7 +83,7 @@ impl Change {
             return;
         }
         let delete = ["connection", "delete", self.con_name];
-        let mut user_switched = false;
+        let mut to_restore = None;
         // A setup command may be under way. Deleting the profile makes it give
         // up, but if it hadn't created the profile yet that achieved nothing:
         // repeat until a deletion came after its end. Not forever, as the
@@ -89,7 +91,7 @@ impl Change {
         for _ in 0..50 {
             let idle = tokio::time::timeout(Duration::from_millis(200), self.setup.lock()).await;
             if let Some(origin) = self.origin.get() {
-                user_switched = origin.user_switched(self.con_name).await;
+                to_restore = origin.is_lost(self.con_name).await.then_some(origin);
             }
             if let Err(e) = nmcli(&delete).await {
                 debug!("Network: {e}");
@@ -98,9 +100,7 @@ impl Change {
                 break;
             }
         }
-        if user_switched {
-            info!("Network: the user picked another one meanwhile, leaving it");
-        } else if let Some(origin) = self.origin.get() {
+        if let Some(origin) = to_restore {
             origin.restore().await;
         }
         *undone = true;

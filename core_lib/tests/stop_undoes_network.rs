@@ -10,28 +10,31 @@ use rqs_lib::RQS;
 use rqs_lib::hdl::{allow_network_changes, join_wifi, start_hotspot};
 
 /// Keeps the profiles as files, and is as slow as the real one: a profile only
-/// exists some time after the command creating it started. The user's own only
-/// comes back when asked for by UUID, as if it didn't autoconnect. With a file
-/// `switched`, the user has picked another network meanwhile.
+/// exists some time after the command creating it started. The file `active` has
+/// the Wi-Fi interface's connection. The user's own only comes back when asked
+/// for by UUID, as if it didn't autoconnect.
 const FAKE_NMCLI: &str = r#"#!/bin/sh
 PATH=/usr/bin:/bin
 cd "$(dirname "$0")"
 if [ "$*" = "-t -f UUID,DEVICE,NAME connection show --active" ]; then
   echo "11111111-aaaa:eth0:Wired"
-  if [ -e switched ]; then echo "33333333-cccc:wlan0:Cafe"
-  elif [ -e packet-qs-join ]; then echo "44444444-dddd:wlan0:packet-qs-join"
-  elif [ -e packet-qs-hotspot ]; then echo "55555555-eeee:wlan0:packet-qs-hotspot"
-  else echo "22222222-bbbb:wlan0:Home\:5G"; fi
+  cat active
   exit
 fi
 echo "$*" >> log
 case "$*" in
   "-t -f DEVICE,TYPE device") echo "wlan0:wifi" ;;
   "-g IP4.ADDRESS"*) echo "192.168.49.2/24" ;;
-  "connection up uuid 22222222-bbbb") sleep 0.3; echo "restored" >> log ;;
+  "connection up uuid 22222222-bbbb ifname wlan0")
+    sleep 0.3; cat home > active; echo "restored" >> log ;;
+  *"connection up packet-qs-join") echo "44444444-dddd:wlan0:packet-qs-join" > active ;;
   "connection add"*) sleep 0.6; touch packet-qs-join ;;
-  "device wifi hotspot"*) sleep 0.6; touch packet-qs-hotspot ;;
-  "connection delete"*) sleep 0.1; rm "$3" ;;
+  "device wifi hotspot"*)
+    sleep 0.6; touch packet-qs-hotspot
+    echo "55555555-eeee:wlan0:packet-qs-hotspot" > active ;;
+  "connection delete"*)
+    sleep 0.1; rm "$3" || exit 10
+    if grep -q "$3" active; then : > active; fi ;;
 esac
 "#;
 
@@ -42,6 +45,10 @@ fn stopping_restores_the_previous_wifi() {
     let nmcli = dir.join("nmcli");
     std::fs::write(&nmcli, FAKE_NMCLI).unwrap();
     std::fs::set_permissions(&nmcli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let home = "22222222-bbbb:wlan0:Home\\:5G\n";
+    std::fs::write(dir.join("home"), home).unwrap();
+    let active = dir.join("active");
+    std::fs::write(&active, home).unwrap();
     // Nothing but the fake: if it can't be executed (a noexec temp directory),
     // the real nmcli must not be found instead and switch the host's Wi-Fi.
     // SAFETY: the only test of this binary, and no other thread runs yet.
@@ -73,7 +80,8 @@ fn stopping_restores_the_previous_wifi() {
         assert!(!left_behind());
         assert_eq!(
             take_log(),
-            "connection delete packet-qs-join\nconnection up uuid 22222222-bbbb\nrestored\n"
+            "connection delete packet-qs-join\n\
+             connection up uuid 22222222-bbbb ifname wlan0\nrestored\n"
         );
         drop(joined);
 
@@ -89,7 +97,8 @@ fn stopping_restores_the_previous_wifi() {
         assert!(!left_behind());
         assert_eq!(
             take_log(),
-            "connection delete packet-qs-hotspot\nconnection up uuid 22222222-bbbb\nrestored\n"
+            "connection delete packet-qs-hotspot\n\
+             connection up uuid 22222222-bbbb ifname wlan0\nrestored\n"
         );
         drop(hosted);
 
@@ -102,13 +111,13 @@ fn stopping_restores_the_previous_wifi() {
             } else {
                 _joined = join_wifi("DIRECT-phone", "password").await.unwrap();
             }
-            std::fs::write(dir.join("switched"), "").unwrap();
+            std::fs::write(&active, "33333333-cccc:wlan0:Cafe\n").unwrap();
             take_log();
             RQS::default().begin_stop().await;
             assert!(!left_behind());
             let calls = take_log();
             assert!(!calls.contains("connection up"), "{calls}");
-            std::fs::remove_file(dir.join("switched")).unwrap();
+            std::fs::write(&active, home).unwrap();
         }
 
         // A session still running must not take the PC off its Wi-Fi again.
@@ -130,7 +139,8 @@ fn stopping_restores_the_previous_wifi() {
         assert!(!left_behind());
         assert_eq!(
             take_log(),
-            "connection delete packet-qs-join\nconnection up uuid 22222222-bbbb\nrestored\n"
+            "connection delete packet-qs-join\n\
+             connection up uuid 22222222-bbbb ifname wlan0\nrestored\n"
         );
 
         // The network is only being set up; cancelled or not, nmcli goes on.
@@ -144,7 +154,10 @@ fn stopping_restores_the_previous_wifi() {
             RQS::default().begin_stop().await;
             pause(700).await;
             assert!(!left_behind(), "cancelled: {cancelled}");
-            assert!(take_log().ends_with("restored\n"));
+            // It never left the user's network, which must not be interrupted.
+            assert_eq!(std::fs::read_to_string(&active).unwrap(), home);
+            let calls = take_log();
+            assert!(!calls.contains("connection up"), "{calls}");
             if let Some(session) = session {
                 assert!(session.await.unwrap().is_err());
             }

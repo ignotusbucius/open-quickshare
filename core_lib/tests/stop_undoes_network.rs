@@ -12,12 +12,23 @@ use rqs_lib::hdl::{allow_network_changes, join_wifi, start_hotspot};
 /// Keeps the profiles as files, and is as slow as the real one: a profile only
 /// exists some time after the command creating it started. The file `active` has
 /// the Wi-Fi interface's connection. The user's own only comes back when asked
-/// for by UUID, as if it didn't autoconnect.
+/// for by UUID, as if it didn't autoconnect. The next command starting with what
+/// the file `interrupt` says is ended by a signal (the real one then exits with
+/// 1 or 130, or is killed before it handles them), and with a file `broken` the
+/// active connection can't be queried.
 const FAKE_NMCLI: &str = r#"#!/bin/sh
 PATH=/usr/bin:/bin
 cd "$(dirname "$0")"
-if [ "$*" = "-t -f UUID,DEVICE,NAME connection show --active" ]; then
-  echo "11111111-aaaa:eth0:Wired"
+if [ -e interrupt ]; then
+  case "$*" in
+    $(cat interrupt)*)
+      rm interrupt
+      case "$*" in *delete*) exit 1 ;; *up*) exit 130 ;; esac
+      kill -TERM $$ ;;
+  esac
+fi
+if [ "$*" = "-g GENERAL.CON-UUID,GENERAL.CONNECTION device show wlan0" ]; then
+  [ -e broken ] && exit 8
   cat active
   exit
 fi
@@ -27,14 +38,14 @@ case "$*" in
   "-g IP4.ADDRESS"*) echo "192.168.49.2/24" ;;
   "connection up uuid 22222222-bbbb ifname wlan0")
     sleep 0.3; cat home > active; echo "restored" >> log ;;
-  *"connection up packet-qs-join") echo "44444444-dddd:wlan0:packet-qs-join" > active ;;
+  *"connection up packet-qs-join") printf '44444444-dddd\npacket-qs-join\n' > active ;;
   "connection add"*) sleep 0.6; touch packet-qs-join ;;
   "device wifi hotspot"*)
     sleep 0.6; touch packet-qs-hotspot
-    echo "55555555-eeee:wlan0:packet-qs-hotspot" > active ;;
+    printf '55555555-eeee\npacket-qs-hotspot\n' > active ;;
   "connection delete"*)
     sleep 0.1; rm "$3" || exit 10
-    if grep -q "$3" active; then : > active; fi ;;
+    if grep -q "$3" active; then printf '\n\n' > active; fi ;;
 esac
 "#;
 
@@ -45,7 +56,7 @@ fn stopping_restores_the_previous_wifi() {
     let nmcli = dir.join("nmcli");
     std::fs::write(&nmcli, FAKE_NMCLI).unwrap();
     std::fs::set_permissions(&nmcli, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let home = "22222222-bbbb:wlan0:Home\\:5G\n";
+    let home = "22222222-bbbb\nHome\\:5G\n";
     std::fs::write(dir.join("home"), home).unwrap();
     let active = dir.join("active");
     std::fs::write(&active, home).unwrap();
@@ -111,13 +122,41 @@ fn stopping_restores_the_previous_wifi() {
             } else {
                 _joined = join_wifi("DIRECT-phone", "password").await.unwrap();
             }
-            std::fs::write(&active, "33333333-cccc:wlan0:Cafe\n").unwrap();
+            std::fs::write(&active, "33333333-cccc\nCafe\n").unwrap();
+            // Failing to find that out must not be taken for being offline.
+            let (flaw, content) = if host {
+                ("interrupt", "-g GENERAL")
+            } else {
+                ("broken", "")
+            };
+            std::fs::write(dir.join(flaw), content).unwrap();
             take_log();
             RQS::default().begin_stop().await;
             assert!(!left_behind());
             let calls = take_log();
             assert!(!calls.contains("connection up"), "{calls}");
             std::fs::write(&active, home).unwrap();
+        }
+
+        // Nor may the user's network be left without knowing which it is.
+        allow_network_changes();
+        assert!(join_wifi("DIRECT-phone", "password").await.is_err());
+        assert!(start_hotspot().await.is_err());
+        RQS::default().begin_stop().await;
+        std::fs::remove_file(dir.join("broken")).unwrap();
+        assert_eq!(std::fs::read_to_string(&active).unwrap(), home);
+        take_log();
+
+        // Ctrl-C reaches the cleanup's nmcli as well.
+        for interrupted in ["connection delete", "connection up uuid"] {
+            allow_network_changes();
+            let joined = join_wifi("DIRECT-phone", "password").await.unwrap();
+            std::fs::write(dir.join("interrupt"), interrupted).unwrap();
+            drop(joined);
+            RQS::default().begin_stop().await;
+            assert!(!dir.join("interrupt").exists());
+            assert!(!left_behind(), "{interrupted}");
+            assert!(take_log().ends_with("restored\n"), "{interrupted}");
         }
 
         // A session still running must not take the PC off its Wi-Fi again.

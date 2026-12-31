@@ -60,16 +60,20 @@ impl Origin {
     /// the setup didn't get far enough to leave the prior one, or the user has
     /// picked another: activating the prior one would only interrupt it.
     async fn is_lost(&self, con_name: &str) -> bool {
-        active_connection(&self.ifname)
-            .await
-            .is_none_or(|(_, name)| name == con_name)
+        match active_connection(&self.ifname).await {
+            Ok(active) => active.is_none_or(|(_, name)| name == con_name),
+            Err(e) => {
+                warn!("Network: can't tell what {} is on: {e}", self.ifname);
+                false
+            }
+        }
     }
 
     async fn restore(&self) {
         let Some(prior) = &self.prior else { return };
         // Without the interface NetworkManager may pick another adapter.
         let up = ["connection", "up", "uuid", prior, "ifname", &self.ifname];
-        if let Err(e) = nmcli(&up).await {
+        if let Err(e) = nmcli_despite_signals(&up).await {
             warn!("Network: couldn't go back to '{prior}': {e}");
         }
     }
@@ -93,7 +97,7 @@ impl Change {
             if let Some(origin) = self.origin.get() {
                 to_restore = origin.is_lost(self.con_name).await.then_some(origin);
             }
-            if let Err(e) = nmcli(&delete).await {
+            if let Err(e) = nmcli_despite_signals(&delete).await {
                 debug!("Network: {e}");
             }
             if idle.is_ok() {
@@ -129,7 +133,7 @@ impl NetworkChange {
             let _ = nmcli(&["connection", "delete", stale]).await;
         }
         let ifname = wifi_interface().await?;
-        let prior = active_connection(&ifname).await.map(|(uuid, _)| uuid);
+        let prior = active_connection(&ifname).await?.map(|(uuid, _)| uuid);
         let _ = change.0.origin.set(Origin {
             ifname: ifname.clone(),
             prior,
@@ -260,16 +264,15 @@ impl std::fmt::Debug for JoinGuard {
 
 /// UUID and name of the connection active on an interface. To refer to it use
 /// the UUID: names needn't be unique, and nmcli escapes some characters in them.
-async fn active_connection(ifname: &str) -> Option<(String, String)> {
-    let fields = "UUID,DEVICE,NAME";
-    let active = nmcli(&["-t", "-f", fields, "connection", "show", "--active"])
-        .await
-        .ok()?;
-    active.lines().find_map(|l| {
-        let (uuid, rest) = l.split_once(':')?;
-        let name = rest.strip_prefix(ifname)?.strip_prefix(':')?;
-        Some((uuid.to_owned(), name.to_owned()))
-    })
+///
+/// Asks for the device, as the list of active connections also has the VPNs
+/// running over it.
+async fn active_connection(ifname: &str) -> Result<Option<(String, String)>, anyhow::Error> {
+    let fields = "GENERAL.CON-UUID,GENERAL.CONNECTION";
+    let active = nmcli_despite_signals(&["-g", fields, "device", "show", ifname]).await?;
+    let mut lines = active.lines();
+    let uuid = lines.next().filter(|uuid| !uuid.is_empty());
+    Ok(uuid.map(|uuid| (uuid.to_owned(), lines.next().unwrap_or_default().to_owned())))
 }
 
 async fn wifi_interface() -> Result<String, anyhow::Error> {
@@ -389,7 +392,26 @@ pub async fn join_wifi(ssid: &str, password: &str) -> Result<JoinGuard, anyhow::
 }
 
 async fn nmcli(args: &[&str]) -> Result<String, anyhow::Error> {
-    let out = Command::new("nmcli").args(args).output().await?;
+    nmcli_result(args, Command::new("nmcli").args(args).output().await?)
+}
+
+/// For commands that quitting depends on: Ctrl-C and `systemctl stop` signal
+/// our child processes too, so one may end before it did anything.
+async fn nmcli_despite_signals(args: &[&str]) -> Result<String, anyhow::Error> {
+    let mut attempts = 5;
+    loop {
+        let out = Command::new("nmcli").args(args).output().await?;
+        attempts -= 1;
+        // nmcli catches signals: it exits with 130 on SIGINT, but on SIGTERM
+        // with 1, which otherwise stands for an unspecified error.
+        let interrupted = matches!(out.status.code(), None | Some(1 | 129..));
+        if !interrupted || attempts == 0 {
+            return nmcli_result(args, out);
+        }
+    }
+}
+
+fn nmcli_result(args: &[&str], out: std::process::Output) -> Result<String, anyhow::Error> {
     if !out.status.success() {
         anyhow::bail!(
             "nmcli {args:?} failed: {}",

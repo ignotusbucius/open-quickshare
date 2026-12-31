@@ -225,22 +225,30 @@ pub async fn start_hotspot(lease: RadioLease) -> Result<HotspotGuard, anyhow::Er
     })
 }
 
+fn random_alphanumeric(len: usize) -> String {
+    let mut rng = rand::rng();
+    (0..len)
+        .map(|_| rng.sample(rand::distr::Alphanumeric) as char)
+        .collect()
+}
+
+/// P2P-style name; the phone treats it as the group to join. Never the same
+/// twice: nmcli would take a saved hotspot with that SSID, whatever its name,
+/// instead of creating our profile.
+fn hotspot_ssid() -> String {
+    format!(
+        "DIRECT-{}-packet-{}",
+        random_alphanumeric(2),
+        random_alphanumeric(10)
+    )
+}
+
 async fn host(owner: &mut Owner<Hotspot>) -> Result<Hotspot, anyhow::Error> {
     owner.prepare(CON_NAME, &OWN_PROFILES).await?;
     let ifname = owner.ifname.clone();
 
-    // Scoped: ThreadRng is !Send and must not live across an await.
-    let (ssid, password) = {
-        let mut rng = rand::rng();
-        let suffix: String = (0..2)
-            .map(|_| rng.sample(rand::distr::Alphanumeric) as char)
-            .collect();
-        let password: String = (0..12)
-            .map(|_| rng.sample(rand::distr::Alphanumeric) as char)
-            .collect();
-        // P2P-style name; the phone treats it as the group to join.
-        (format!("DIRECT-{suffix}-packet"), password)
-    };
+    let ssid = hotspot_ssid();
+    let password = random_alphanumeric(12);
 
     // 2.4GHz for reach and because every client supports it. Our address on
     // the hotspot is the DHCP gateway.
@@ -282,6 +290,18 @@ async fn host(owner: &mut Owner<Hotspot>) -> Result<Hotspot, anyhow::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hotspot_names_are_valid_and_never_repeat() {
+        let names: std::collections::HashSet<_> = (0..2000).map(|_| hotspot_ssid()).collect();
+        assert_eq!(names.len(), 2000);
+        for name in names {
+            // What Android takes for a Wi-Fi Direct group: `DIRECT-xy…`.
+            let id = name.strip_prefix("DIRECT-").unwrap();
+            assert!(id.bytes().take(2).all(|b| b.is_ascii_alphanumeric()));
+            assert!(name.len() <= 32, "{name}");
+        }
+    }
 
     #[tokio::test]
     async fn connects_to_a_listener_that_appears_late() {

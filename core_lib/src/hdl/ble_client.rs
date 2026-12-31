@@ -553,9 +553,13 @@ async fn drop_stale_link(peer: Address, disconnect: impl AsyncFnOnce()) {
 /// The caller MUST have stopped any discovery first: connecting while a scan is
 /// live comes back as an instantly-"connected" but dead socket (ENOTCONN on
 /// first I/O).
+///
+/// This disconnects the device first. With `spare_paired`, not one that is
+/// paired: that would also end a call or a tether over Classic Bluetooth.
 pub async fn dial(
     adapter: &Adapter,
     target: &BleTarget,
+    spare_paired: bool,
 ) -> Result<MigratableStream, anyhow::Error> {
     let Some(psm) = target.psm else {
         if let Some(bt_mac) = target.bt_mac {
@@ -574,6 +578,13 @@ pub async fn dial(
     // isn't actually established. Best-effort -- the retry below is the backstop.
     drop_stale_link(target.addr, async || {
         if let Ok(dev) = adapter.device(target.addr) {
+            if spare_paired && dev.is_paired().await.unwrap_or(false) {
+                debug!(
+                    "{INNER_NAME}: {} is paired; not disconnecting it",
+                    target.addr
+                );
+                return;
+            }
             let _ = dev.disconnect().await;
         }
     })

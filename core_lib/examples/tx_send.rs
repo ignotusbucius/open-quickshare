@@ -121,7 +121,7 @@ async fn main() -> Result<(), anyhow::Error> {
             None => vec![8, 3, 2],
         });
 
-    let stream = dial(&adapter, &target).await?;
+    let stream = dial(&adapter, &target, false).await?;
 
     let (sender, mut watch) = broadcast::channel::<ChannelMessage>(50);
     let id = target.addr.to_string();

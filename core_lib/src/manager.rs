@@ -61,7 +61,12 @@ trait Dialler {
         limit: Duration,
         wanted: Wanted<'_>,
     ) -> Result<Vec<BleTarget>, anyhow::Error>;
-    async fn dial(&self, target: &BleTarget) -> Result<MigratableStream, anyhow::Error>;
+    /// With `spare_paired`, whatever else a paired device is connected for goes on.
+    async fn dial(
+        &self,
+        target: &BleTarget,
+        spare_paired: bool,
+    ) -> Result<MigratableStream, anyhow::Error>;
 }
 
 #[cfg(all(feature = "experimental", target_os = "linux"))]
@@ -74,8 +79,12 @@ impl Dialler for bluer::Adapter {
         crate::hdl::scan(self, limit, wanted).await
     }
 
-    async fn dial(&self, target: &BleTarget) -> Result<MigratableStream, anyhow::Error> {
-        crate::hdl::dial(self, target).await
+    async fn dial(
+        &self,
+        target: &BleTarget,
+        spare_paired: bool,
+    ) -> Result<MigratableStream, anyhow::Error> {
+        crate::hdl::dial(self, target, spare_paired).await
     }
 }
 
@@ -490,7 +499,9 @@ impl TcpServer {
                 if effort == Effort::IfNearby && receiving_from(target.addr) {
                     anyhow::bail!("{} is sending to us over BLE", si.name);
                 }
-                match ble.dial(&target).await {
+                // Not everybody who sends over the network expects this to touch
+                // their Bluetooth.
+                match ble.dial(&target, effort == Effort::IfNearby).await {
                     Ok(stream) => {
                         // An advertisement picked by its id alone can lack the name.
                         let name = si.name.clone();
@@ -728,6 +739,7 @@ mod tests {
         scan: Duration,
         dial: Duration,
         dialled: Mutex<Vec<u8>>,
+        spared_paired: Mutex<Vec<bool>>,
         line: Mutex<Option<MigratableStream>>,
     }
 
@@ -747,6 +759,7 @@ mod tests {
                 scan: Duration::from_secs(1),
                 dial: Duration::from_secs(5),
                 dialled: Mutex::default(),
+                spared_paired: Mutex::default(),
                 line: Mutex::new(Some(MigratableStream::Ble(ours))),
             };
             (ble, theirs)
@@ -766,7 +779,12 @@ mod tests {
             Ok(found)
         }
 
-        async fn dial(&self, target: &BleTarget) -> Result<MigratableStream, anyhow::Error> {
+        async fn dial(
+            &self,
+            target: &BleTarget,
+            spare_paired: bool,
+        ) -> Result<MigratableStream, anyhow::Error> {
+            self.spared_paired.lock().unwrap().push(spare_paired);
             sleep(self.dial).await;
             let addr = target.addr.0[0];
             self.dialled.lock().unwrap().push(addr);
@@ -784,6 +802,7 @@ mod tests {
         let dialled = TcpServer::dial_patiently(&&ble, &info(&file), false).await;
         assert!(dialled.is_ok());
         assert_eq!(*ble.dialled.lock().unwrap(), [1, 11]);
+        assert_eq!(*ble.spared_paired.lock().unwrap(), [false, false]);
 
         let (ble, _far) = FakeBle::new(&[1, 2]);
         let dialled = TcpServer::dial_patiently(&&ble, &info(&file), false).await;
@@ -969,6 +988,7 @@ mod tests {
         let (sent, ()) = patiently(async { tokio::join!(send, receive) }).await;
         assert!(sent.is_ok());
         assert_eq!(*ble.dialled.lock().unwrap(), [1, 11]);
+        assert_eq!(*ble.spared_paired.lock().unwrap(), [true, true]);
         assert!(start.elapsed() < Duration::from_secs(60));
         assert!(!is_dialled(&lan).await, "a payload must not be sent twice");
 

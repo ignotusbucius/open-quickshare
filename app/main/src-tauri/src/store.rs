@@ -10,8 +10,9 @@ use tauri_plugin_store::{resolve_store_path, Store, StoreExt};
 
 type Settings = HashMap<String, serde_json::Value>;
 
-/// Where a copy of the settings goes; set by [`restore`].
-static BACKUP: OnceLock<PathBuf> = OnceLock::new();
+/// Where a copy of the settings goes; set by [`restore`]. `None` if nothing may
+/// be saved, as that would overwrite settings which can't be read.
+static BACKUP: OnceLock<Option<PathBuf>> = OnceLock::new();
 
 /// Brings the settings back if the last save was cut short: the plugin empties
 /// the file before writing it. To be called before anything reads them. Returns
@@ -23,12 +24,12 @@ pub fn restore(app_handle: &AppHandle) -> bool {
     let backup = path.with_extension("json.bak");
     match restore_damaged(&path, &backup) {
         Ok(restored) => {
-            let _ = BACKUP.set(backup);
+            let _ = BACKUP.set(Some(backup));
             restored
         }
-        // This run must not overwrite the only good copy with its defaults.
         Err(e) => {
-            eprintln!("couldn't restore the damaged settings: {e}");
+            eprintln!("can't read or restore the settings, won't save any: {e}");
+            let _ = BACKUP.set(None);
             false
         }
     }
@@ -45,8 +46,10 @@ fn restore_damaged(path: &Path, backup: &Path) -> std::io::Result<bool> {
         Err(e) => Err(e),
     };
     match std::fs::read(backup) {
-        // Replacing it also works if only the file itself is inaccessible.
-        Ok(bytes) if intact(&bytes) => std::fs::write(path, &bytes)
+        // Writing to it wouldn't make an unreadable file readable, and fails
+        // for a read-only one.
+        Ok(bytes) if intact(&bytes) => without_backup
+            .and_then(|_| std::fs::write(path, &bytes))
             .or_else(|_| replace_file(path, &bytes))
             .map(|()| true),
         Err(e) if e.kind() != ErrorKind::NotFound => {
@@ -64,6 +67,9 @@ fn serialize_with_backup(
 ) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
     let bytes = serde_json::to_vec_pretty(settings)?;
     if let Some(backup) = BACKUP.get() {
+        let backup = backup
+            .as_ref()
+            .ok_or("the settings on disk can't be read")?;
         if let Err(e) = replace_file(backup, &bytes) {
             warn!("couldn't back up the settings: {e}");
         }

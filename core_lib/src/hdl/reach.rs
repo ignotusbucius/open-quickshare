@@ -32,6 +32,9 @@ const LINGER_POLL: Duration = Duration::from_millis(500);
 /// Hard cap on listing the connected devices.
 const LIST_LIMIT: Duration = Duration::from_secs(5);
 
+/// Hard cap on asking the bus who BlueZ is.
+const DAEMON_LIMIT: Duration = Duration::from_secs(2);
+
 /// What staying discoverable takes from BlueZ, or from a stand-in for it.
 pub(crate) trait BleAdapter: Send + Sync + 'static {
     /// Keeps an advertisement registered.
@@ -44,8 +47,20 @@ pub(crate) trait BleAdapter: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Self::Handle, anyhow::Error>> + Send;
     /// How many advertisements are registered; none if BlueZ doesn't answer.
     fn registered(&self) -> impl Future<Output = usize> + Send;
+    /// The bluetoothd that is running, by a name that no other one gets.
+    fn daemon(&self) -> impl Future<Output = Option<String>> + Send;
     fn connections(&self) -> impl Future<Output = Vec<(Address, AddressType)>> + Send;
     fn is_connected(&self, peer: Address) -> impl Future<Output = bool> + Send;
+}
+
+/// The unique bus name of BlueZ. bluer doesn't tell, so this takes a connection
+/// of its own.
+fn bluez_owner() -> Result<String, dbus::Error> {
+    let bus = dbus::blocking::Connection::new_system()?;
+    let name = "org.freedesktop.DBus";
+    let proxy = bus.with_proxy(name, "/org/freedesktop/DBus", DAEMON_LIMIT);
+    let (owner,) = proxy.method_call(name, "GetNameOwner", ("org.bluez",))?;
+    Ok(owner)
 }
 
 impl BleAdapter for Adapter {
@@ -61,6 +76,17 @@ impl BleAdapter for Adapter {
 
     async fn registered(&self) -> usize {
         self.active_advertising_instances().await.unwrap_or(0) as usize
+    }
+
+    async fn daemon(&self) -> Option<String> {
+        match tokio::task::spawn_blocking(bluez_owner).await {
+            Ok(Ok(owner)) => Some(owner),
+            Ok(Err(e)) => {
+                warn!("{INNER_NAME}: can't tell which bluetoothd is running: {e}");
+                None
+            }
+            Err(_) => None,
+        }
     }
 
     async fn connections(&self) -> Vec<(Address, AddressType)> {
@@ -154,10 +180,9 @@ impl BleReach {
         }
     }
 
-    /// Advertisements are gone though we hold them. That can mean that bluetoothd
-    /// was restarted, which takes our GATT service away without telling us.
-    pub(crate) fn gatt_in_doubt(&self) {
-        self.status.send_modify(|s| s.gatt = None);
+    /// The bluetoothd that is about to be asked to serve GATT.
+    pub(crate) fn gatt_served_by(&self, daemon: Option<String>) {
+        self.status.send_modify(|s| s.gatt_daemon = daemon);
     }
 
     /// To be called before registering advertisements, for [`Self::registered`].
@@ -176,10 +201,17 @@ impl BleReach {
         self.status.send_modify(|s| s.registered = None);
     }
 
-    /// Advertisements were registered; `both` names the adapter if none failed.
-    pub(crate) fn registered(&self, generation: Option<u64>, both: Option<String>) {
+    /// Advertisements were registered; `both` names the adapter if none failed,
+    /// and `daemon` is the bluetoothd that runs since.
+    pub(crate) fn registered(
+        &self,
+        generation: Option<u64>,
+        both: Option<String>,
+        daemon: Option<String>,
+    ) {
         self.status.send_modify(|s| {
             s.registered = generation;
+            s.advertised_daemon = daemon;
             s.advertised = both;
         });
     }
@@ -315,17 +347,18 @@ impl BleReach {
         adapter: &Arc<A>,
         ctk: &CancellationToken,
     ) {
-        // The peer of a send of our own looks the same.
-        if !*self.forced.borrow() || self.own_sends.load(Ordering::SeqCst) > 0 {
+        if !*self.forced.borrow() {
             return;
         }
         let connected = tokio::time::timeout(LIST_LIMIT, adapter.connections());
         let Some(Ok(connected)) = ctk.run_until_cancelled(connected).await else {
             return;
         };
+        // The peer of a send of our own looks like a phone that connected to us.
+        let own_send = self.own_sends.load(Ordering::SeqCst) > 0;
         for (peer, kind) in connected {
             let random = kind == AddressType::LeRandom;
-            if is_phone_address(random, peer.0) || receiving_from(peer) {
+            if (!own_send && is_phone_address(random, peer.0)) || receiving_from(peer) {
                 self.connected(adapter, peer, ctk);
             }
         }
@@ -356,6 +389,8 @@ pub(crate) mod testing {
         pub refused: Vec<usize>,
         /// BlueZ no longer knows of any advertisement.
         pub vanished: bool,
+        /// How often bluetoothd was restarted.
+        pub restarts: usize,
         registrations: usize,
         /// How often it was asked for connections.
         questions: usize,
@@ -406,6 +441,12 @@ pub(crate) mod testing {
             } else {
                 Arc::strong_count(&self.held) - 1
             }
+        }
+
+        async fn daemon(&self) -> Option<String> {
+            let mut state = self.state.lock().unwrap();
+            state.questions += 1;
+            Some(format!(":1.{}", state.restarts))
         }
 
         async fn connections(&self) -> Vec<(Address, AddressType)> {
@@ -473,6 +514,8 @@ mod tests {
         let peer = Address::new([0xc7; 6]);
         adapter.set(|s| s.connected = vec![(peer, AddressType::LePublic)]);
         let _receive = OpenReceive::from(peer);
+        // That we are sending to another device doesn't matter.
+        let _own_send = reach.own_send();
         reach.connected(&adapter, peer, &ctk);
         forced.send_replace(true);
         reach.find_connections(&adapter, &ctk).await;

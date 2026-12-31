@@ -44,8 +44,13 @@ pub struct BleStatus {
     pub powered: Option<bool>,
     /// The adapter that serves GATT, for phones without L2CAP.
     pub gatt: Option<String>,
+    /// The bluetoothd that was asked to. It doesn't tell us when it is replaced
+    /// by another one, which knows nothing of that service.
+    pub gatt_daemon: Option<String>,
     /// The adapter that both advertisements were registered on.
     pub advertised: Option<String>,
+    /// The bluetoothd that was running right after that.
+    pub advertised_daemon: Option<String>,
     /// How many connections have used up our advertisements for a while now.
     pub lingering: usize,
     /// Counts what makes earlier registrations unreliable.
@@ -66,6 +71,8 @@ impl BleStatus {
             && self.powered == Some(true)
             && self.gatt == self.l2cap
             && self.advertised == self.l2cap
+            && self.gatt_daemon.is_some()
+            && self.gatt_daemon == self.advertised_daemon
             && self.lingering == 0
             && self.registered == Some(self.generation)
     }
@@ -313,11 +320,14 @@ mod tests {
     /// Everything up, on one adapter.
     fn complete() -> BleStatus {
         let adapter = Some("hci0".to_owned());
+        let daemon = Some(":1.5".to_owned());
         BleStatus {
             l2cap: adapter.clone(),
             powered: Some(true),
             gatt: adapter.clone(),
+            gatt_daemon: daemon.clone(),
             advertised: adapter,
+            advertised_daemon: daemon,
             registered: Some(0),
             ..Default::default()
         }
@@ -337,7 +347,7 @@ mod tests {
             assert_eq!(is_withdrawn(visibility, forced, &complete()), withdrawn);
         }
 
-        let missing: [fn(&mut BleStatus); 14] = [
+        let missing: [fn(&mut BleStatus); 16] = [
             |s| *s = BleStatus::default(),
             |s| s.l2cap = None,
             |s| s.gatt = None,
@@ -349,6 +359,9 @@ mod tests {
             |s| s.lingering = 1,
             |s| s.generation = 1,
             |s| s.registered = None,
+            // bluetoothd was restarted, or we can't tell.
+            |s| s.advertised_daemon = Some(":1.9".to_owned()),
+            |s| (s.gatt_daemon, s.advertised_daemon) = (None, None),
             // Each on another adapter.
             |s| s.l2cap = Some("hci1".to_owned()),
             |s| s.gatt = Some("hci1".to_owned()),

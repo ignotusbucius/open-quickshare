@@ -14,7 +14,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::hdl::{
-    BleReceives, BleScanSuppressor, OpenReceive, ble_session_id, request_advert_cycle,
+    BleAdapter, BleReceives, BleScanSuppressor, OpenReceive, ble_session_id, request_advert_cycle,
 };
 
 const INNER_NAME: &str = "ReceiverGattServer";
@@ -224,8 +224,9 @@ impl ReceiverGattServer {
             "{INNER_NAME}: registering GATT service 0x{QS_GATT_SERVICE:04X} (slot0 {} bytes + weave socket)",
             self.advertisement.len()
         );
-        let handle = self.adapter.serve_gatt_application(app).await?;
         let reach = &self.receives.reach;
+        reach.gatt_served_by(self.adapter.daemon().await);
+        let handle = self.adapter.serve_gatt_application(app).await?;
         let _offered = reach.offer(|s| &mut s.gatt, self.adapter.name());
         self.receives.ctk.cancelled().await;
         info!("{INNER_NAME}: tracker cancelled, returning");

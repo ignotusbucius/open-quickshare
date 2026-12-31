@@ -541,8 +541,6 @@ impl<A: BleAdapter> ReceiverAdvertiser<A> {
     /// timeout is 120s, and a hung call parked the advertiser for good once --
     /// with zero instances on the air and no error logged.
     const REGISTER_TIMEOUT: Duration = Duration::from_secs(15);
-    /// Hard cap on asking for that count before the registration is replaced.
-    const COUNT_LIMIT: Duration = Duration::from_secs(5);
     /// Delay before retrying a registration that outright failed.
     const RETRY: Duration = Duration::from_secs(3);
     /// Pause between dropping a consumed registration and registering anew.
@@ -593,7 +591,13 @@ impl<A: BleAdapter> ReceiverAdvertiser<A> {
                         // and older phones never see the full one.
                         let both = self.payloads.len() == 2 && handles.len() == 2;
                         let adapter = both.then(|| self.adapter.adapter_name().to_owned());
-                        reach.registered(generation, adapter);
+                        // Asked afterwards: these can already be with another
+                        // bluetoothd than the one that serves GATT.
+                        let daemon = match generation {
+                            Some(_) => self.adapter.daemon().await,
+                            None => None,
+                        };
+                        reach.registered(generation, adapter, daemon);
                         break (handles, both);
                     }
                     Err(e) => {
@@ -656,7 +660,12 @@ impl<A: BleAdapter> ReceiverAdvertiser<A> {
                         // Watchdog: instances vanishing under us (a bluetoothd
                         // restart, a Release we never saw) would otherwise go
                         // unnoticed -- the handles we hold don't know.
-                        if self.adapter.registered().await < handles.len() {
+                        let live = self.adapter.registered().await;
+                        if live < handles.len() {
+                            warn!(
+                                "{RX_INNER_NAME}: only {live} advertising instance(s) on the adapter, expected {}; re-registering",
+                                handles.len()
+                            );
                             break;
                         }
                         reach.find_connections(&self.adapter, &ctk).await;
@@ -669,20 +678,6 @@ impl<A: BleAdapter> ReceiverAdvertiser<A> {
                             break;
                         }
                     }
-                }
-            }
-
-            // Whatever the reason was: new advertisements would hide that
-            // bluetoothd was restarted.
-            let live = tokio::time::timeout(Self::COUNT_LIMIT, self.adapter.registered());
-            if let Some(live) = ctk.run_until_cancelled(live).await {
-                let live = live.unwrap_or(0);
-                if live < handles.len() {
-                    warn!(
-                        "{RX_INNER_NAME}: only {live} advertising instance(s) on the adapter, expected {}; re-registering",
-                        handles.len()
-                    );
-                    reach.gatt_in_doubt();
                 }
             }
 
@@ -900,6 +895,7 @@ mod tests {
         prepare(&adapter);
         let forced = watch::Sender::new(forced);
         let reach = BleReach::new(forced.subscribe());
+        reach.gatt_served_by(Some(":1.0".to_owned()));
         let services = [
             reach.offer(|s| &mut s.l2cap, "hci0"),
             reach.offer(|s| &mut s.gatt, "hci0"),
@@ -1079,33 +1075,39 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn advertisements_that_vanish_put_gatt_in_doubt() {
+    async fn a_restart_of_bluetoothd_takes_gatt_away_for_good() {
+        // Found at the regular check, as the advertisements are gone as well.
         let s = setup(true, |_| {}).await;
-        s.adapter.set(|a| a.vanished = true);
+        s.adapter.set(|a| (a.vanished, a.restarts) = (true, 1));
         seconds(20).await;
         s.adapter.set(|a| a.vanished = false);
         seconds(5).await;
         assert_eq!(s.adapter.registrations(), 4);
         assert!(!s.found());
-        assert!(s.reach.status().borrow().gatt.is_none());
 
-        // Also if they are renewed for another reason before the regular check,
-        // whether direct links are forced by then or only later.
-        for forced_first in [true, false] {
+        // Whatever else had them renewed before that.
+        let renewed: [fn(&Setup); 2] = [|s| s.cycle.notify_one(), |_| {}];
+        for renew in renewed {
             let s = setup(false, |_| {}).await;
-            s.adapter.set(|a| a.vanished = true);
-            if forced_first {
-                s.forced.send_replace(true);
-            } else {
-                s.cycle.notify_one();
-            }
-            seconds(1).await;
-            s.adapter.set(|a| a.vanished = false);
+            s.adapter.set(|a| a.restarts = 1);
+            renew(&s);
             seconds(5).await;
             s.forced.send_replace(true);
             seconds(30).await;
             assert!(!s.found());
-            assert!(s.reach.status().borrow().gatt.is_none());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_registration_only_matters_until_the_next() {
+        for restarts in [0, 1] {
+            let s = setup(false, |a| a.set(|a| a.refused = vec![60, 15])).await;
+            seconds(60).await;
+            s.adapter
+                .set(|a| (a.refused, a.restarts) = (vec![], restarts));
+            s.forced.send_replace(true);
+            seconds(10).await;
+            assert_eq!(s.found(), restarts == 0);
         }
     }
 

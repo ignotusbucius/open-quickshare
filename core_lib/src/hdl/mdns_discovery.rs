@@ -1,5 +1,8 @@
 use std::collections::HashMap;
+use std::net::Ipv4Addr;
+use std::time::Duration;
 
+use futures::future::select_ok;
 use mdns_sd::{ServiceDaemon, ServiceEvent};
 use tokio::net::TcpStream;
 use tokio::sync::broadcast;
@@ -59,21 +62,6 @@ impl MDnsDiscovery {
                                 ServiceEvent::ServiceResolved(info) => {
                                     let port = info.get_port();
 
-                                    let ip_hash = info.get_addresses_v4();
-                                    if ip_hash.is_empty() {
-                                        continue;
-                                    }
-
-                                    let ip = match ip_hash.iter().next() {
-                                        Some(i) => i,
-                                        None => continue,
-                                    };
-
-                                    // Check that the IP is not a "self IP"
-                                    if !is_not_self_ip(ip) {
-                                        continue;
-                                    }
-
                                     // Decode the "n" text properties
                                     let n = match info.get_property("n") {
                                         Some(_n) => _n,
@@ -86,12 +74,17 @@ impl MDnsDiscovery {
                                         Err(_) => continue
                                     };
 
-                                    let ip_port = format!("{ip}:{port}");
                                     let fullname = info.get_fullname().to_string();
-                                    if TcpStream::connect(&ip_port).await.is_ok() {
+                                    let ips = info
+                                        .get_addresses_v4()
+                                        .into_iter()
+                                        .filter(|ip| is_not_self_ip(ip))
+                                        .copied();
+                                    let probe = ctk.run_until_cancelled(reachable(ips, port));
+                                    if let Some(ip) = probe.await.flatten() {
                                         let ei = EndpointInfo {
                                             fullname,
-                                            id: ip_port,
+                                            id: format!("{ip}:{port}"),
                                             name: Some(dn),
                                             ip: Some(ip.to_string()),
                                             port: Some(port.to_string()),
@@ -127,6 +120,20 @@ impl MDnsDiscovery {
     }
 }
 
+/// The first of a device's addresses to accept a connection. Some may be stale:
+/// after a device moved to another network without a goodbye, its old address
+/// is still listed for a while.
+async fn reachable(ips: impl Iterator<Item = Ipv4Addr>, port: u16) -> Option<Ipv4Addr> {
+    let probes: Vec<_> = ips
+        .map(|ip| Box::pin(async move { TcpStream::connect((ip, port)).await.map(|_| ip) }))
+        .collect();
+    if probes.is_empty() {
+        return None;
+    }
+    let first = tokio::time::timeout(Duration::from_secs(5), select_ok(probes)).await;
+    Some(first.ok()?.ok()?.0)
+}
+
 /// What to send for a resolved service. A device that restarted without a
 /// goodbye (a crash) comes back under the same name but on another port: its
 /// old address has to go first, as no `ServiceRemoved` will follow for it.
@@ -151,6 +158,18 @@ fn removal(ei: EndpointInfo) -> EndpointInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_stale_address_does_not_hide_the_live_one() {
+        let live = Ipv4Addr::LOCALHOST;
+        let stale = Ipv4Addr::new(127, 0, 0, 2);
+        let listener = tokio::net::TcpListener::bind((live, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        assert_eq!(reachable([stale, live].into_iter(), port).await, Some(live));
+        assert_eq!(reachable([stale].into_iter(), port).await, None);
+        assert_eq!(reachable([].into_iter(), port).await, None);
+    }
 
     #[test]
     fn a_device_back_on_another_port_replaces_its_old_address() {

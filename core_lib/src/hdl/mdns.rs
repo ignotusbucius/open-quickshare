@@ -183,6 +183,9 @@ impl<D: Daemon> MDnsServer<D> {
 
         loop {
             tokio::select! {
+                // When we quit or get hidden, Bluetooth goes down as well. That
+                // must not have us announced once more before.
+                biased;
                 _ = ctk.cancelled() => {
                     info!("{INNER_NAME}: tracker cancelled, breaking");
                     break;
@@ -472,6 +475,19 @@ mod tests {
         assert_eq!(daemon.log().await, ["unregister"]);
         forced.send_replace(false);
         assert_eq!(daemon.log().await, ["register"]);
+        forced.send_replace(true);
+        assert_eq!(daemon.log().await, ["unregister"]);
+
+        // Nor if Bluetooth goes down when it is hidden, or when we quit.
+        for _ in 0..20 {
+            ble.send_modify(|s| s.gatt = None);
+            show(Visibility::Invisible);
+            assert_eq!(daemon.log().await, ["unregister"]);
+            ble.send_replace(complete());
+            show(Visibility::Visible);
+            assert_eq!(daemon.log().await, ["unregister"]);
+        }
+        ble.send_modify(|s| s.gatt = None);
         ctk.cancel();
         run.await.unwrap().unwrap();
         assert_eq!(daemon.log().await, ["unregister"]);

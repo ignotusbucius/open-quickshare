@@ -104,6 +104,8 @@
   "download_folder_hint": "Donde se guardan los archivos recibidos",
   "download_folder_default": "Tu carpeta Descargas",
   "pick_download_title": "Selecciona el destino de los archivos",
+  "receive_subfolders": "Crear una subcarpeta para cada transferencia",
+  "receive_subfolders_hint": "Los archivos recibidos van a una carpeta nueva con la fecha y la hora como nombre",
 
   "history": "Historial",
   "history_empty": "Aún no hay transferencias",

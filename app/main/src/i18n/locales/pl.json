@@ -112,6 +112,8 @@
   "download_folder_hint": "Gdzie zapisywane są odebrane pliki",
   "download_folder_default": "Twój folder Pobrane",
   "pick_download_title": "Wybierz miejsce docelowe plików",
+  "receive_subfolders": "Twórz podfolder dla każdego przesyłania",
+  "receive_subfolders_hint": "Odebrane pliki trafiają do nowego folderu nazwanego datą i godziną",
 
   "history": "Historia",
   "history_empty": "Brak przesyłań",

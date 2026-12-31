@@ -112,6 +112,8 @@
   "download_folder_hint": "Kur įrašomi gauti failai",
   "download_folder_default": "Jūsų atsisiuntimų aplankas",
   "pick_download_title": "Pasirinkite, kur įrašyti failus",
+  "receive_subfolders": "Kurti poaplankį kiekvienam perdavimui",
+  "receive_subfolders_hint": "Gauti failai įrašomi į naują aplanką, pavadintą pagal datą ir laiką",
 
   "history": "Istorija",
   "history_empty": "Perdavimų dar nėra",

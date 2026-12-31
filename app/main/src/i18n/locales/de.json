@@ -104,6 +104,8 @@
   "download_folder_hint": "Wo empfangene Dateien gespeichert werden",
   "download_folder_default": "Dein Downloads-Ordner",
   "pick_download_title": "Zielordner für Dateien auswählen",
+  "receive_subfolders": "Unterordner für jede Übertragung anlegen",
+  "receive_subfolders_hint": "Empfangene Dateien kommen in einen neuen Ordner, benannt nach Datum und Uhrzeit",
 
   "history": "Verlauf",
   "history_empty": "Noch keine Übertragungen",

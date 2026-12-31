@@ -135,6 +135,9 @@ Beyond the transport stack, the desktop app covers the everyday details:
 - **Transfer history** — the clock button lists past transfers with *Open folder*, *Copy*
   and *Open* for what was received; one entry or all of it can be removed, and Settings
   can turn it off.
+- **A folder per transfer** — optionally, every incoming file transfer gets its own new
+  subfolder in the download folder, named after the date and time (off by default, in
+  Settings).
 - **Live progress** — transfer speed and time remaining on every card, a *Retry* button on
   failures, and error messages that say what actually went wrong and what to do.
 - **Tray-first** — runs in the system tray, with a *Visible to nearby devices* toggle right

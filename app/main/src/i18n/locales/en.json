@@ -104,6 +104,8 @@
   "download_folder_hint": "Where received files are saved",
   "download_folder_default": "Your Downloads folder",
   "pick_download_title": "Select the destination for files",
+  "receive_subfolders": "Create a subfolder for each transfer",
+  "receive_subfolders_hint": "Received files go into a new folder named after the date and time",
 
   "history": "History",
   "history_empty": "No transfers yet",

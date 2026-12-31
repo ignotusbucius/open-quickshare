@@ -4361,6 +4361,7 @@ dependencies = [
  "bluer",
  "btleplug",
  "bytes",
+ "chrono",
  "dbus",
  "directories",
  "futures",

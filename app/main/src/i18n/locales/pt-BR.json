@@ -104,6 +104,8 @@
   "download_folder_hint": "Onde os arquivos recebidos são salvos",
   "download_folder_default": "Sua pasta Downloads",
   "pick_download_title": "Selecione o destino dos arquivos",
+  "receive_subfolders": "Criar uma subpasta para cada transferência",
+  "receive_subfolders_hint": "Os arquivos recebidos vão para uma nova pasta com a data e a hora no nome",
 
   "history": "Histórico",
   "history_empty": "Nenhuma transferência ainda",

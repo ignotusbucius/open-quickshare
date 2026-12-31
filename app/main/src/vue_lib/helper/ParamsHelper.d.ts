@@ -25,6 +25,7 @@ export interface TauriVM {
     filemanagerMenu: boolean;
     visibility: Visibility;
     downloadPath: string | undefined;
+    receiveSubfolders: boolean;
     hostname: string | undefined;
     theme: 'light' | 'dark' | 'system';
     connectingId: string | null;

@@ -2,6 +2,7 @@
 extern crate log;
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use anyhow::anyhow;
@@ -52,6 +53,7 @@ pub mod location_nearby_connections {
 static CUSTOM_DOWNLOAD: Lazy<RwLock<Option<PathBuf>>> = Lazy::new(|| RwLock::new(None));
 static DEVICE_NAME: Lazy<RwLock<String>> =
     Lazy::new(|| RwLock::new(sys_metrics::host::get_hostname().unwrap_or("Unknown device".into())));
+static SESSION_SUBFOLDERS: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug)]
 pub struct RQS {
@@ -395,6 +397,13 @@ impl RQS {
         debug!("Setting the download path to {:?}", p);
         let mut guard = CUSTOM_DOWNLOAD.write().unwrap();
         *guard = p;
+    }
+
+    /// Whether every incoming file transfer gets its own new folder inside the
+    /// download folder. Off by default; applies to transfers introduced later.
+    pub fn set_session_subfolders(&self, enabled: bool) {
+        debug!("Setting the session subfolders to {enabled}");
+        SESSION_SUBFOLDERS.store(enabled, Ordering::Relaxed);
     }
 
     /// For this to properly take effect,

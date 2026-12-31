@@ -170,6 +170,17 @@ function openDownloadPicker() {
 						</span>
 					</label>
 				</div>
+				<div class="form-control hover:bg-gray-500 hover:bg-opacity-10 rounded-xl p-3">
+					<label class="cursor-pointer flex flex-row justify-between items-center gap-3">
+						<span class="flex flex-col">
+							<span class="label-text">{{ t('receive_subfolders') }}</span>
+							<span class="text-xs opacity-60">{{ t('receive_subfolders_hint') }}</span>
+						</span>
+						<input
+							type="checkbox" :checked="vm.receiveSubfolders" class="checkbox focus:outline-none"
+							@change="(e) => utils.setReceiveSubfolders(vm, (e.target as HTMLInputElement).checked)">
+					</label>
+				</div>
 			</div>
 		</div>
 	</div>

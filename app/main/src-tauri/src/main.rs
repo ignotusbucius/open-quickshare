@@ -24,8 +24,8 @@ use tokio::sync::{broadcast, mpsc, watch};
 use crate::logger::set_up_logging;
 use crate::notification::{send_request_notification, send_temporarily_notification};
 use crate::store::{
-    get_bind, get_device_name, get_download_path, get_port, get_realclose, get_visibility,
-    init_default, set_visibility,
+    get_bind, get_device_name, get_download_path, get_port, get_realclose, get_receive_subfolders,
+    get_visibility, init_default, set_visibility,
 };
 
 #[cfg(target_os = "linux")]
@@ -105,6 +105,7 @@ async fn run() -> Result<(), anyhow::Error> {
         .plugin(tauri_plugin_shell::init())
         .invoke_handler(tauri::generate_handler![
             cmds::change_download_path,
+            cmds::change_receive_subfolders,
             cmds::change_visibility,
             cmds::copy_text,
             cmds::set_autostart,
@@ -210,6 +211,7 @@ async fn run() -> Result<(), anyhow::Error> {
             let bind = get_bind(app.app_handle());
             let download_path = get_download_path(app.app_handle());
             let device_name = get_device_name(app.app_handle());
+            let receive_subfolders = get_receive_subfolders(app.app_handle());
 
             let app_handle = app.app_handle().clone();
             // This is not optimal, but until I find a better way to init log
@@ -221,6 +223,7 @@ async fn run() -> Result<(), anyhow::Error> {
                     // Start the Quick Share service
                     let mut rqs = RQS::new(visibility, port_number, download_path, device_name);
                     rqs.set_bind(&bind);
+                    rqs.set_session_subfolders(receive_subfolders);
                     let (sender_file, ble_receiver) = rqs.run().await.unwrap();
 
                     // Define state for tauri app

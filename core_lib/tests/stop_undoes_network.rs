@@ -7,15 +7,21 @@ use std::os::unix::fs::PermissionsExt;
 use std::time::{Duration, Instant};
 
 use rqs_lib::RQS;
-use rqs_lib::hdl::{join_wifi, start_hotspot};
+use rqs_lib::hdl::{allow_network_changes, join_wifi, start_hotspot};
 
+/// Keeps the profiles as files, and is as slow as the real one: a profile only
+/// exists some time after the command creating it started.
 const FAKE_NMCLI: &str = r#"#!/bin/sh
-echo "$*" >> "$0.log"
+cd "$(dirname "$0")"
+echo "$*" >> log
 case "$*" in
   "-t -f DEVICE,TYPE device") echo "wlan0:wifi" ;;
   *"--active") echo "Home:wlan0" ;;
   "-g IP4.ADDRESS"*) echo "192.168.49.2/24" ;;
-  "connection up Home") sleep 1 ;;
+  "connection up Home") sleep 0.3; echo "restored" >> log ;;
+  "connection add"*) sleep 0.6; touch packet-qs-join ;;
+  "device wifi hotspot"*) sleep 0.6; touch packet-qs-hotspot ;;
+  "connection delete"*) sleep 0.1; rm "$3" ;;
 esac
 "#;
 
@@ -30,42 +36,35 @@ fn stopping_restores_the_previous_wifi() {
     // SAFETY: the only test of this binary, and no other thread runs yet.
     unsafe { std::env::set_var("PATH", path) };
 
-    let log = dir.join("nmcli.log");
-    let take_log = || {
-        let calls = std::fs::read_to_string(&log).unwrap_or_default();
-        let _ = std::fs::remove_file(&log);
-        calls
+    // What was logged since the last call.
+    let mut seen = 0;
+    let mut take_log = || {
+        let log = std::fs::read_to_string(dir.join("log")).unwrap_or_default();
+        let new = log[seen..].to_string();
+        seen = log.len();
+        new
     };
+    let left_behind =
+        || dir.join("packet-qs-join").exists() || dir.join("packet-qs-hotspot").exists();
+    let pause = |ms| tokio::time::sleep(Duration::from_millis(ms));
 
-    // One thread: anything blocking in the cleanup would stall the ticks.
+    // One thread: anything blocking would hold up the timers.
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
     runtime.block_on(async {
-        let mut rqs = RQS::default();
-
+        // A transfer over the phone's network is still running.
         let joined = join_wifi("DIRECT-phone", "password").await.unwrap();
+        assert!(left_behind());
         take_log();
-        let stopped = rqs.begin_stop();
-        // What a cancelled session does; must neither block nor undo twice.
-        let started = Instant::now();
-        drop(joined);
-        assert!(started.elapsed() < Duration::from_millis(500));
-
-        let mut ticks = 0;
-        tokio::select! {
-            _ = stopped => {}
-            _ = async { loop {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                ticks += 1;
-            } } => {}
-        }
-        assert!(ticks > 5, "the cleanup blocked the runtime");
+        RQS::default().begin_stop().await;
+        assert!(!left_behind());
         assert_eq!(
             take_log(),
-            "connection delete packet-qs-join\nconnection up Home\n"
+            "connection delete packet-qs-join\nconnection up Home\nrestored\n"
         );
+        drop(joined);
 
         // A session still running must not take the PC off its Wi-Fi again.
         assert!(join_wifi("DIRECT-phone", "password").await.is_err());
@@ -73,6 +72,56 @@ fn stopping_restores_the_previous_wifi() {
         let calls = take_log();
         assert!(!calls.contains("connection add"), "{calls}");
         assert!(!calls.contains("wifi hotspot"), "{calls}");
+
+        // The transfer has just ended, and its cleanup is under way.
+        allow_network_changes();
+        let joined = join_wifi("DIRECT-phone", "password").await.unwrap();
+        take_log();
+        let started = Instant::now();
+        drop(joined);
+        assert!(started.elapsed() < Duration::from_millis(100), "blocked");
+        pause(50).await;
+        RQS::default().begin_stop().await;
+        assert!(!left_behind());
+        assert_eq!(
+            take_log(),
+            "connection delete packet-qs-join\nconnection up Home\nrestored\n"
+        );
+
+        // The network is only being set up; cancelled or not, nmcli goes on.
+        for cancelled in [true, false] {
+            allow_network_changes();
+            let mut join = Box::pin(join_wifi("DIRECT-phone", "password"));
+            while !take_log().contains("connection add") {
+                tokio::select! { _ = &mut join => panic!(), _ = pause(10) => {} }
+            }
+            let session = (!cancelled).then(|| tokio::spawn(join));
+            RQS::default().begin_stop().await;
+            pause(700).await;
+            assert!(!left_behind(), "cancelled: {cancelled}");
+            assert!(take_log().ends_with("restored\n"));
+            if let Some(session) = session {
+                assert!(session.await.unwrap().is_err());
+            }
+
+            allow_network_changes();
+            let mut host = Box::pin(start_hotspot());
+            while !take_log().contains("wifi hotspot") {
+                tokio::select! { _ = &mut host => panic!(), _ = pause(10) => {} }
+            }
+            let session = (!cancelled).then(|| tokio::spawn(host));
+            RQS::default().begin_stop().await;
+            pause(700).await;
+            assert!(!left_behind(), "cancelled: {cancelled}");
+            drop(session);
+        }
+
+        // The next transfer waits for the previous one's cleanup.
+        allow_network_changes();
+        drop(join_wifi("DIRECT-phone", "password").await.unwrap());
+        let _joined = join_wifi("DIRECT-phone", "password").await.unwrap();
+        pause(600).await;
+        assert!(left_behind());
     });
     std::fs::remove_dir_all(dir).unwrap();
 }

@@ -387,8 +387,8 @@ impl RQS {
     pub fn begin_stop(&mut self) -> impl Future<Output = ()> + use<> {
         self.stop_discovery();
 
-        // Before the cancelled sessions get to it: their cleanup blocks, and
-        // that of detached ones would never run if the process exits.
+        // Detached sessions don't stop by themselves, and exiting would skip
+        // their cleanup.
         #[cfg(all(feature = "experimental", target_os = "linux"))]
         let network = hdl::undo_network_changes();
         #[cfg(not(all(feature = "experimental", target_os = "linux")))]

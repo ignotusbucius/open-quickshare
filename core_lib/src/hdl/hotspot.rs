@@ -5,8 +5,11 @@
 //! gateway address), hand its credentials to the phone over the BLE channel,
 //! and tear it down when the transfer ends.
 use std::net::Ipv4Addr;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
+use futures::future::join_all;
 use rand::RngExt;
 use tokio::process::Command;
 
@@ -15,44 +18,69 @@ const CON_NAME: &str = "packet-qs-hotspot";
 /// `sudo firewall-cmd --zone=nm-shared --add-port=61812/tcp`
 pub const HOTSPOT_TCP_PORT: u16 = 61812;
 
-/// The temporary networks currently up, so that quitting can undo them: the
-/// sessions holding the guards may run detached from the service, and exiting
-/// skips their destructors.
+/// The temporary networks that aren't undone yet. Quitting has to wait for
+/// them: the sessions holding the guards may run detached from the service, and
+/// exiting would cut their cleanup short.
 static CHANGES: Mutex<Changes> = Mutex::new(Changes {
     stopping: false,
-    next_id: 0,
     live: Vec::new(),
 });
 
 struct Changes {
     stopping: bool,
-    next_id: u64,
-    live: Vec<Change>,
-}
-
-struct Change {
-    id: u64,
-    /// The NetworkManager profile to delete, which also deactivates it.
-    con_name: &'static str,
-    /// The connection to bring back up afterwards.
-    prior: Option<String>,
-}
-
-impl Change {
-    /// The nmcli calls that undo it. Best-effort.
-    fn undo_args(&self) -> impl Iterator<Item = [&str; 3]> {
-        std::iter::once(["connection", "delete", self.con_name])
-            .chain(self.prior.iter().map(|p| ["connection", "up", p.as_str()]))
-    }
+    live: Vec<Arc<Change>>,
 }
 
 fn changes() -> MutexGuard<'static, Changes> {
     CHANGES.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// A temporary network; dropping it undoes the change, unless
-/// [`undo_network_changes`] already took care of that.
-struct NetworkChange(u64);
+struct Change {
+    /// The NetworkManager profile to delete, which also deactivates it.
+    con_name: &'static str,
+    /// The connection to bring back up afterwards.
+    prior: Option<String>,
+    /// To be undone: no further setup command may start.
+    ended: AtomicBool,
+    /// Held while a setup command runs.
+    setup: tokio::sync::Mutex<()>,
+    /// Held while undoing; true once that is done.
+    undone: tokio::sync::Mutex<bool>,
+}
+
+impl Change {
+    /// Best-effort. Can be called any number of times.
+    async fn undo(self: Arc<Self>) {
+        let mut undone = self.undone.lock().await;
+        if *undone {
+            return;
+        }
+        let delete = ["connection", "delete", self.con_name];
+        // A setup command may be under way. Deleting the profile makes it give
+        // up, but if it hadn't created the profile yet that achieved nothing:
+        // repeat until a deletion came after its end.
+        loop {
+            let idle = tokio::time::timeout(Duration::from_millis(200), self.setup.lock()).await;
+            if let Err(e) = nmcli(&delete).await {
+                debug!("Network: {e}");
+            }
+            if idle.is_ok() {
+                break;
+            }
+        }
+        if let Some(prior) = &self.prior
+            && let Err(e) = nmcli(&["connection", "up", prior]).await
+        {
+            warn!("Network: couldn't go back to '{prior}': {e}");
+        }
+        *undone = true;
+        changes().live.retain(|c| !Arc::ptr_eq(c, &self));
+        info!("Network: '{}' undone", self.con_name);
+    }
+}
+
+/// A temporary network; dropping it undoes the change in the background.
+struct NetworkChange(Arc<Change>);
 
 impl NetworkChange {
     /// To be called before touching the network. Fails while stopping.
@@ -61,59 +89,77 @@ impl NetworkChange {
         if changes.stopping {
             anyhow::bail!("the service is stopping");
         }
-        let id = changes.next_id;
-        changes.next_id += 1;
-        changes.live.push(Change {
-            id,
+        let change = Arc::new(Change {
             con_name,
             prior,
+            ended: AtomicBool::new(false),
+            setup: Default::default(),
+            undone: Default::default(),
         });
-        Ok(Self(id))
+        changes.live.push(change.clone());
+        Ok(Self(change))
     }
 
-    fn is_live(&self) -> bool {
-        changes().live.iter().any(|c| c.id == self.0)
+    /// Runs an nmcli command that sets the network up. On a task of its own:
+    /// if the caller is cancelled the command still runs, and undoing has to
+    /// know.
+    async fn setup(&self, args: &[&str]) -> Result<(), anyhow::Error> {
+        let change = self.0.clone();
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        tokio::spawn(async move {
+            let _setup = change.setup.lock().await;
+            if change.ended.load(Ordering::SeqCst) {
+                anyhow::bail!("the service is stopping");
+            }
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            nmcli(&args).await.map(drop)
+        })
+        .await?
     }
 }
 
 impl Drop for NetworkChange {
     fn drop(&mut self) {
-        let change = {
-            let mut changes = changes();
-            let Some(at) = changes.live.iter().position(|c| c.id == self.0) else {
-                return;
-            };
-            changes.live.swap_remove(at)
-        };
-        for args in change.undo_args() {
-            let _ = std::process::Command::new("nmcli").args(args).output();
+        self.0.ended.store(true, Ordering::SeqCst);
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(self.0.clone().undo());
         }
-        info!("Network: '{}' undone", change.con_name);
     }
 }
 
+/// Waits until the networks of ended transfers are undone, so that a new one
+/// doesn't get in the way.
+async fn previous_changes_undone() {
+    let ended: Vec<_> = {
+        let changes = changes();
+        let ended = changes.live.iter();
+        ended
+            .filter(|c| c.ended.load(Ordering::SeqCst))
+            .cloned()
+            .collect()
+    };
+    join_all(ended.into_iter().map(Change::undo)).await;
+}
+
 /// Allows temporary networks again after [`undo_network_changes`].
-pub(crate) fn allow_network_changes() {
+pub fn allow_network_changes() {
     changes().stopping = false;
 }
 
-/// Takes down every temporary network and refuses new ones. From this call on
-/// the guards do nothing; the returned future does the work.
-pub(crate) fn undo_network_changes() -> impl Future<Output = ()> + use<> {
+/// Refuses new temporary networks from this call on. The returned future takes
+/// down the existing ones, and waits for those already being taken down. To be
+/// awaited before the process exits.
+pub fn undo_network_changes() -> impl Future<Output = ()> + use<> {
     let live = {
         let mut changes = changes();
         changes.stopping = true;
-        std::mem::take(&mut changes.live)
+        changes.live.clone()
     };
+    for change in &live {
+        change.ended.store(true, Ordering::SeqCst);
+    }
     async move {
-        for change in live {
-            for args in change.undo_args() {
-                if let Err(e) = nmcli(&args).await {
-                    debug!("Network: {e}");
-                }
-            }
-            info!("Network: '{}' undone", change.con_name);
-        }
+        join_all(live.into_iter().map(Change::undo)).await;
     }
 }
 
@@ -160,6 +206,8 @@ impl std::fmt::Debug for JoinGuard {
 /// as a WPA2 AP) and waits for an address. Takes the Wi-Fi interface off its
 /// current network for the duration; the guard restores it on drop.
 pub async fn join_wifi(ssid: &str, password: &str) -> Result<JoinGuard, anyhow::Error> {
+    previous_changes_undone().await;
+
     let devs = nmcli(&["-t", "-f", "DEVICE,TYPE", "device"]).await?;
     let ifname = devs
         .lines()
@@ -189,40 +237,40 @@ pub async fn join_wifi(ssid: &str, password: &str) -> Result<JoinGuard, anyhow::
     // hasn't landed in a scan yet (and rapid `rescan` calls get rejected by
     // wpa_supplicant). Adding a hidden=yes profile hands `scan_ssid=1` straight
     // to wpa_supplicant so it actively probes and associates immediately.
-    nmcli(&[
-        "connection",
-        "add",
-        "type",
-        "wifi",
-        "con-name",
-        JOIN_CON_NAME,
-        "ifname",
-        &ifname,
-        "ssid",
-        ssid,
-        "wifi-sec.key-mgmt",
-        "wpa-psk",
-        "wifi-sec.psk",
-        password,
-        "802-11-wireless.hidden",
-        "yes",
-        "802-11-wireless.powersave",
-        "2",
-        "connection.autoconnect",
-        "no",
-        "ipv6.method",
-        "disabled",
-    ])
-    .await?;
+    guard
+        .change
+        .setup(&[
+            "connection",
+            "add",
+            "type",
+            "wifi",
+            "con-name",
+            JOIN_CON_NAME,
+            "ifname",
+            &ifname,
+            "ssid",
+            ssid,
+            "wifi-sec.key-mgmt",
+            "wpa-psk",
+            "wifi-sec.psk",
+            password,
+            "802-11-wireless.hidden",
+            "yes",
+            "802-11-wireless.powersave",
+            "2",
+            "connection.autoconnect",
+            "no",
+            "ipv6.method",
+            "disabled",
+        ])
+        .await?;
 
     // The phone's AP beacon can lag the BLE offer by a fraction of a second;
     // retry activation once if the first attempt misses it.
     let mut last_err = None;
     for attempt in 1..=2u8 {
-        if !guard.change.is_live() {
-            anyhow::bail!("the service is stopping");
-        }
-        match nmcli(&["--wait", "12", "connection", "up", JOIN_CON_NAME]).await {
+        let up = ["--wait", "12", "connection", "up", JOIN_CON_NAME];
+        match guard.change.setup(&up).await {
             Ok(_) => {
                 last_err = None;
                 break;
@@ -297,6 +345,8 @@ async fn nmcli(args: &[&str]) -> Result<String, anyhow::Error> {
 /// credentials. Single-channel radios are taken off their current network for
 /// the duration; NetworkManager reconnects them after teardown.
 pub async fn start_hotspot() -> Result<HotspotGuard, anyhow::Error> {
+    previous_changes_undone().await;
+
     let devs = nmcli(&["-t", "-f", "DEVICE,TYPE", "device"]).await?;
     let ifname = devs
         .lines()
@@ -320,11 +370,12 @@ pub async fn start_hotspot() -> Result<HotspotGuard, anyhow::Error> {
     // because every client supports it.
     let _ = nmcli(&["connection", "delete", CON_NAME]).await;
     let change = NetworkChange::begin(CON_NAME, None)?;
-    nmcli(&[
-        "device", "wifi", "hotspot", "ifname", &ifname, "con-name", CON_NAME, "ssid", &ssid,
-        "band", "bg", "password", &password,
-    ])
-    .await?;
+    change
+        .setup(&[
+            "device", "wifi", "hotspot", "ifname", &ifname, "con-name", CON_NAME, "ssid", &ssid,
+            "band", "bg", "password", &password,
+        ])
+        .await?;
 
     // Our address on the hotspot (the DHCP gateway) appears once activation
     // completes.

@@ -141,9 +141,10 @@ PAYLOADS=(short long image mp4)
 # ---- app process management (comm-based; never pattern-matches this script) -
 app_pids() { pgrep -x open-quickshare 2>/dev/null; pgrep -x rquickshare 2>/dev/null; pgrep -x openquickshare. 2>/dev/null; }
 stop_app() {
-  local p; local any=0
-  for p in $(app_pids); do any=1; kill "$p" 2>/dev/null; done
-  [ "$any" = 1 ] && sleep 2
+  local p
+  for p in $(app_pids); do kill "$p" 2>/dev/null; done
+  # It takes up to 5 s to say goodbye and bring the previous Wi-Fi back.
+  for _ in $(seq 30); do [ -n "$(app_pids)" ] || break; sleep 0.2; done
   for p in $(app_pids); do kill -9 "$p" 2>/dev/null; done
   [ -n "$(app_pids)" ] && sleep 1
 }

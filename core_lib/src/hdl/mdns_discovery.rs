@@ -75,6 +75,9 @@ impl MDnsDiscovery {
                                     };
 
                                     let fullname = info.get_fullname().to_string();
+                                    if let Some(ei) = withdraw_moved(&mut cache, &fullname, port) {
+                                        let _ = self.sender.send(ei);
+                                    }
                                     let ips = info
                                         .get_addresses_v4()
                                         .into_iter()
@@ -134,9 +137,24 @@ async fn reachable(ips: impl Iterator<Item = Ipv4Addr>, port: u16) -> Option<Ipv
     Some(first.ok()?.ok()?.0)
 }
 
-/// What to send for a resolved service. A device that restarted without a
-/// goodbye (a crash) comes back under the same name but on another port: its
-/// old address has to go first, as no `ServiceRemoved` will follow for it.
+/// A device that restarted without a goodbye (a crash) comes back under the same
+/// name but on another port. What to send then: nobody listens on the old one
+/// any more, whether or not the new one can be reached, and no `ServiceRemoved`
+/// will follow for it.
+fn withdraw_moved(
+    cache: &mut HashMap<String, EndpointInfo>,
+    fullname: &str,
+    port: u16,
+) -> Option<EndpointInfo> {
+    let known = cache.get(fullname)?.port.as_ref()?;
+    if *known == port.to_string() {
+        return None;
+    }
+    cache.remove(fullname).map(removal)
+}
+
+/// What to send for a reachable service: if it was known under another IP
+/// address, that one goes first.
 fn announce(
     cache: &mut HashMap<String, EndpointInfo>,
     ei: EndpointInfo,
@@ -172,26 +190,39 @@ mod tests {
     }
 
     #[test]
-    fn a_device_back_on_another_port_replaces_its_old_address() {
+    fn a_device_back_elsewhere_replaces_its_old_address() {
+        const NAME: &str = "pc._FC9F5ED42C8A._tcp.local.";
         let mut cache = HashMap::new();
-        let mut resolve = |id: &str| -> Vec<_> {
+        let mut resolve = |ip: &str, port: u16, reachable: bool| -> Vec<_> {
             let ei = EndpointInfo {
-                fullname: "pc._FC9F5ED42C8A._tcp.local.".into(),
-                id: id.into(),
+                fullname: NAME.into(),
+                id: format!("{ip}:{port}"),
+                port: Some(port.to_string()),
                 present: Some(true),
                 ..Default::default()
             };
-            announce(&mut cache, ei)
-                .map(|ei| (ei.id, ei.present.is_some()))
-                .collect()
+            let mut sent: Vec<_> = withdraw_moved(&mut cache, NAME, port).into_iter().collect();
+            if reachable {
+                sent.extend(announce(&mut cache, ei));
+            }
+            let sent = sent.into_iter();
+            sent.map(|ei| (ei.id, ei.present.is_some())).collect()
         };
-        let old = || "192.168.1.2:1000".to_string();
-        let new = || "192.168.1.2:2000".to_string();
+        let sent = |id: &str, present| (id.to_string(), present);
 
-        assert_eq!(resolve(&old()), [(old(), true)]);
-        assert_eq!(resolve(&old()), [(old(), true)]);
-        assert_eq!(resolve(&new()), [(old(), false), (new(), true)]);
-        let left: Vec<_> = cache.into_values().map(|ei| removal(ei).id).collect();
-        assert_eq!(left, [new()]);
+        assert_eq!(resolve("10.0.0.1", 1, true), [sent("10.0.0.1:1", true)]);
+        // Unchanged, or just not answering for a moment.
+        assert_eq!(resolve("10.0.0.1", 1, true), [sent("10.0.0.1:1", true)]);
+        assert_eq!(resolve("10.0.0.1", 1, false), []);
+        // Another port, which only answers later.
+        assert_eq!(resolve("10.0.0.1", 2, false), [sent("10.0.0.1:1", false)]);
+        assert_eq!(resolve("10.0.0.1", 2, true), [sent("10.0.0.1:2", true)]);
+        // Another IP address.
+        assert_eq!(
+            resolve("10.0.0.9", 2, true),
+            [sent("10.0.0.1:2", false), sent("10.0.0.9:2", true)]
+        );
+        let left: Vec<_> = cache.into_values().map(|ei| ei.id).collect();
+        assert_eq!(left, ["10.0.0.9:2"]);
     }
 }

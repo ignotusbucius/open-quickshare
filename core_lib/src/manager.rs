@@ -9,7 +9,9 @@ use crate::channel::{self, ChannelMessage, MessageClient, TransferKind};
 use crate::errors::AppError;
 #[cfg(all(feature = "experimental", target_os = "linux"))]
 use crate::hdl::{BleTarget, MigratableStream};
-use crate::hdl::{InboundRequest, OutboundPayload, OutboundRequest, TransferState};
+use crate::hdl::{
+    InboundRequest, OutboundPayload, OutboundRequest, TransferState, is_not_an_error,
+};
 use crate::listen::{Listeners, REFRESH_INTERVAL};
 use crate::utils::RemoteDeviceInfo;
 
@@ -19,6 +21,12 @@ const INNER_NAME: &str = "TcpServer";
 /// send path's own pure-BLE size guard in `outbound.rs`).
 #[cfg(all(feature = "experimental", target_os = "linux"))]
 const SMALL_SEND_BYTES: u64 = 1024 * 1024;
+
+/// How long a send over Bluetooth may take to get to the question the other
+/// user answers. Sends run one after the other, so a device whose sharing
+/// service hangs would block all of them.
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+const BLE_HANDSHAKE_LIMIT: Duration = Duration::from_secs(30);
 
 /// The Bluetooth side of finding and dialling a receiver.
 #[cfg(all(feature = "experimental", target_os = "linux"))]
@@ -107,14 +115,7 @@ impl TcpServer {
                         error!("{INNER_NAME}: error sending: {}", e);
                         // Surface the failure -- a click that only dies in the
                         // log looks like a dead button in the UI.
-                        let _ = self.sender.send(ChannelMessage {
-                            id: report_id,
-                            msg: channel::Message::Client(MessageClient {
-                                kind: TransferKind::Outbound,
-                                state: Some(TransferState::Disconnected),
-                                metadata: Default::default(),
-                            }),
-                        });
+                        self.report_disconnected(report_id);
                     }
                 }
                 _ = refresh.tick() => self.listeners.refresh().await,
@@ -212,7 +213,8 @@ impl TcpServer {
         #[cfg(all(feature = "experimental", target_os = "linux"))]
         let socket = crate::hdl::MigratableStream::Tcp(socket);
 
-        let mut or = OutboundRequest::new(
+        let report_id = si.id.clone();
+        let or = OutboundRequest::new(
             self.endpoint_id,
             socket,
             si.id,
@@ -224,12 +226,7 @@ impl TcpServer {
             },
         );
 
-        // Send connection request
-        or.send_connection_request().await?;
-        // Send UKEY init
-        or.send_ukey2_client_init().await?;
-
-        self.drive_outbound(ctk, or, si.addr).await;
+        self.drive_outbound(ctk, or, report_id, None).await;
         Ok(())
     }
 
@@ -268,7 +265,8 @@ impl TcpServer {
             return Ok(());
         };
         let (stream, rdi) = dialled?;
-        self.send_over_ble(ctk, si, stream, rdi).await
+        self.send_over_ble(ctk, si, stream, rdi).await;
+        Ok(())
     }
 
     #[cfg(all(feature = "experimental", target_os = "linux"))]
@@ -336,7 +334,7 @@ impl TcpServer {
         si: SendInfo,
         stream: MigratableStream,
         rdi: RemoteDeviceInfo,
-    ) -> Result<(), anyhow::Error> {
+    ) {
         // A payload that fits comfortably over BLE never needs a Wi-Fi
         // upgrade: a few bytes of pasted text shouldn't cost a multi-second
         // Wi-Fi Direct join that also drops this machine off its own network.
@@ -378,61 +376,81 @@ impl TcpServer {
             or.set_mediums(vec![5, 8, 3, 10]);
         }
 
-        or.send_connection_request().await?;
-        or.send_ukey2_client_init().await?;
-
-        self.drive_outbound(ctk, or, report_id).await;
-        Ok(())
+        self.drive_outbound(ctk, or, report_id, Some(BLE_HANDSHAKE_LIMIT))
+            .await;
     }
 
     /// Drives an outbound transfer to completion, reporting a Disconnected state
-    /// on an unexpected error. Generic over the transport (`TcpStream` for
-    /// Wi-Fi, the BLE-backed stream for L2CAP).
+    /// on an unexpected error, or if the introduction isn't out within `limit`.
+    /// Generic over the transport (`TcpStream` for Wi-Fi, the BLE-backed stream
+    /// for L2CAP).
     async fn drive_outbound<S>(
         &self,
         ctk: CancellationToken,
         mut or: OutboundRequest<S>,
         report_id: String,
+        limit: Option<Duration>,
     ) where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + crate::hdl::WifiUpgradable,
     {
-        loop {
-            tokio::select! {
+        let start = tokio::time::Instant::now();
+        let e = loop {
+            // What follows the introduction can take as long as it likes: the
+            // other user's answer, and the transfer.
+            let limit = limit.filter(|_| {
+                !matches!(
+                    or.state.state,
+                    TransferState::SentIntroduction | TransferState::SendingFiles
+                )
+            });
+            let step = async {
+                if or.state.state == TransferState::Initial {
+                    // Send connection request
+                    or.send_connection_request().await?;
+                    // Send UKEY init
+                    or.send_ukey2_client_init().await
+                } else {
+                    or.handle().await
+                }
+            };
+            let r = tokio::select! {
                 _ = ctk.cancelled() => {
                     info!("{INNER_NAME}: tracker cancelled, breaking");
-                    break;
+                    return;
                 },
-                r = or.handle() => {
-                    if let Err(e) = r {
-                        match e.downcast_ref() {
-                            Some(AppError::NotAnError) => break,
-                            None => {
-                                if or.state.state == TransferState::Initial {
-                                    break;
-                                }
-
-                                if or.state.state != TransferState::Finished && or.state.state != TransferState::Cancelled {
-                                    let _ = self.sender.clone().send(ChannelMessage {
-                                        id: report_id.clone(),
-                                        msg: channel::Message::Client(MessageClient {
-                                            kind: TransferKind::Outbound,
-                                            state: Some(TransferState::Disconnected),
-                                            metadata: Default::default()
-                                        }),
-                                    });
-                                }
-                                if or.state.state == TransferState::Finished {
-                                    // The peer closing after a completed transfer is normal.
-                                    debug!("{INNER_NAME}: connection closed after transfer: {e}");
-                                } else {
-                                    error!("{INNER_NAME}: error while handling client: {e} ({:?})", or.state.state);
-                                }
-                                break;
-                            }
-                        }
-                    }
+                _ = tokio::time::sleep_until(start + limit.unwrap_or_default()), if limit.is_some() => {
+                    Err(anyhow::anyhow!("the receiver didn't get ready in time"))
                 }
+                r = step => r,
+            };
+            if let Err(e) = r {
+                break e;
             }
+        };
+        if is_not_an_error(&e) {
+            return;
         }
+        if or.state.state.is_final() {
+            // Already reported. The UI allows a retry under the same id from
+            // then on, and would take a second report for the retry's.
+            debug!("{INNER_NAME}: connection closed after transfer: {e:#}");
+            return;
+        }
+        error!(
+            "{INNER_NAME}: error while handling client: {e:#} ({:?})",
+            or.state.state
+        );
+        self.report_disconnected(report_id);
+    }
+
+    fn report_disconnected(&self, id: String) {
+        let _ = self.sender.send(ChannelMessage {
+            id,
+            msg: channel::Message::Client(MessageClient {
+                kind: TransferKind::Outbound,
+                state: Some(TransferState::Disconnected),
+                metadata: Default::default(),
+            }),
+        });
     }
 }

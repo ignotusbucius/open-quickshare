@@ -42,8 +42,12 @@ struct Status {
     held: bool,
     /// Counts the leases, so that a late clean-up can't touch a newer one.
     turn: u64,
-    /// Since when this machine is on its way back to its own network.
-    returning: Option<Instant>,
+    /// The latest one that asked for another network. Until it does, a lease
+    /// changes nothing about what the one before left to be done.
+    changed: u64,
+    /// Since when this machine is on its way back to its own network, and
+    /// after which lease.
+    returning: Option<(Instant, u64)>,
 }
 
 /// A network this machine was told to go back to.
@@ -112,7 +116,6 @@ impl Radio {
             }
             s.held = true;
             s.turn += 1;
-            s.returning = None;
             turn = Some(s.turn);
             true
         });
@@ -154,18 +157,26 @@ impl Radio {
     /// Wait while this machine is on its way back to its own network.
     pub async fn back_on_network(&self) {
         let mut status = self.status.subscribe();
-        let Some(since) = status.borrow().returning else {
+        let Some((since, _)) = status.borrow().returning else {
             return;
         };
         let back = status.wait_for(|s| s.returning.is_none());
         let _ = tokio::time::timeout_at(since + RETURN_LIMIT, back).await;
     }
 
+    /// The lease of `turn` is about to take the machine to another network.
+    fn start_change(&self, turn: u64) {
+        self.status.send_modify(|s| {
+            s.changed = turn;
+            s.returning = None;
+        });
+    }
+
     fn start_return(&self, turn: u64) {
         self.status.send_if_modified(|s| {
-            let start = s.held && s.turn == turn && s.returning.is_none();
+            let start = s.held && s.changed == turn && s.returning.is_none();
             if start {
-                s.returning = Some(Instant::now());
+                s.returning = Some((Instant::now(), turn));
             }
             start
         });
@@ -173,7 +184,7 @@ impl Radio {
 
     fn end_return(&self, turn: u64) {
         self.status.send_if_modified(|s| {
-            let end = s.turn == turn && s.returning.is_some();
+            let end = s.returning.is_some_and(|(_, of)| of == turn);
             if end {
                 s.returning = None;
             }
@@ -235,8 +246,8 @@ fn parse_wifi_device(out: &str) -> Option<WifiDevice> {
 struct Connection {
     name: String,
     uuid: String,
-    /// Our address there.
-    address: Ipv4Addr,
+    /// Our address there; there may be an IPv6 one only.
+    address: Option<Ipv4Addr>,
 }
 
 /// Reads `nmcli -t -f GENERAL.STATE,... device show` for one interface.
@@ -252,7 +263,9 @@ fn parse_connection(out: &str) -> Option<Connection> {
     Some(Connection {
         name: value("GENERAL.CONNECTION")?.to_owned(),
         uuid: value("GENERAL.CON-UUID")?.to_owned(),
-        address: value("IP4.ADDRESS")?.split('/').next()?.parse().ok()?,
+        address: value("IP4.ADDRESS")
+            .and_then(|a| a.split('/').next())
+            .and_then(|a| a.parse().ok()),
     })
 }
 
@@ -426,6 +439,7 @@ impl<T> Owner<T> {
     pub(crate) async fn activate(&mut self, line: &[&str]) -> Result<Ipv4Addr, anyhow::Error> {
         self.still_wanted()?;
         self.activated = true;
+        self.lease.radio.start_change(self.lease.turn);
         self.change(line).await?;
         self.accepted = true;
         let up = tokio::time::timeout(ACTIVATION_LIMIT, self.wait_connected());
@@ -441,8 +455,9 @@ impl<T> Owner<T> {
             // The address alone would do for the network we are leaving, too.
             if let Ok(Some(c)) = self.lease.radio.connection(&self.ifname).await
                 && c.name == profile
+                && let Some(address) = c.address
             {
-                return Ok(c.address);
+                return Ok(address);
             }
             // NetworkManager lists an activation from the moment it accepts
             // it; one that is no longer listed has failed.
@@ -509,12 +524,19 @@ impl<T> Owner<T> {
                 uuid: prior.clone(),
             });
         }
+        let returning = radio.status.borrow().returning;
         drop(self); // the lease: what follows only watches
 
-        if prior.is_some() {
-            let since = radio.status.borrow().returning.unwrap_or_else(Instant::now);
+        if prior.is_some()
+            && let Some((since, _)) = returning
+        {
+            // Back means that a send can go out, which takes an address.
+            let back = async || {
+                let connection = radio.connection(&ifname).await;
+                matches!(connection, Ok(Some(c)) if c.address.is_some())
+            };
             let _ = tokio::time::timeout_at(since + RETURN_LIMIT, async {
-                while !matches!(radio.connection(&ifname).await, Ok(Some(_))) {
+                while !back().await {
                     tokio::time::sleep(ACTIVATION_POLL).await;
                 }
             })
@@ -624,8 +646,11 @@ pub(crate) mod testing {
             let activate = |s: &mut State, name: String| {
                 let now = Instant::now();
                 let start = if let Some(old) = s.active.take() {
-                    // NetworkManager takes a while to let go of the old one.
-                    s.leaving = Some((old, now + s.activation / 2));
+                    // NetworkManager takes a while to let go of the old one, if
+                    // it got as far as that.
+                    if now >= s.connected_at {
+                        s.leaving = Some((old, now + s.activation / 2));
+                    }
                     now
                 } else {
                     // Waits until the deleted one is down.
@@ -725,8 +750,9 @@ mod tests {
                     IP4.ADDRESS[2]:10.43.0.1/24\n";
         let c = parse_connection(show).unwrap();
         assert_eq!((&*c.name, &*c.uuid), ("my:net", "1111"));
-        assert_eq!(c.address, Ipv4Addr::new(10, 42, 0, 1));
-        assert!(parse_connection(&show.replace("IP4", "IP6")).is_none());
+        assert_eq!(c.address, Some(Ipv4Addr::new(10, 42, 0, 1)));
+        let c = parse_connection(&show.replace("IP4", "IP6")).unwrap();
+        assert_eq!((&*c.uuid, c.address), ("1111", None));
         let connecting = show.replace("100", "70");
         assert!(parse_connection(&connecting).is_none());
     }
@@ -759,12 +785,41 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_refused_hotspot_leaves_the_network_alone() {
+        // The second one has no IPv4 address.
+        for address in ["127.0.0.1", ""] {
+            let (nm, radio) = FakeNm::new();
+            nm.set(|s| {
+                s.failing = vec!["device wifi hotspot"];
+                s.address = address.to_owned();
+            });
+            assert!(start_hotspot(radio.lease().unwrap()).await.is_err());
+            radio.free().await;
+            assert_eq!(nm.count("connection up"), 0);
+            assert_eq!(nm.active().as_deref(), Some("Home"));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lease_that_changes_nothing_does_not_end_the_return() {
         let (nm, radio) = FakeNm::new();
-        nm.set(|s| s.failing = vec!["device wifi hotspot"]);
-        assert!(start_hotspot(radio.lease().unwrap()).await.is_err());
+        let guard = join_wifi(radio.lease().unwrap(), "phone", "secret");
+        let guard = guard.await.unwrap();
+        nm.set(|s| {
+            s.activation = Duration::from_secs(4);
+            s.slow = vec![("GENERAL.TYPE", Duration::from_secs(1))];
+        });
+        let start = Instant::now();
+        drop(guard);
         radio.free().await;
-        assert_eq!(nm.count("connection up"), 0);
-        assert_eq!(nm.active().as_deref(), Some("Home"));
+        // Taken to ask the peer to host, and for a link given up at once.
+        drop(radio.lease().unwrap());
+        let join = join_wifi(radio.lease().unwrap(), "phone", "secret");
+        let limit = Duration::from_millis(500);
+        assert!(tokio::time::timeout(limit, join).await.is_err());
+        radio.free().await;
+        radio.back_on_network().await;
+        assert!(start.elapsed() >= Duration::from_secs(4));
+        assert!(start.elapsed() < Duration::from_secs(5));
     }
 
     #[tokio::test(start_paused = true)]
@@ -965,7 +1020,18 @@ mod tests {
         radio.free().await;
 
         // A new link may start on the way back, and ends the waiting.
-        let _lease = radio.lease().unwrap();
+        nm.set(|s| {
+            s.slow = Vec::new();
+            s.activation = Duration::from_secs(4);
+        });
+        let guard = join_wifi(radio.lease().unwrap(), "phone", "secret")
+            .await
+            .unwrap();
+        drop(guard);
+        radio.free().await;
+        let mut hotspot = pin!(start_hotspot(radio.lease().unwrap()));
+        let limit = Duration::from_secs(1);
+        assert!(tokio::time::timeout(limit, &mut hotspot).await.is_err());
         let start = Instant::now();
         radio.back_on_network().await;
         assert_eq!(start.elapsed(), Duration::ZERO);

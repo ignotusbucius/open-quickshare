@@ -80,6 +80,7 @@
   "device_id_hint": "Daran erkennen andere Geräte dieses wieder. Nach dem Zurücksetzen gilt es für sie als neues Gerät.",
   "device_id_reset": "Zurücksetzen",
   "device_id_reset_done": "Geräte-ID zurückgesetzt. Starte die App neu, um die neue zu verwenden.",
+  "device_id_reset_error": "Die Einstellungen konnten nicht gespeichert werden, die Geräte-ID bleibt gleich",
   "language": "Sprache",
   "language_hint": "Das Menü im Infobereich folgt nach einem Neustart",
   "language_system": "System",

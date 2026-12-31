@@ -348,6 +348,16 @@ mod tests {
         assert_eq!(parse_info.0, device_type);
     }
 
+    /// Phones remember these bytes: a different derivation would turn every
+    /// PC into a new device once more.
+    #[test]
+    fn endpoint_identity_never_changes_for_an_id() {
+        assert_eq!(
+            hex::encode(endpoint_identity(*b"AB12")),
+            "8e14c15eb357ca7beca7453abc736341"
+        );
+    }
+
     // --- UKEY2 crypto: guards for the RustCrypto upgrades -------------------
 
     #[test]

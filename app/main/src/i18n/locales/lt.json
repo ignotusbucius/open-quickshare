@@ -88,6 +88,7 @@
   "device_id_hint": "Pagal jį kiti įrenginiai atpažįsta šį. Atstačius jie matys jį kaip naują įrenginį.",
   "device_id_reset": "Atstatyti",
   "device_id_reset_done": "Įrenginio ID atstatytas. Paleiskite programą iš naujo, kad būtų naudojamas naujas.",
+  "device_id_reset_error": "Nepavyko įrašyti nuostatų, įrenginio ID lieka toks pat",
   "language": "Kalba",
   "language_hint": "Dėklo meniu pasikeis paleidus iš naujo",
   "language_system": "Sistemos",

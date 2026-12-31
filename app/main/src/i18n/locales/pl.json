@@ -88,6 +88,7 @@
   "device_id_hint": "Po nim inne urządzenia rozpoznają to urządzenie. Po zresetowaniu zobaczą je jako nowe.",
   "device_id_reset": "Resetuj",
   "device_id_reset_done": "Identyfikator zresetowany. Uruchom aplikację ponownie, aby użyć nowego.",
+  "device_id_reset_error": "Nie udało się zapisać ustawień, identyfikator pozostaje bez zmian",
   "language": "Język",
   "language_hint": "Menu w zasobniku zmieni się po ponownym uruchomieniu",
   "language_system": "Systemowy",

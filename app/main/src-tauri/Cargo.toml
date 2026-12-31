@@ -41,6 +41,9 @@ gtk = "0.18"
 # The session-bus interface (src/dbus.rs).
 zbus = { version = "5", default-features = false, features = ["tokio"] }
 
+[dev-dependencies]
+tauri = { version = "2.2", features = ["test"] }
+
 [features]
 # by default Tauri runs in production mode
 # when `tauri dev` runs it is executed with `cargo run --no-default-features` if `devPath` is an URL

@@ -80,6 +80,7 @@
   "device_id_hint": "É por ele que outros dispositivos reconhecem este. Depois de redefinir, eles o veem como um dispositivo novo.",
   "device_id_reset": "Redefinir",
   "device_id_reset_done": "ID do dispositivo redefinido. Reinicie o aplicativo para usar o novo.",
+  "device_id_reset_error": "Não foi possível salvar as configurações; o ID do dispositivo continua o mesmo",
   "language": "Idioma",
   "language_hint": "O menu da bandeja acompanha depois de reiniciar",
   "language_system": "Sistema",

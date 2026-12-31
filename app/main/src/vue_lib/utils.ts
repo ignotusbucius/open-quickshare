@@ -288,8 +288,15 @@ async function getDeviceName(vm: TauriVM) {
 
 // The Rust side picks a new random id at startup when none is stored.
 async function resetDeviceId(vm: TauriVM) {
+	const id = await vm.store.get(deviceIdKey);
 	await vm.store.delete(deviceIdKey);
-	await vm.store.save();
+	try {
+		await vm.store.save();
+	} catch (e) {
+		// Or the next change to any setting would complete the reset unnoticed.
+		if (id !== undefined) await vm.store.set(deviceIdKey, id);
+		throw e;
+	}
 }
 
 const languageKey = 'language';

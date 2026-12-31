@@ -80,6 +80,7 @@
   "device_id_hint": "Permet aux autres appareils de reconnaître celui-ci. Après une réinitialisation, ils le voient comme un nouvel appareil.",
   "device_id_reset": "Réinitialiser",
   "device_id_reset_done": "Identifiant réinitialisé. Redémarrez l'application pour utiliser le nouveau.",
+  "device_id_reset_error": "Impossible d'enregistrer les paramètres, l'identifiant reste le même",
   "language": "Langue",
   "language_hint": "Le menu de la zone de notification suit après un redémarrage",
   "language_system": "Système",

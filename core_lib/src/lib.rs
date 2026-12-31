@@ -375,23 +375,30 @@ impl RQS {
     }
 
     pub async fn stop(&mut self) {
+        self.begin_stop().await;
+    }
+
+    /// Tells everything to stop, right away. The returned future resolves once
+    /// it has, and doesn't borrow `self`: a lock around it can be released
+    /// before waiting.
+    pub fn begin_stop(&mut self) -> impl Future<Output = ()> + use<> {
         self.stop_discovery();
 
-        if let Some(ctoken) = &self.ctoken {
+        if let Some(ctoken) = self.ctoken.take() {
             ctoken.cancel();
         }
 
-        if let Some(tracker) = &self.tracker {
-            // Inorder for TaskTracker::wait to return, close() must be called
-            // and the count of tasks being watched should be 0 (i.e. they've all closed).
-            //
-            // If not, the TaskTracker may forever wait if task count is 0 when wait() was called
-            tracker.close();
-            tracker.wait().await;
+        let tracker = self.tracker.take();
+        async move {
+            if let Some(tracker) = tracker {
+                // Inorder for TaskTracker::wait to return, close() must be called
+                // and the count of tasks being watched should be 0 (i.e. they've all closed).
+                //
+                // If not, the TaskTracker may forever wait if task count is 0 when wait() was called
+                tracker.close();
+                tracker.wait().await;
+            }
         }
-
-        self.ctoken = None;
-        self.tracker = None;
     }
 
     // Setting None here will resume the default settings

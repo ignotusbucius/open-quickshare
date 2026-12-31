@@ -80,6 +80,7 @@
   "device_id_hint": "How other devices recognize this one. After a reset they see it as a new device.",
   "device_id_reset": "Reset",
   "device_id_reset_done": "Device ID reset. Restart the app to use the new one.",
+  "device_id_reset_error": "Couldn't save the settings, the device ID stays the same",
   "language": "Language",
   "language_hint": "The tray menu follows after a restart",
   "language_system": "System",

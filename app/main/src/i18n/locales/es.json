@@ -80,6 +80,7 @@
   "device_id_hint": "Permite que otros dispositivos reconozcan a este. Tras restablecerlo, lo verán como un dispositivo nuevo.",
   "device_id_reset": "Restablecer",
   "device_id_reset_done": "ID del dispositivo restablecido. Reinicia la aplicación para usar el nuevo.",
+  "device_id_reset_error": "No se han podido guardar los ajustes; el ID del dispositivo no cambia",
   "language": "Idioma",
   "language_hint": "El menú de la bandeja cambia tras reiniciar",
   "language_system": "Sistema",

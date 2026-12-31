@@ -40,6 +40,7 @@ mod logger;
 #[cfg(target_os = "linux")]
 mod migrate;
 mod notification;
+mod quit;
 mod store;
 
 use crate::dto::FrontChannelMessage;
@@ -196,7 +197,7 @@ async fn run() -> Result<(), anyhow::Error> {
                     }
                     "quit" => {
                         trace!("tray_quit");
-                        kill_app(app.app_handle());
+                        quit::quit_app(app);
                     }
                     _ => (),
                 })
@@ -223,7 +224,9 @@ async fn run() -> Result<(), anyhow::Error> {
                     let mut rqs = RQS::new(visibility, port_number, download_path, device_name);
                     rqs.set_bind(&bind);
                     rqs.set_endpoint_id(device_id);
-                    let (sender_file, ble_receiver) = rqs.run().await.unwrap();
+                    let mut quit_signal = quit::QuitSignal::new();
+                    let (rqs, (sender_file, ble_receiver)) =
+                        quit::start_service(rqs, &mut quit_signal).await;
 
                     // Define state for tauri app
                     app_handle.manage(AppState {
@@ -234,12 +237,15 @@ async fn run() -> Result<(), anyhow::Error> {
                         ble_receiver,
                         rqs: Mutex::new(rqs),
                     });
+
+                    tauri::async_runtime::spawn(async move {
+                        quit_signal.recv().await;
+                        quit::quit_app(&app_handle);
+                    });
                 });
             });
 
             spawn_receiver_tasks(app.app_handle());
-            #[cfg(unix)]
-            quit_on_signal(app.app_handle());
 
             #[cfg(target_os = "linux")]
             appearance::follow_system(app.app_handle());
@@ -281,10 +287,12 @@ async fn run() -> Result<(), anyhow::Error> {
                     app_handle.hide().unwrap();
                 }
             }
-            tauri::RunEvent::ExitRequested { code, .. } => {
+            tauri::RunEvent::ExitRequested { code, api, .. } => {
                 trace!("RunEvent::ExitRequested");
                 if code != Some(-1) {
-                    kill_app(app_handle);
+                    // Exits by itself, with -1, once the service has stopped.
+                    api.prevent_exit();
+                    quit::quit_app(app_handle);
                 }
             }
             #[cfg(target_os = "macos")]
@@ -438,55 +446,4 @@ fn open_main_window(app_handle: &AppHandle) {
     }
 
     warn!("open_main_window: no main window found");
-}
-
-/// Quit properly on SIGTERM (logout, `systemctl stop`, `kill`) and SIGINT
-/// (Ctrl-C): dying on the spot would skip the mDNS goodbye, and phones would
-/// keep listing a PC that is gone.
-#[cfg(unix)]
-fn quit_on_signal(app_handle: &AppHandle) {
-    use tokio::signal::unix::{signal, SignalKind};
-
-    let app_handle = app_handle.clone();
-    tauri::async_runtime::spawn(async move {
-        let (mut term, mut int) = match (
-            signal(SignalKind::terminate()),
-            signal(SignalKind::interrupt()),
-        ) {
-            (Ok(term), Ok(int)) => (term, int),
-            (Err(e), _) | (_, Err(e)) => {
-                warn!("quit_on_signal: can't listen for signals: {e}");
-                return;
-            }
-        };
-        let name = tokio::select! {
-            _ = term.recv() => "SIGTERM",
-            _ = int.recv() => "SIGINT",
-        };
-        info!("{name} received, quitting");
-        kill_app(&app_handle);
-    });
-}
-
-/// How long quitting waits for the service to stop. Bluetooth teardown can
-/// hang on D-Bus, and a process that ignores SIGTERM holds up a logout.
-const STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-
-fn kill_app(app_handle: &AppHandle) {
-    let state: tauri::State<'_, AppState> = app_handle.state();
-
-    tokio::task::block_in_place(|| {
-        #[allow(clippy::await_holding_lock)]
-        tauri::async_runtime::block_on(async move {
-            let mut rqs = state.rqs.lock().unwrap();
-            if tokio::time::timeout(STOP_TIMEOUT, rqs.stop())
-                .await
-                .is_err()
-            {
-                warn!("kill_app: the service didn't stop within {STOP_TIMEOUT:?}, quitting anyway");
-            }
-        });
-    });
-
-    app_handle.exit(-1);
 }

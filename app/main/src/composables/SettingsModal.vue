@@ -33,8 +33,12 @@ async function toggleFileManagerMenu() {
 }
 
 async function resetDeviceId() {
-	await utils.resetDeviceId(props.vm);
-	toastStore.addToast(t('device_id_reset_done'), ToastType.Success);
+	try {
+		await utils.resetDeviceId(props.vm);
+		toastStore.addToast(t('device_id_reset_done'), ToastType.Success);
+	} catch {
+		toastStore.addToast(t('device_id_reset_error'), ToastType.Error);
+	}
 }
 
 function openDownloadPicker() {

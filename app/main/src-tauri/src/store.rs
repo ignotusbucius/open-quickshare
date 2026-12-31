@@ -1,7 +1,7 @@
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use rqs_lib::Visibility;
-use tauri::{AppHandle, Emitter, Wry};
+use tauri::{AppHandle, Emitter, Runtime, Wry};
 use tauri_plugin_store::{Store, StoreExt};
 
 fn _get_store(app_handle: &AppHandle) -> Arc<Store<Wry>> {
@@ -110,8 +110,10 @@ pub fn get_device_name(app_handle: &AppHandle) -> Option<String> {
 /// and kept from then on; "Reset" in Settings removes it, so the next start
 /// picks a new one.
 pub fn get_or_create_device_id(app_handle: &AppHandle) -> [u8; 4] {
-    let store = _get_store(app_handle);
+    device_id_from(&_get_store(app_handle))
+}
 
+fn device_id_from<R: Runtime>(store: &Store<R>) -> [u8; 4] {
     if let Some(id) = store
         .get("device_id")
         .and_then(|json| json.as_str().and_then(parse_device_id))
@@ -167,7 +169,7 @@ pub fn get_startminimized(app_handle: &AppHandle) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_device_id;
+    use super::*;
 
     #[test]
     fn only_a_well_formed_device_id_is_reused() {
@@ -175,5 +177,32 @@ mod tests {
         for bad in ["", "abc", "abcde", "ab-1", "é12"] {
             assert_eq!(parse_device_id(bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn the_device_id_survives_restarts_until_reset() {
+        let path = std::env::temp_dir().join(format!("oqs-device-id-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        // Each start is an app of its own, which reads the file afresh.
+        let start = |reset_afterwards: bool| {
+            let app = tauri::test::mock_builder()
+                .plugin(tauri_plugin_store::Builder::new().build())
+                .build(tauri::test::mock_context(tauri::test::noop_assets()))
+                .unwrap();
+            let store = app.store_builder(&path).build().unwrap();
+            let id = device_id_from(&store);
+            if reset_afterwards {
+                store.delete("device_id");
+                store.save().unwrap();
+            }
+            id
+        };
+
+        let first = start(false);
+        assert_eq!(start(true), first);
+        let second = start(false);
+        assert_ne!(second, first);
+        assert_eq!(start(false), second);
+        std::fs::remove_file(path).unwrap();
     }
 }

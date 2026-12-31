@@ -39,6 +39,10 @@ pub use hotspot::*;
 mod radio;
 #[cfg(all(feature = "experimental", target_os = "linux"))]
 pub use radio::*;
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+mod reach;
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+pub use reach::*;
 mod inbound;
 pub use inbound::*;
 pub mod info;
@@ -74,6 +78,8 @@ pub struct BleReceives {
     /// direct link down, and tells them to stop.
     pub tracker: tokio_util::task::TaskTracker,
     pub ctk: tokio_util::sync::CancellationToken,
+    /// Hears about each connection.
+    pub reach: std::sync::Arc<BleReach>,
 }
 
 #[cfg(all(feature = "experimental", target_os = "linux"))]

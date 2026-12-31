@@ -1,0 +1,454 @@
+//! Whether senders can find this machine over Bluetooth in every way they use.
+//!
+//! With direct links forced, mDNS is withdrawn for as long as they can: a phone
+//! that sees us there connects over the LAN, and can't be moved off it. Without
+//! that setting nothing here asks BlueZ for anything.
+use std::collections::HashSet;
+use std::pin::pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use bluer::adv::{Advertisement, AdvertisementHandle};
+use bluer::{Adapter, AdapterEvent, AdapterProperty, Address, AddressType};
+use futures::{Stream, StreamExt};
+use tokio::sync::watch;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+
+use crate::hdl::{BleStatus, is_phone_address, receiving_from};
+
+const INNER_NAME: &str = "BleReach";
+
+/// How long a connection may last until it counts. Older phones connect for a
+/// moment only to read our advertisement; announcing us over mDNS then would
+/// lead them to the LAN.
+const LINGER_LIMIT: Duration = Duration::from_secs(30);
+/// How often a connection is checked.
+const LINGER_POLL: Duration = Duration::from_millis(500);
+/// Hard cap on listing the connected devices.
+const LIST_LIMIT: Duration = Duration::from_secs(5);
+
+/// What staying discoverable takes from BlueZ, or from a stand-in for it.
+pub(crate) trait BleAdapter: Send + Sync + 'static {
+    /// Keeps an advertisement registered.
+    type Handle: Send;
+
+    fn adapter_name(&self) -> &str;
+    fn register(
+        &self,
+        advertisement: Advertisement,
+    ) -> impl Future<Output = Result<Self::Handle, anyhow::Error>> + Send;
+    /// How many advertisements are registered; none if BlueZ doesn't answer.
+    fn registered(&self) -> impl Future<Output = usize> + Send;
+    fn connections(&self) -> impl Future<Output = Vec<(Address, AddressType)>> + Send;
+    fn is_connected(&self, peer: Address) -> impl Future<Output = bool> + Send;
+}
+
+impl BleAdapter for Adapter {
+    type Handle = AdvertisementHandle;
+
+    fn adapter_name(&self) -> &str {
+        self.name()
+    }
+
+    async fn register(&self, advertisement: Advertisement) -> Result<Self::Handle, anyhow::Error> {
+        Ok(self.advertise(advertisement).await?)
+    }
+
+    async fn registered(&self) -> usize {
+        self.active_advertising_instances().await.unwrap_or(0) as usize
+    }
+
+    async fn connections(&self) -> Vec<(Address, AddressType)> {
+        let mut connected = Vec::new();
+        for peer in self.device_addresses().await.unwrap_or_default() {
+            let Ok(device) = self.device(peer) else {
+                continue;
+            };
+            if matches!(device.is_connected().await, Ok(true))
+                && let Ok(kind) = device.address_type().await
+            {
+                connected.push((peer, kind));
+            }
+        }
+        connected
+    }
+
+    async fn is_connected(&self, peer: Address) -> bool {
+        // An Err means BlueZ no longer tracks the device at all.
+        match self.device(peer) {
+            Ok(device) => device.is_connected().await.unwrap_or(false),
+            Err(_) => false,
+        }
+    }
+}
+
+/// Keeps track of our Bluetooth services, and of what stands in their way.
+#[derive(Debug)]
+pub struct BleReach {
+    forced: watch::Receiver<bool>,
+    status: watch::Sender<BleStatus>,
+    /// The connections that are being watched.
+    watched: Mutex<HashSet<Address>>,
+    own_sends: AtomicUsize,
+}
+
+/// A service that is up for as long as this is held.
+#[derive(Debug)]
+pub(crate) struct Offered {
+    reach: Arc<BleReach>,
+    service: fn(&mut BleStatus) -> &mut Option<String>,
+}
+
+impl Drop for Offered {
+    fn drop(&mut self) {
+        let service = self.service;
+        self.reach.status.send_modify(|s| *service(s) = None);
+    }
+}
+
+/// Marks a send of our own over Bluetooth for as long as it is held.
+#[derive(Debug)]
+pub(crate) struct OwnSend<'a>(&'a BleReach);
+
+impl Drop for OwnSend<'_> {
+    fn drop(&mut self) {
+        self.0.own_sends.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl BleReach {
+    pub fn new(forced: watch::Receiver<bool>) -> Arc<Self> {
+        Arc::new(Self {
+            forced,
+            status: watch::Sender::new(BleStatus::default()),
+            watched: Mutex::default(),
+            own_sends: AtomicUsize::new(0),
+        })
+    }
+
+    pub fn status(&self) -> watch::Receiver<BleStatus> {
+        self.status.subscribe()
+    }
+
+    /// Whether direct links are forced, and when that changes.
+    pub(crate) fn forced(&self) -> watch::Receiver<bool> {
+        self.forced.clone()
+    }
+
+    /// A service is up on the adapter of this name.
+    pub(crate) fn offer(
+        self: &Arc<Self>,
+        service: fn(&mut BleStatus) -> &mut Option<String>,
+        adapter: &str,
+    ) -> Offered {
+        self.status
+            .send_modify(|s| *service(s) = Some(adapter.to_owned()));
+        Offered {
+            reach: self.clone(),
+            service,
+        }
+    }
+
+    /// Advertisements are gone though we hold them. That can mean that bluetoothd
+    /// was restarted, which takes our GATT service away without telling us.
+    pub(crate) fn gatt_in_doubt(&self) {
+        self.status.send_modify(|s| s.gatt = None);
+    }
+
+    /// To be asked before registering advertisements, for [`Self::registered`].
+    pub(crate) fn generation(&self) -> u64 {
+        self.status.borrow().generation
+    }
+
+    /// Advertisements were registered; `both` names the adapter if none failed.
+    pub(crate) fn registered(&self, generation: u64, both: Option<String>) {
+        self.status.send_modify(|s| {
+            s.registered = generation;
+            s.advertised = both;
+        });
+    }
+
+    /// None is registered any more.
+    pub(crate) fn not_advertised(&self) {
+        self.status.send_modify(|s| s.advertised = None);
+    }
+
+    /// Wait until the advertisements have to be registered again for senders to
+    /// see them: the adapter was off, or a connection that used them up is gone.
+    pub(crate) async fn advertisement_outdated(&self) {
+        let (mut forced, mut status) = (self.forced(), self.status());
+        loop {
+            let outdated = {
+                let s = status.borrow_and_update();
+                s.registered != s.generation && s.lingering == 0 && s.powered != Some(false)
+            };
+            if *forced.borrow_and_update() && outdated {
+                return;
+            }
+            tokio::select! {
+                Ok(()) = forced.changed() => {}
+                _ = status.changed() => {}
+            }
+        }
+    }
+
+    /// Follow whether the adapter is on, from the first time that matters. BlueZ
+    /// keeps counting the advertisements of one that is off.
+    pub(crate) async fn follow_power(&self, adapter: &Adapter) {
+        if self.forced().wait_for(|on| *on).await.is_err() {
+            return;
+        }
+        // Subscribed first: a change right after the look would be missed.
+        match adapter.events().await {
+            Ok(events) => self.track_power(events, adapter.is_powered()).await,
+            Err(e) => warn!("{INNER_NAME}: can't follow the adapter: {e}"),
+        }
+        self.set_powered(false);
+    }
+
+    async fn track_power(
+        &self,
+        events: impl Stream<Item = AdapterEvent>,
+        now: impl Future<Output = bluer::Result<bool>>,
+    ) {
+        self.set_powered(now.await.unwrap_or(false));
+        let mut events = pin!(events);
+        while let Some(event) = events.next().await {
+            if let AdapterEvent::PropertyChanged(AdapterProperty::Powered(on)) = event {
+                self.set_powered(on);
+            }
+        }
+    }
+
+    pub(super) fn set_powered(&self, on: bool) {
+        self.status.send_modify(|s| {
+            if on && s.powered == Some(false) {
+                s.generation += 1;
+            }
+            s.powered = Some(on);
+        });
+    }
+
+    /// Watch a connection to us. It uses up the advertisement it came in on, and
+    /// a new one is only sure to be sent once the peer has disconnected. One that
+    /// stays connected hides us from everybody else.
+    pub(crate) fn connected<A: BleAdapter>(
+        self: &Arc<Self>,
+        adapter: &Arc<A>,
+        peer: Address,
+        ctk: &CancellationToken,
+    ) {
+        if !*self.forced.borrow() || !self.watched.lock().unwrap().insert(peer) {
+            return;
+        }
+        let (reach, adapter, ctk) = (self.clone(), adapter.clone(), ctk.clone());
+        let lasts_long = Instant::now() + LINGER_LIMIT;
+        tokio::spawn(async move {
+            let watch = async {
+                let mut counted = false;
+                loop {
+                    tokio::time::sleep(LINGER_POLL).await;
+                    if !adapter.is_connected(peer).await {
+                        break;
+                    }
+                    if !counted && Instant::now() >= lasts_long {
+                        info!("{INNER_NAME}: {peer} stays connected, which can hide us");
+                        reach.status.send_modify(|s| s.lingering += 1);
+                        counted = true;
+                    }
+                }
+                if counted {
+                    reach.status.send_modify(|s| {
+                        s.lingering -= 1;
+                        s.generation += 1;
+                    });
+                }
+            };
+            ctk.run_until_cancelled(watch).await;
+            reach.watched.lock().unwrap().remove(&peer);
+        });
+    }
+
+    /// Look for connections nobody told us about: a phone can connect and stall
+    /// before it does anything, and BlueZ doesn't say that the advertisement is
+    /// used up. Computers open a channel at once, so theirs are only missing if
+    /// the setting was off then.
+    pub(crate) async fn find_connections<A: BleAdapter>(
+        self: &Arc<Self>,
+        adapter: &Arc<A>,
+        ctk: &CancellationToken,
+    ) {
+        // The peer of a send of our own looks the same.
+        if !*self.forced.borrow() || self.own_sends.load(Ordering::SeqCst) > 0 {
+            return;
+        }
+        let connected = tokio::time::timeout(LIST_LIMIT, adapter.connections());
+        let Some(Ok(connected)) = ctk.run_until_cancelled(connected).await else {
+            return;
+        };
+        for (peer, kind) in connected {
+            let random = kind == AddressType::LeRandom;
+            if is_phone_address(random, peer.0) || receiving_from(peer) {
+                self.connected(adapter, peer, ctk);
+            }
+        }
+    }
+
+    pub(crate) fn own_send(&self) -> OwnSend<'_> {
+        self.own_sends.fetch_add(1, Ordering::SeqCst);
+        OwnSend(self)
+    }
+}
+
+/// An adapter for tests.
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+
+    pub(crate) const PHONE: (Address, AddressType) =
+        (Address::new([0x5b; 6]), AddressType::LeRandom);
+    pub(crate) const MOUSE: (Address, AddressType) =
+        (Address::new([0xdb; 6]), AddressType::LeRandom);
+    pub(crate) const KEYBOARD: (Address, AddressType) =
+        (Address::new([0x5c; 6]), AddressType::LePublic);
+
+    #[derive(Default)]
+    pub(crate) struct State {
+        pub connected: Vec<(Address, AddressType)>,
+        /// Advertisements with that much data are refused.
+        pub refused: Vec<usize>,
+        /// BlueZ no longer knows of any advertisement.
+        pub vanished: bool,
+        registrations: usize,
+        /// How often it was asked for connections.
+        questions: usize,
+    }
+
+    #[derive(Default)]
+    pub(crate) struct FakeAdapter {
+        state: Mutex<State>,
+        /// Shared with each registration.
+        held: Arc<()>,
+    }
+
+    impl FakeAdapter {
+        pub fn set(&self, change: impl FnOnce(&mut State)) {
+            change(&mut self.state.lock().unwrap());
+        }
+
+        pub fn registrations(&self) -> usize {
+            self.state.lock().unwrap().registrations
+        }
+
+        pub fn questions(&self) -> usize {
+            self.state.lock().unwrap().questions
+        }
+    }
+
+    impl BleAdapter for FakeAdapter {
+        type Handle = Arc<()>;
+
+        fn adapter_name(&self) -> &str {
+            "hci0"
+        }
+
+        async fn register(&self, adv: Advertisement) -> Result<Arc<()>, anyhow::Error> {
+            let mut state = self.state.lock().unwrap();
+            let size = adv.service_data.values().map(Vec::len).sum();
+            if state.refused.contains(&size) {
+                anyhow::bail!("refused");
+            }
+            state.registrations += 1;
+            Ok(self.held.clone())
+        }
+
+        async fn registered(&self) -> usize {
+            let vanished = self.state.lock().unwrap().vanished;
+            if vanished {
+                0
+            } else {
+                Arc::strong_count(&self.held) - 1
+            }
+        }
+
+        async fn connections(&self) -> Vec<(Address, AddressType)> {
+            let mut state = self.state.lock().unwrap();
+            state.questions += 1;
+            state.connected.clone()
+        }
+
+        async fn is_connected(&self, peer: Address) -> bool {
+            let mut state = self.state.lock().unwrap();
+            state.questions += 1;
+            state.connected.iter().any(|(p, _)| *p == peer)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testing::*;
+    use super::*;
+    use crate::hdl::OpenReceive;
+
+    #[tokio::test(start_paused = true)]
+    async fn power_counts_from_the_first_look_to_the_end_of_the_events() {
+        let reach = BleReach::new(watch::channel(true).1);
+        let status = reach.status();
+        let powered = |on| AdapterEvent::PropertyChanged(AdapterProperty::Powered(on));
+        let seen = Mutex::new(Vec::new());
+        let events = futures::stream::iter([
+            AdapterEvent::DeviceAdded(PHONE.0),
+            powered(false),
+            powered(true),
+        ])
+        .inspect(|_| {
+            let s = status.borrow();
+            seen.lock().unwrap().push((s.powered, s.generation));
+        });
+        reach.track_power(events, async { Ok(true) }).await;
+        // Up from the start is no reason to advertise again, coming back is.
+        let seen = seen.into_inner().unwrap();
+        assert_eq!(seen, [(Some(true), 0), (Some(true), 0), (Some(false), 0)]);
+        assert_eq!(status.borrow().powered, Some(true));
+        assert_eq!(status.borrow().generation, 1);
+
+        let unknown = async { Err(std::io::Error::from(std::io::ErrorKind::NotFound).into()) };
+        reach.track_power(futures::stream::empty(), unknown).await;
+        assert_eq!(status.borrow().powered, Some(false));
+    }
+
+    #[test]
+    fn a_service_is_up_for_as_long_as_it_runs() {
+        let reach = BleReach::new(watch::channel(true).1);
+        let running = reach.offer(|s| &mut s.l2cap, "hci1");
+        assert_eq!(reach.status().borrow().l2cap.as_deref(), Some("hci1"));
+        drop(running);
+        assert_eq!(reach.status().borrow().l2cap, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_computer_that_was_connected_already_is_watched() {
+        let forced = watch::Sender::new(false);
+        let reach = BleReach::new(forced.subscribe());
+        let adapter = Arc::new(FakeAdapter::default());
+        let ctk = CancellationToken::new();
+        let peer = Address::new([0xc7; 6]);
+        adapter.set(|s| s.connected = vec![(peer, AddressType::LePublic)]);
+        let _receive = OpenReceive::from(peer);
+        reach.connected(&adapter, peer, &ctk);
+        forced.send_replace(true);
+        reach.find_connections(&adapter, &ctk).await;
+        tokio::time::sleep(Duration::from_secs(31)).await;
+        assert_eq!(reach.status().borrow().lingering, 1);
+        // One watcher per connection.
+        reach.connected(&adapter, peer, &ctk);
+        tokio::time::sleep(Duration::from_secs(31)).await;
+        assert_eq!(reach.status().borrow().lingering, 1);
+        adapter.set(|s| s.connected.clear());
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(reach.status().borrow().lingering, 0);
+    }
+}

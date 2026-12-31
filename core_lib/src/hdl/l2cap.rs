@@ -154,6 +154,13 @@ impl L2capServer {
     pub async fn run(self, advert: Vec<u8>, receives: BleReceives) {
         let ctk = receives.ctk.clone();
         info!("{INNER_NAME}: accepting Quick Share connections");
+        let reach = receives.reach.clone();
+        let _offered = reach.offer(|s| &mut s.l2cap, self.adapter.name());
+        // Of this adapter, as a sender dials the listener on it.
+        let (power, adapter, stop) = (reach.clone(), self.adapter.clone(), ctk.clone());
+        receives.tracker.spawn(async move {
+            stop.run_until_cancelled(power.follow_power(&adapter)).await;
+        });
         loop {
             tokio::select! {
                 _ = ctk.cancelled() => {
@@ -169,6 +176,7 @@ impl L2capServer {
                         // Before anything else gets to run: a send to this
                         // peer that starts now must see it.
                         let open = OpenReceive::from(peer.addr);
+                        reach.connected(&adapter, peer.addr, &ctk);
                         tokio::spawn(async move {
                             // Scanning steals airtime from the link, exactly
                             // as it does from GATT sessions.

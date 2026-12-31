@@ -163,6 +163,13 @@ impl RQS {
         // .stop() and .run() will reuse the port number instead of generating a new one.
         self.port_number = Some(binded_port as u32);
 
+        #[cfg(all(feature = "experimental", target_os = "linux"))]
+        let reach = crate::hdl::BleReach::new(FORCE_WIFI_DIRECT.subscribe());
+        #[cfg(all(feature = "experimental", target_os = "linux"))]
+        let ble_status = reach.status();
+        #[cfg(not(all(feature = "experimental", target_os = "linux")))]
+        let ble_status = watch::channel(crate::hdl::BleStatus::default()).1;
+
         // MPSC for the TcpServer
         let send_channel = mpsc::channel(10);
         // Start TcpServer in own "task"
@@ -171,6 +178,8 @@ impl RQS {
             listeners,
             self.message_sender.clone(),
             send_channel.1,
+            #[cfg(all(feature = "experimental", target_os = "linux"))]
+            reach.clone(),
         )?;
         let ctk = ctoken.clone();
         tracker.spawn(async move { server.run(ctk).await });
@@ -193,6 +202,8 @@ impl RQS {
             self.ble_sender.subscribe(),
             self.visibility_sender.clone(),
             self.visibility_receiver.clone(),
+            FORCE_WIFI_DIRECT.subscribe(),
+            ble_status,
         )?;
         let ctk = ctoken.clone();
         tracker.spawn(async move { mdns.run(ctk).await });
@@ -249,6 +260,7 @@ impl RQS {
                     tcp_port: binded_port,
                     tracker: tracker.clone(),
                     ctk: ctoken.clone(),
+                    reach: reach.clone(),
                 };
 
                 if let Some((server, _)) = l2cap {
@@ -287,7 +299,7 @@ impl RQS {
                     .await
                     {
                         Ok(adv) => {
-                            if let Err(e) = adv.run(adv_vis, ctk).await {
+                            if let Err(e) = adv.run(adv_vis, reach, ctk).await {
                                 error!("ReceiverAdvertiser: {}", e);
                             }
                         }

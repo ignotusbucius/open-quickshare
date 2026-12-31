@@ -123,6 +123,7 @@ impl ReceiverGattServer {
         let receives = self.receives.clone();
         let adapter = self.adapter.clone();
         let slot0_adapter = self.adapter.clone();
+        let slot0_receives = self.receives.clone();
         // Devices whose slot-0 connection we're already waiting out (a long
         // read arrives as several chunked requests; one waiter is enough).
         let slot0_pending: Arc<std::sync::Mutex<std::collections::HashSet<Address>>> =
@@ -141,6 +142,7 @@ impl ReceiverGattServer {
                                 let advert = advert.clone();
                                 let adapter = slot0_adapter.clone();
                                 let pending = slot0_pending.clone();
+                                let receives = slot0_receives.clone();
                                 Box::pin(async move {
                                     let addr = req.device_address;
                                     debug!(
@@ -153,6 +155,7 @@ impl ReceiverGattServer {
                                     // transfer starts with such a fetch, so without this
                                     // hook we'd be off the air at the precise moment the
                                     // phone comes back to connect for the transfer.
+                                    receives.reach.connected(&adapter, addr, &receives.ctk);
                                     let fresh = pending.lock().unwrap().insert(addr);
                                     if fresh {
                                         let pending = pending.clone();
@@ -222,6 +225,8 @@ impl ReceiverGattServer {
             self.advertisement.len()
         );
         let handle = self.adapter.serve_gatt_application(app).await?;
+        let reach = &self.receives.reach;
+        let _offered = reach.offer(|s| &mut s.gatt, self.adapter.name());
         self.receives.ctk.cancelled().await;
         info!("{INNER_NAME}: tracker cancelled, returning");
         drop(handle);
@@ -274,7 +279,7 @@ async fn weave_session(
     // pauses our advertisement outright.
     let _suppressor = BleScanSuppressor::new();
 
-    let peer = weave_session_inner(notifier, &mut rx, ctk, &receives, local_eid).await;
+    let peer = weave_session_inner(notifier, &mut rx, ctk, &receives, &adapter, local_eid).await;
 
     // Hand a fresh channel back, dropping anything this connection left queued
     // along with the old one.
@@ -331,6 +336,7 @@ async fn weave_session_inner(
     rx: &mut UnboundedReceiver<(Address, Vec<u8>)>,
     ctk: CancellationToken,
     receives: &BleReceives,
+    adapter: &Arc<Adapter>,
     local_eid: Option<[u8; 4]>,
 ) -> Option<Address> {
     info!("{INNER_NAME}: weave: notify session open");
@@ -366,6 +372,7 @@ async fn weave_session_inner(
         }
     };
     let _open = OpenReceive::from(peer);
+    receives.reach.connected(adapter, peer, &receives.ctk);
     let confirm = vec![
         WEAVE_CONTROL | WEAVE_CMD_CONN_CONFIRM,
         (WEAVE_PROTOCOL_VERSION >> 8) as u8,

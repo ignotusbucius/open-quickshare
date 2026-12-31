@@ -8,7 +8,7 @@ use tokio_util::sync::CancellationToken;
 use crate::channel::{self, ChannelMessage, MessageClient, TransferKind};
 use crate::errors::AppError;
 #[cfg(all(feature = "experimental", target_os = "linux"))]
-use crate::hdl::{BleTarget, MigratableStream, Radio, Wanted, receiving_from};
+use crate::hdl::{BleReach, BleTarget, MigratableStream, Radio, Wanted, receiving_from};
 use crate::hdl::{
     InboundRequest, OutboundPayload, OutboundRequest, TransferState, is_not_an_error,
 };
@@ -136,6 +136,8 @@ pub struct TcpServer {
     connect_receiver: Receiver<SendInfo>,
     #[cfg(all(feature = "experimental", target_os = "linux"))]
     radio: std::sync::Arc<Radio>,
+    #[cfg(all(feature = "experimental", target_os = "linux"))]
+    reach: std::sync::Arc<BleReach>,
 }
 
 impl TcpServer {
@@ -144,6 +146,7 @@ impl TcpServer {
         listeners: Listeners,
         sender: Sender<ChannelMessage>,
         connect_receiver: Receiver<SendInfo>,
+        #[cfg(all(feature = "experimental", target_os = "linux"))] reach: std::sync::Arc<BleReach>,
     ) -> Result<Self, anyhow::Error> {
         Ok(Self {
             endpoint_id,
@@ -152,6 +155,8 @@ impl TcpServer {
             connect_receiver,
             #[cfg(all(feature = "experimental", target_os = "linux"))]
             radio: Radio::shared(),
+            #[cfg(all(feature = "experimental", target_os = "linux"))]
+            reach,
         })
     }
 
@@ -277,6 +282,7 @@ impl TcpServer {
         // the LAN can't leave it.
         let _disc_suppressor = crate::hdl::BleDiscoverySuppressor::new();
         let _suppressor = crate::hdl::BleScanSuppressor::new();
+        let own_send = self.reach.own_send();
         match ctk
             .run_until_cancelled(Self::dial_if_nearby(ble, &si))
             .await
@@ -294,6 +300,7 @@ impl TcpServer {
                     "{INNER_NAME}: no direct link to {:?}, sending over the LAN: {e:#}",
                     si.name
                 );
+                drop(own_send);
                 Box::pin(self.connect_tcp(ctk, si)).await
             }
         }
@@ -369,6 +376,7 @@ impl TcpServer {
         // scanner and the outbound BLE recipient discovery loop.
         let _disc_suppressor = crate::hdl::BleDiscoverySuppressor::new();
         let _suppressor = crate::hdl::BleScanSuppressor::new();
+        let _own_send = self.reach.own_send();
 
         self.send_to_nearby(ble, ctk, si).await
     }
@@ -636,7 +644,8 @@ mod tests {
         let listeners = Listeners::bind(0).await.unwrap();
         let (sender, ui) = broadcast::channel(256);
         let (_, connect) = mpsc::channel(1);
-        let mut server = TcpServer::new(*b"TEST", listeners, sender, connect).unwrap();
+        let reach = BleReach::new(tokio::sync::watch::channel(true).1);
+        let mut server = TcpServer::new(*b"TEST", listeners, sender, connect, reach).unwrap();
         server.radio = FakeNm::new().1;
         (server, ui)
     }

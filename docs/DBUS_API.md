@@ -32,7 +32,7 @@ cannot pick the receiving device: both stay with the person at the screen.
 
 | Name | Arguments | When |
 |---|---|---|
-| `TransferChanged` | `s` id, `s` device, `s` direction, `s` state, `as` files | A transfer changed state. `direction` is `Inbound` or `Outbound`. `device` is empty until the other side has introduced itself. `files` holds the file names and is empty for text and links. The states worth acting on are `WaitingForUserConsent`, `ReceivingFiles`, `SendingFiles`, `Finished`, `Cancelled`, `Rejected` and `Disconnected`; the handshake steps in between are reported too |
+| `TransferChanged` | `s` id, `s` device, `s` direction, `s` state, `as` files | A transfer changed state. `direction` is `Inbound` or `Outbound`. `device` is empty until the other side has introduced itself. `files` holds the file names and is empty for text and links. For an inbound transfer the names can change after acceptance and are final at `Finished`. The states worth acting on are `WaitingForUserConsent`, `ReceivingFiles`, `SendingFiles`, `Finished`, `Cancelled`, `Rejected` and `Disconnected`; the handshake steps in between are reported too |
 
 ## Examples
 

@@ -10,9 +10,10 @@ use hkdf::Hkdf;
 use num_bigint::{BigUint, ToBigInt};
 use p256::elliptic_curve::Generate;
 use p256::{PublicKey, SecretKey};
+use rand::distr::Alphanumeric;
 use rand::{Rng, RngExt};
 use serde::{Deserialize, Serialize};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
 
 use crate::CUSTOM_DOWNLOAD;
@@ -45,26 +46,6 @@ pub struct RemoteDeviceInfo {
     pub device_type: DeviceType,
 }
 
-impl RemoteDeviceInfo {
-    pub fn serialize(&self) -> Vec<u8> {
-        // 1 byte: Version(3 bits)|Visibility(1 bit)|Device Type(3 bits)|Reserved(1 bit)
-        let mut endpoint_info: Vec<u8> = vec![((self.device_type.clone() as u8) << 1) & 0b111];
-
-        // 16 bytes: unknown random bytes
-        endpoint_info.extend((0..16).map(|_| rand::rng().random_range(0..=255)));
-
-        // Device name in UTF-8 prefixed with 1-byte length
-        let mut name_chars = self.name.as_bytes().to_vec();
-        if name_chars.len() > 255 {
-            name_chars.truncate(255);
-        }
-        endpoint_info.push(name_chars.len() as u8);
-        endpoint_info.extend(name_chars);
-
-        endpoint_info
-    }
-}
-
 pub fn gen_mdns_name(endpoint_id: [u8; 4]) -> String {
     let mut name_b = Vec::new();
 
@@ -82,28 +63,41 @@ pub fn gen_mdns_name(endpoint_id: [u8; 4]) -> String {
     URL_SAFE_NO_PAD.encode(&name_b)
 }
 
-/// The 16 identity bytes (2-byte salt + 14-byte metadata-key hash) this run
-/// presents in every advertisement. Random per run, but the *same* over mDNS
-/// and BLE: the phone can't tell that two advertisements with different
-/// identity bytes are the same device, and lists it twice.
-pub static ENDPOINT_IDENTITY: once_cell::sync::Lazy<[u8; 16]> =
-    once_cell::sync::Lazy::new(|| rand::rng().random());
+/// A random endpoint id: what a phone recognises this device by. Persist it
+/// and hand it to [`RQS::set_endpoint_id`](crate::RQS::set_endpoint_id), or
+/// every start looks like a new device.
+pub fn gen_endpoint_id() -> [u8; 4] {
+    let mut rng = rand::rng();
+    std::array::from_fn(|_| rng.sample(Alphanumeric))
+}
 
-pub fn gen_mdns_endpoint_info(device_type: u8, device_name: &str) -> String {
-    let mut record = Vec::new();
+/// The 16 identity bytes (2-byte salt + 14-byte metadata-key hash) presented
+/// everywhere. Opaque to phones, but they must be the *same* over
+/// mDNS and BLE and across restarts: a phone lists an endpoint whose bytes
+/// changed as another device. Hence derived from the endpoint id.
+pub fn endpoint_identity(endpoint_id: [u8; 4]) -> [u8; 16] {
+    let digest = Sha256::digest(endpoint_id);
+    std::array::from_fn(|i| digest[i])
+}
 
+/// How this device describes itself, byte for byte the same in the mDNS record,
+/// the BLE advertisement and the connection requests it sends.
+pub fn gen_endpoint_info(endpoint_id: [u8; 4], device_type: u8, device_name: &str) -> Vec<u8> {
+    let name = device_name.as_bytes();
+    let name = &name[..name.len().min(255)];
+
+    let mut info = Vec::with_capacity(18 + name.len());
     // 1 byte: Version(3 bits)|Visibility(1 bit)|Device Type(3 bits)|Reserved(1 bits)
     // Device types: unknown=0, phone=1, tablet=2, laptop=3
-    record.push(device_type << 1);
+    info.push((device_type & 0x7) << 1);
+    info.extend_from_slice(&endpoint_identity(endpoint_id));
+    info.push(name.len() as u8);
+    info.extend_from_slice(name);
+    info
+}
 
-    record.extend_from_slice(ENDPOINT_IDENTITY.as_slice());
-
-    let device_name = device_name.as_bytes();
-    let length = device_name.len() as u8;
-    record.push(length);
-    record.extend_from_slice(device_name);
-
-    URL_SAFE_NO_PAD.encode(&record)
+pub fn gen_mdns_endpoint_info(endpoint_id: [u8; 4], device_type: u8, device_name: &str) -> String {
+    URL_SAFE_NO_PAD.encode(gen_endpoint_info(endpoint_id, device_type, device_name))
 }
 
 pub fn parse_mdns_endpoint_info(encoded_str: &str) -> Result<(DeviceType, String), anyhow::Error> {
@@ -330,11 +324,21 @@ mod tests {
         dbg!(&device_type);
         dbg!(device_type.clone() as u8);
 
-        let info = gen_mdns_endpoint_info(device_type.clone() as u8, device_name);
+        let info = gen_mdns_endpoint_info(*b"AB12", device_type.clone() as u8, device_name);
         let parse_info = parse_mdns_endpoint_info(&info).unwrap();
 
         assert_eq!(parse_info.1, device_name);
         assert_eq!(parse_info.0, device_type);
+    }
+
+    /// Phones remember these bytes: a different derivation would turn every
+    /// PC into a new device once more.
+    #[test]
+    fn endpoint_identity_never_changes_for_an_id() {
+        assert_eq!(
+            hex::encode(endpoint_identity(*b"AB12")),
+            "8e14c15eb357ca7beca7453abc736341"
+        );
     }
 
     // --- UKEY2 crypto: guards for the RustCrypto upgrades -------------------

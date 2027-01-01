@@ -105,7 +105,7 @@ const RX_INNER_NAME: &str = "ReceiverAdvertiser";
 const QS_SERVICE_UUID: u16 = 0xFEF3;
 // 3-byte hash of the "NearbySharing" service id (matches the mDNS _FC9F5ED42C8A type).
 const QS_SVC_HASH: [u8; 3] = [0xfc, 0x9f, 0x5e];
-// endpoint_info identity bytes come from crate::utils::ENDPOINT_IDENTITY so
+// endpoint_info identity bytes come from crate::utils::endpoint_identity so
 // the BLE advertisement and the mDNS TXT record present the same identity and
 // the phone merges them into one share target.
 // Connections advertisement trailer after endpoint_info: bluetooth MAC(6) + extra(2).
@@ -140,17 +140,9 @@ pub fn receiver_service_data(
     //   1B header: version(3b)=1 | visibility(1b)=0(visible) | device_type(3b) | reserved
     //   16B identity (2B salt + 14B metadata-key hash)
     //   1B name length + UTF-8 name (plaintext, since we're visible to "Everyone")
-    let mut einfo: Vec<u8> = Vec::new();
-    // Byte-identical to the mDNS TXT "n" record (see gen_mdns_endpoint_info):
-    // version 0, visible, same shared identity, same name. Any differing byte
-    // makes the phone list the BLE- and mDNS-discovered endpoints as two
-    // separate devices.
-    einfo.push((device_type & 0x7) << 1);
-    einfo.extend_from_slice(crate::utils::ENDPOINT_IDENTITY.as_slice());
-    let mut name = device_name.as_bytes().to_vec();
-    name.truncate(255);
-    einfo.push(name.len() as u8);
-    einfo.extend_from_slice(&name);
+    // Any byte differing from the mDNS record makes the phone list the BLE- and
+    // mDNS-discovered endpoints as two separate devices.
+    let einfo = crate::utils::gen_endpoint_info(endpoint_id, device_type, device_name);
 
     // Nearby Connections offline BLE advertisement carrying the endpoint id + info.
     let mut data: Vec<u8> = Vec::new();
@@ -817,6 +809,19 @@ mod tests {
         assert_eq!(&with[with.len() - 3..], &[0x01, 0x00, 0x91]);
         // Same bytes up to the trailer.
         assert_eq!(without[..without.len() - 1], with[..with.len() - 3]);
+    }
+
+    #[test]
+    fn ble_and_mdns_present_the_same_endpoint_info() {
+        use base64::Engine;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+        // Any differing byte makes the phone list the PC twice.
+        let sd = receiver_service_data(*b"AB12", 3, "Linux PC", None);
+        let mdns = crate::utils::gen_mdns_endpoint_info(*b"AB12", 3, "Linux PC");
+        let mdns = URL_SAFE_NO_PAD.decode(mdns).unwrap();
+        assert_eq!(sd[16] as usize, mdns.len());
+        assert_eq!(&sd[17..17 + mdns.len()], &mdns[..]);
     }
 
     #[test]

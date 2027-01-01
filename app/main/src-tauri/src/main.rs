@@ -24,8 +24,8 @@ use tokio::sync::{broadcast, mpsc, watch};
 use crate::logger::set_up_logging;
 use crate::notification::{send_request_notification, send_temporarily_notification};
 use crate::store::{
-    get_bind, get_device_name, get_download_path, get_port, get_realclose, get_visibility,
-    init_default, set_visibility,
+    get_bind, get_device_name, get_download_path, get_or_create_device_id, get_port, get_realclose,
+    get_visibility, init_default, set_visibility,
 };
 
 #[cfg(target_os = "linux")]
@@ -40,6 +40,7 @@ mod logger;
 #[cfg(target_os = "linux")]
 mod migrate;
 mod notification;
+mod quit;
 mod store;
 
 use crate::dto::FrontChannelMessage;
@@ -64,7 +65,13 @@ fn main() -> Result<(), anyhow::Error> {
     #[cfg(target_os = "linux")]
     migrate::data_dir();
 
-    tokio::runtime::Runtime::new()?.block_on(run())
+    let mut runtime = tokio::runtime::Builder::new_multi_thread();
+    // Transfers do blocking file I/O. On a single core, one that hangs (a dead
+    // network share) must not take everything else with it.
+    if std::thread::available_parallelism().is_ok_and(|n| n.get() == 1) {
+        runtime.worker_threads(2);
+    }
+    runtime.enable_all().build()?.block_on(run())
 }
 
 /// The bundled WebKitGTK renders through the *host's* GPU driver, and its
@@ -82,6 +89,10 @@ fn webkit_workarounds() {
 async fn run() -> Result<(), anyhow::Error> {
     // Define tauri async runtime to be tokio
     tauri::async_runtime::set(tokio::runtime::Handle::current());
+
+    // Before anything is written: dying halfway through saving the settings
+    // would lose them all.
+    let quit_signal = quit::quit_on_signal();
 
     // Build and run Tauri app
     tauri::Builder::default()
@@ -121,9 +132,14 @@ async fn run() -> Result<(), anyhow::Error> {
             notification::notify,
             integration::set_file_manager_menu,
         ])
-        .setup(|app| {
+        .setup(move |app| {
+            let settings_restored = store::restore(app.app_handle());
+
             // Setting up logging inside file for the app
             set_up_logging(app.app_handle())?;
+            if settings_restored {
+                warn!("the settings were damaged, went back to the last ones saved");
+            }
 
             debug!("Starting setup of Open QuickShare app");
 
@@ -196,7 +212,7 @@ async fn run() -> Result<(), anyhow::Error> {
                     }
                     "quit" => {
                         trace!("tray_quit");
-                        kill_app(app.app_handle());
+                        quit::quit_app(app);
                     }
                     _ => (),
                 })
@@ -210,6 +226,7 @@ async fn run() -> Result<(), anyhow::Error> {
             let bind = get_bind(app.app_handle());
             let download_path = get_download_path(app.app_handle());
             let device_name = get_device_name(app.app_handle());
+            let device_id = get_or_create_device_id(app.app_handle());
 
             let app_handle = app.app_handle().clone();
             // This is not optimal, but until I find a better way to init log
@@ -221,7 +238,9 @@ async fn run() -> Result<(), anyhow::Error> {
                     // Start the Quick Share service
                     let mut rqs = RQS::new(visibility, port_number, download_path, device_name);
                     rqs.set_bind(&bind);
-                    let (sender_file, ble_receiver) = rqs.run().await.unwrap();
+                    rqs.set_endpoint_id(device_id);
+                    let (rqs, (sender_file, ble_receiver)) =
+                        quit::start_service(&app_handle, rqs, &quit_signal).await;
 
                     // Define state for tauri app
                     app_handle.manage(AppState {
@@ -231,6 +250,11 @@ async fn run() -> Result<(), anyhow::Error> {
                         sender_file,
                         ble_receiver,
                         rqs: Mutex::new(rqs),
+                    });
+
+                    tauri::async_runtime::spawn(async move {
+                        quit_signal.cancelled().await;
+                        quit::quit_app(&app_handle);
                     });
                 });
             });
@@ -277,10 +301,12 @@ async fn run() -> Result<(), anyhow::Error> {
                     app_handle.hide().unwrap();
                 }
             }
-            tauri::RunEvent::ExitRequested { code, .. } => {
+            tauri::RunEvent::ExitRequested { code, api, .. } => {
                 trace!("RunEvent::ExitRequested");
                 if code != Some(-1) {
-                    kill_app(app_handle);
+                    // Exits by itself, with -1, once the service has stopped.
+                    api.prevent_exit();
+                    quit::quit_app(app_handle);
                 }
             }
             #[cfg(target_os = "macos")]
@@ -434,17 +460,4 @@ fn open_main_window(app_handle: &AppHandle) {
     }
 
     warn!("open_main_window: no main window found");
-}
-
-fn kill_app(app_handle: &AppHandle) {
-    let state: tauri::State<'_, AppState> = app_handle.state();
-
-    tokio::task::block_in_place(|| {
-        #[allow(clippy::await_holding_lock)]
-        tauri::async_runtime::block_on(async move {
-            let _ = state.rqs.lock().unwrap().stop().await;
-        });
-    });
-
-    app_handle.exit(-1);
 }

@@ -32,6 +32,15 @@ async function toggleFileManagerMenu() {
 	}
 }
 
+async function resetDeviceId() {
+	try {
+		await utils.resetDeviceId(props.vm);
+		toastStore.addToast(t('device_id_reset_done'), ToastType.Success);
+	} catch {
+		toastStore.addToast(t('device_id_reset_error'), ToastType.Error);
+	}
+}
+
 function openDownloadPicker() {
 	props.vm.dialogOpen({
 		title: t('pick_download_title'),
@@ -68,6 +77,19 @@ function openDownloadPicker() {
 							class="w-full bg-transparent border border-gray-500 border-opacity-20 rounded-lg px-2 py-1 text-sm focus:outline-none focus:border-green-400">
 						<span class="text-xs opacity-60">{{ t('device_name_hint') }}</span>
 					</label>
+				</div>
+				<div class="form-control rounded-xl p-3">
+					<div class="flex flex-row justify-between items-center gap-3">
+						<span class="flex flex-col">
+							<span class="label-text">{{ t('device_id') }}</span>
+							<span class="text-xs opacity-60">{{ t('device_id_hint') }}</span>
+						</span>
+						<button
+							class="px-3 py-1 text-sm rounded-lg border border-gray-500 border-opacity-20 hover:bg-gray-500 hover:bg-opacity-10 active:scale-95 transition duration-150 ease-in-out"
+							@click="resetDeviceId()">
+							{{ t('device_id_reset') }}
+						</button>
+					</div>
 				</div>
 				<div class="form-control rounded-xl p-3">
 					<label class="flex flex-col items-start gap-1">

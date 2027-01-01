@@ -58,8 +58,6 @@ impl TcpServer {
         refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         loop {
-            let cctk = ctk.clone();
-
             tokio::select! {
                 _ = ctk.cancelled() => {
                     info!("{INNER_NAME}: tracker cancelled, breaking");
@@ -68,7 +66,13 @@ impl TcpServer {
                 Some(i) = self.connect_receiver.recv() => {
                     info!("{INNER_NAME}: connect_receiver: got {:?}", i);
                     let report_id = i.id.clone();
-                    if let Err(e) = self.connect(cctk, i).await {
+                    // Finding and dialling the device can take a minute.
+                    let connect = self.connect(ctk.clone(), i);
+                    let Some(result) = ctk.run_until_cancelled(connect).await else {
+                        info!("{INNER_NAME}: cancelled while sending, breaking");
+                        break;
+                    };
+                    if let Err(e) = result {
                         error!("{INNER_NAME}: error sending: {}", e);
                         // Surface the failure -- a click that only dies in the
                         // log looks like a dead button in the UI.

@@ -41,6 +41,14 @@ pub struct MDnsServer {
     visibility_receiver: watch::Receiver<Visibility>,
 }
 
+/// Dropping a daemon leaves its thread and sockets behind. To be called once
+/// nothing it sends to is kept waiting: it doesn't react while blocked on that.
+pub(super) async fn shut_down(daemon: &ServiceDaemon) {
+    if let Ok(done) = daemon.shutdown() {
+        let _ = tokio::time::timeout(Duration::from_secs(1), done.recv_async()).await;
+    }
+}
+
 impl MDnsServer {
     pub fn new(
         endpoint_id: [u8; 4],
@@ -78,6 +86,12 @@ impl MDnsServer {
     }
 
     pub async fn run(&mut self, ctk: CancellationToken) -> Result<(), anyhow::Error> {
+        let result = self.serve(ctk).await;
+        shut_down(&self.daemon).await;
+        result
+    }
+
+    async fn serve(&mut self, ctk: CancellationToken) -> Result<(), anyhow::Error> {
         info!("{INNER_NAME}: service starting");
         let monitor = self.daemon.monitor()?;
         let ble_receiver = &mut self.ble_receiver;
@@ -104,7 +118,7 @@ impl MDnsServer {
                         self.daemon.register(self.service_info.clone())?;
                     } else if visibility == Visibility::Invisible {
                         let receiver = self.daemon.unregister(self.service_info.get_fullname())?;
-                        let _ = receiver.recv();
+                        let _ = receiver.recv_async().await;
                     } else if visibility == Visibility::Temporarily {
                         self.daemon.register(self.service_info.clone())?;
                         interval.reset();
@@ -131,7 +145,7 @@ impl MDnsServer {
                     }
 
                     let receiver = self.daemon.unregister(self.service_info.get_fullname())?;
-                    let _ = receiver.recv();
+                    let _ = receiver.recv_async().await;
                     let _ = self.visibility_sender.lock().unwrap().send(Visibility::Invisible);
                 }
             }
@@ -139,7 +153,7 @@ impl MDnsServer {
 
         // Unregister the mDNS service - we're shutting down
         let receiver = self.daemon.unregister(self.service_info.get_fullname())?;
-        if let Ok(event) = receiver.recv() {
+        if let Ok(event) = receiver.recv_async().await {
             info!("MDnsServer: service unregistered: {:?}", event);
         }
 
@@ -158,7 +172,7 @@ impl MDnsServer {
         info!(
             "Broadcasting with: device_name={device_name}, instance={name}, host_name={host_name}"
         );
-        let endpoint_info = gen_mdns_endpoint_info(device_type as u8, &device_name);
+        let endpoint_info = gen_mdns_endpoint_info(endpoint_id, device_type as u8, &device_name);
 
         let properties = [("n", endpoint_info)];
         let si = ServiceInfo::new(

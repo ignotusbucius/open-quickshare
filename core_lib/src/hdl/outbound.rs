@@ -42,8 +42,8 @@ use crate::sharing_nearby::{
     FileMetadata, IntroductionFrame, file_metadata, paired_key_result_frame,
 };
 use crate::utils::{
-    DeviceType, RemoteDeviceInfo, encode_point, gen_ecdsa_keypair, gen_random, hkdf_extract_expand,
-    p256_public_key, stream_read_exact, to_four_digit_string,
+    DeviceType, RemoteDeviceInfo, encode_point, gen_ecdsa_keypair, gen_endpoint_info, gen_random,
+    hkdf_extract_expand, p256_public_key, stream_read_exact, to_four_digit_string,
 };
 use crate::{DEVICE_NAME, location_nearby_connections, sharing_nearby};
 
@@ -424,13 +424,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                 connection_request: Some(location_nearby_connections::ConnectionRequestFrame {
                     endpoint_id: Some(String::from_utf8_lossy(&self.endpoint_id).to_string()),
                     endpoint_name: Some(device_name.clone().into()),
-                    endpoint_info: Some(
-                        RemoteDeviceInfo {
-                            name: device_name.clone().into(),
-                            device_type: DeviceType::Laptop,
-                        }
-                        .serialize(),
-                    ),
+                    endpoint_info: Some(gen_endpoint_info(
+                        self.endpoint_id,
+                        DeviceType::Laptop as u8,
+                        &device_name,
+                    )),
                     mediums: self.mediums.clone(),
                     // Tell the phone how we can carry the upgraded medium: our
                     // LAN address (so it can offer WIFI_LAN for us to connect

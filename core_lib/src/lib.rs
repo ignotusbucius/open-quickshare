@@ -10,8 +10,6 @@ use channel::ChannelMessage;
 use hdl::BleAdvertiser;
 use hdl::MDnsDiscovery;
 use once_cell::sync::Lazy;
-use rand::RngExt;
-use rand::distr::Alphanumeric;
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -70,6 +68,9 @@ pub struct RQS {
 
     pub port_number: Option<u32>,
 
+    /// What phones recognise this device by, over mDNS and BLE alike.
+    endpoint_id: [u8; 4],
+
     pub message_sender: broadcast::Sender<ChannelMessage>,
 }
 
@@ -117,8 +118,16 @@ impl RQS {
             visibility_receiver,
             ble_sender,
             port_number,
+            endpoint_id: utils::gen_endpoint_id(),
             message_sender,
         }
+    }
+
+    /// Present this endpoint id instead of a random one, so phones recognise
+    /// the device from one start to the next. Get one from
+    /// [`utils::gen_endpoint_id`] and persist it. Call before `run()`.
+    pub fn set_endpoint_id(&mut self, endpoint_id: [u8; 4]) {
+        self.endpoint_id = endpoint_id;
     }
 
     /// Restrict the Wi-Fi-LAN receiver to the given interface names and/or
@@ -131,16 +140,15 @@ impl RQS {
     pub async fn run(
         &mut self,
     ) -> Result<(mpsc::Sender<SendInfo>, broadcast::Receiver<()>), anyhow::Error> {
+        #[cfg(all(feature = "experimental", target_os = "linux"))]
+        hdl::allow_network_changes();
+
         let tracker = TaskTracker::new();
         let ctoken = CancellationToken::new();
         self.tracker = Some(tracker.clone());
         self.ctoken = Some(ctoken.clone());
 
-        let endpoint_id: Vec<u8> = rand::rng()
-            .sample_iter(Alphanumeric)
-            .take(4)
-            .map(u8::from)
-            .collect();
+        let endpoint_id = self.endpoint_id;
         let listeners = Listeners::bind(self.port_number.unwrap_or(0) as u16).await?;
         let binded_port = listeners.port();
 
@@ -153,7 +161,7 @@ impl RQS {
         let send_channel = mpsc::channel(10);
         // Start TcpServer in own "task"
         let mut server = TcpServer::new(
-            endpoint_id[..4].try_into()?,
+            endpoint_id,
             listeners,
             self.message_sender.clone(),
             send_channel.1,
@@ -174,7 +182,7 @@ impl RQS {
 
         // Start MDnsServer in own "task"
         let mut mdns = MDnsServer::new(
-            endpoint_id[..4].try_into()?,
+            endpoint_id,
             binded_port,
             self.ble_sender.subscribe(),
             self.visibility_sender.clone(),
@@ -195,7 +203,6 @@ impl RQS {
             // "Hidden from everyone" toggle takes effect immediately and a
             // start-Invisible session can still become visible without a restart.
             {
-                let rx_endpoint_id: [u8; 4] = endpoint_id[..4].try_into()?;
                 let rx_device_name = DEVICE_NAME.read().unwrap().clone();
 
                 // L2CAP CoC listener: phones that support it connect straight
@@ -224,7 +231,7 @@ impl RQS {
                 // Same advertisement bytes are used for the BLE advert and served
                 // over GATT slot 0, so the phone reads a consistent endpoint.
                 let advert = crate::hdl::receiver_service_data(
-                    rx_endpoint_id,
+                    endpoint_id,
                     crate::utils::DeviceType::Laptop as u8,
                     &rx_device_name,
                     l2cap_psm,
@@ -271,7 +278,7 @@ impl RQS {
                 let adv_vis = self.visibility_receiver.clone();
                 tracker.spawn(async move {
                     match crate::hdl::ReceiverAdvertiser::new(
-                        rx_endpoint_id,
+                        endpoint_id,
                         crate::utils::DeviceType::Laptop as u8,
                         &rx_device_name,
                         l2cap_psm,
@@ -303,6 +310,11 @@ impl RQS {
             .as_ref()
             .ok_or_else(|| anyhow!("The service wasn't first started"))?;
 
+        // A discovery still running would be out of reach afterwards, and keep
+        // the service from ever stopping.
+        if let Some(previous) = self.discovery_ctk.take() {
+            previous.cancel();
+        }
         let ctk = CancellationToken::new();
         self.discovery_ctk = Some(ctk.clone());
 
@@ -371,23 +383,40 @@ impl RQS {
     }
 
     pub async fn stop(&mut self) {
+        self.begin_stop().await;
+    }
+
+    /// Tells everything to stop, right away. The returned future resolves once
+    /// it has, and doesn't borrow `self`: a lock around it can be released
+    /// before waiting.
+    pub fn begin_stop(&mut self) -> impl Future<Output = ()> + use<> {
         self.stop_discovery();
 
-        if let Some(ctoken) = &self.ctoken {
+        // Detached sessions don't stop by themselves, and exiting would skip
+        // their cleanup.
+        #[cfg(all(feature = "experimental", target_os = "linux"))]
+        let network = hdl::undo_network_changes();
+        #[cfg(not(all(feature = "experimental", target_os = "linux")))]
+        let network = std::future::ready(());
+
+        if let Some(ctoken) = self.ctoken.take() {
             ctoken.cancel();
         }
 
-        if let Some(tracker) = &self.tracker {
-            // Inorder for TaskTracker::wait to return, close() must be called
-            // and the count of tasks being watched should be 0 (i.e. they've all closed).
-            //
-            // If not, the TaskTracker may forever wait if task count is 0 when wait() was called
-            tracker.close();
-            tracker.wait().await;
+        let tracker = self.tracker.take();
+        let tasks = async move {
+            if let Some(tracker) = tracker {
+                // Inorder for TaskTracker::wait to return, close() must be called
+                // and the count of tasks being watched should be 0 (i.e. they've all closed).
+                //
+                // If not, the TaskTracker may forever wait if task count is 0 when wait() was called
+                tracker.close();
+                tracker.wait().await;
+            }
+        };
+        async move {
+            tokio::join!(tasks, network);
         }
-
-        self.ctoken = None;
-        self.tracker = None;
     }
 
     // Setting None here will resume the default settings

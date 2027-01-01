@@ -1,6 +1,6 @@
 import { Visibility } from '@martichou/core_lib/bindings/Visibility';
 import { TauriVM } from './helper/ParamsHelper';
-import { autostartKey, deviceNameKey, trustedKey, DisplayedItem, downloadPathKey, numberToVisibility, realcloseKey, startminimizedKey, filemanagerMenuKey, stateToDisplay, visibilityKey, visibilityToNumber } from './types';
+import { autostartKey, deviceIdKey, deviceNameKey, trustedKey, DisplayedItem, downloadPathKey, numberToVisibility, realcloseKey, startminimizedKey, filemanagerMenuKey, stateToDisplay, visibilityKey, visibilityToNumber } from './types';
 import { SendInfo } from '@martichou/core_lib/bindings/SendInfo';
 import { ChannelMessage } from '@martichou/core_lib/bindings/ChannelMessage';
 import { ChannelAction } from '@martichou/core_lib';
@@ -286,6 +286,19 @@ async function getDeviceName(vm: TauriVM) {
 	vm.hostname = await vm.invoke('get_device_name') as string;
 }
 
+// The Rust side picks a new random id at startup when none is stored.
+async function resetDeviceId(vm: TauriVM) {
+	const id = await vm.store.get(deviceIdKey);
+	await vm.store.delete(deviceIdKey);
+	try {
+		await vm.store.save();
+	} catch (e) {
+		// Or the next change to any setting would complete the reset unnoticed.
+		if (id !== undefined) await vm.store.set(deviceIdKey, id);
+		throw e;
+	}
+}
+
 const languageKey = 'language';
 
 // Kept in the settings store rather than localStorage: the Rust side reads it
@@ -384,6 +397,7 @@ export const utils = {
 	getFileManagerMenu,
 	setDeviceName,
 	getDeviceName,
+	resetDeviceId,
 	getTrusted,
 	addTrusted,
 	removeTrusted,

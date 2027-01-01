@@ -13,7 +13,9 @@ extern crate log;
 use std::time::Duration;
 
 use rqs_lib::channel::{ChannelMessage, Message};
-use rqs_lib::hdl::{OutboundPayload, OutboundRequest, TransferState, dial, scan_once};
+use rqs_lib::hdl::{
+    OutboundPayload, OutboundRequest, TransferState, dial, scan_once, undo_network_changes,
+};
 use tokio::sync::broadcast;
 use tracing_subscriber::EnvFilter;
 
@@ -137,11 +139,13 @@ async fn main() -> Result<(), anyhow::Error> {
                     break;
                 }
                 error!("send failed in state {:?}: {e}", or.state.state);
+                undo_network_changes().await;
                 std::process::exit(1);
             }
         }
     }
 
     info!("done: final state {:?}", or.state.state);
+    undo_network_changes().await;
     Ok(())
 }

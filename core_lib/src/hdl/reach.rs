@@ -5,6 +5,7 @@
 //! that setting nothing here asks BlueZ for anything, except whether the adapter
 //! is on, once, to follow it from then on.
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::pin::pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -13,9 +14,13 @@ use std::time::Duration;
 use bluer::adv::{Advertisement, AdvertisementHandle};
 use bluer::{Adapter, AdapterEvent, AdapterProperty, Address, AddressType};
 use futures::{Stream, StreamExt};
+use tokio::net::UnixStream;
 use tokio::sync::watch;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
+use zbus::address::Address as BusAddress;
+use zbus::address::transport::{Transport, UnixSocket};
+use zbus::connection::Builder;
 use zbus::zvariant::{OwnedValue, Type};
 
 use crate::hdl::{BleStatus, is_phone_address, receiving_from};
@@ -37,6 +42,28 @@ const LIST_LIMIT: Duration = Duration::from_secs(5);
 /// Hard cap on what we ask over the bus ourselves.
 const BUS_LIMIT: Duration = Duration::from_secs(2);
 
+/// Connect to a bus. zbus would open the socket in a thread, which can't be
+/// stopped while the bus accepts nobody and its queue is full.
+async fn open_bus(address: BusAddress) -> zbus::Result<zbus::Connection> {
+    let path = match address.transport() {
+        Transport::Unix(unix) => match unix.path() {
+            UnixSocket::File(path) => Some(path.clone().into_os_string()),
+            UnixSocket::Abstract(name) => {
+                let mut path = OsString::from("\0");
+                path.push(name);
+                Some(path)
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    let bus = match path {
+        Some(path) => Builder::unix_stream(UnixStream::connect(path).await?),
+        None => Builder::address(address)?,
+    };
+    bus.build().await
+}
+
 /// Call a method that takes a string, over a bus connection of our own: bluer
 /// doesn't share its one. Nothing goes on after the limit, or once this is
 /// dropped. With libdbus, opening the connection would hold up every other one,
@@ -49,7 +76,7 @@ async fn ask_bus<T: serde::de::DeserializeOwned + Type>(
     arg: &str,
 ) -> Result<T, anyhow::Error> {
     let asked = async {
-        let bus = zbus::Connection::system().await?;
+        let bus = open_bus(BusAddress::system()?).await?;
         let reply = bus
             .call_method(Some(service), path, Some(interface), method, &(arg,))
             .await?;
@@ -583,6 +610,23 @@ mod tests {
     use super::testing::*;
     use super::*;
     use crate::hdl::OpenReceive;
+
+    #[tokio::test]
+    async fn a_bus_with_a_full_queue_does_not_block() {
+        let name = format!("oqs-full-bus-{}", std::process::id());
+        let path = format!("\0{name}");
+        let socket = tokio::net::UnixSocket::new_stream().unwrap();
+        socket.bind(&path).unwrap();
+        let _bus = socket.listen(0).unwrap();
+        let mut queue = Vec::new();
+        while let Ok(stream) = UnixStream::connect(&path).await {
+            queue.push(stream);
+        }
+        assert!(!queue.is_empty());
+        let address = format!("unix:abstract={name}").parse().unwrap();
+        let opened = tokio::time::timeout(Duration::from_secs(5), open_bus(address)).await;
+        assert!(opened.expect("blocked").is_err());
+    }
 
     #[tokio::test(start_paused = true)]
     async fn power_counts_from_the_first_look_to_the_end_of_the_events() {

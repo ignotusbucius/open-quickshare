@@ -18,7 +18,7 @@ const emit = defineEmits(['openSettings', 'openHistory']);
 </script>
 
 <template>
-	<div class="flex flex-row justify-between items-center px-6 py-4">
+	<div class="flex flex-row justify-between items-center px-6 py-4 shrink-0">
 		<!-- Header: app brand + device name left, options right -->
 		<div>
 			<div class="flex items-center gap-2">

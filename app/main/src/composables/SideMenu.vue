@@ -14,7 +14,7 @@ const emits = defineEmits(['invertVisibility', 'clearSending']);
 </script>
 
 <template>
-	<div class="w-56 md:w-72 shrink-0 p-3" v-if="props.vm.outboundPayload === undefined">
+	<div class="w-56 md:w-72 shrink-0 p-3 overflow-y-auto" v-if="props.vm.outboundPayload === undefined">
 		<p class="mt-4 mb-2 pt-3 px-3">
 			{{ t('visibility_state') }}
 		</p>
@@ -46,8 +46,8 @@ const emits = defineEmits(['invertVisibility', 'clearSending']);
 			</span>
 		</p>
 	</div>
-	<div class="w-56 md:w-72 shrink-0 p-6 flex flex-col justify-between" v-else>
-		<div>
+	<div class="w-56 md:w-72 shrink-0 p-6 flex flex-col justify-between min-h-0 gap-3" v-else>
+		<div class="flex-1 min-h-0 overflow-y-auto">
 			<p class="mt-4 mb-2">
 				{{ t('sharing_files', { count: props.vm.outboundPayload.Files.length }) }}
 			</p>
@@ -70,7 +70,7 @@ const emits = defineEmits(['invertVisibility', 'clearSending']);
 
 		<p
 			@click="emits('clearSending')"
-			class="btn px-3 rounded-xl active:scale-95 transition duration-150 ease-in-out w-fit">
+			class="btn px-3 rounded-xl active:scale-95 transition duration-150 ease-in-out w-fit shrink-0">
 			{{ t('cancel') }}
 		</p>
 	</div>

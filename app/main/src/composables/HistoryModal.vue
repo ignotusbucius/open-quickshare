@@ -61,7 +61,7 @@ function failure(e: HistoryEntry): string {
 
 				<div
 					v-for="e in history" :key="e.key"
-					class="rounded-xl p-3 mb-2 bg-green-100 dark:bg-neutral-700 text-sm flex flex-col min-w-0">
+					class="rounded-xl p-3 mb-2 bg-green-100 dark:bg-neutral-700 text-sm flex flex-col shrink-0 min-w-0">
 					<div class="flex flex-row justify-between items-baseline gap-3">
 						<span class="font-medium overflow-hidden whitespace-nowrap text-ellipsis">{{ title(e) }}</span>
 						<span class="text-xs opacity-60 shrink-0">{{ when(e.time) }}</span>
@@ -71,9 +71,11 @@ function failure(e: HistoryEntry): string {
 						{{ failure(e) }}
 					</p>
 
-					<p v-for="f in e.files ?? []" :key="f" class="overflow-hidden whitespace-nowrap text-ellipsis">
-						{{ f.split('/').pop() }}
-					</p>
+					<div v-if="e.files?.length" class="max-h-32 overflow-y-auto">
+						<p v-for="f in e.files" :key="f" class="overflow-hidden whitespace-nowrap text-ellipsis">
+							{{ f.split('/').pop() }}
+						</p>
+					</div>
 					<p v-if="e.files && e.total_bytes" class="text-xs opacity-60">
 						{{ utils.fmtBytes(e.total_bytes) }}
 					</p>

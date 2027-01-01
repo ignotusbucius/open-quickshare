@@ -8,14 +8,14 @@
 
 		<Heading :vm="vm" :open-url="openUrl" @open-settings="settingsOpen = true" @open-history="historyOpen = true" />
 
-		<div class="flex-1 flex flex-row">
+		<div class="flex-1 flex flex-row min-h-0 overflow-hidden">
 			<SideMenu :vm="vm" @invert-visibility="invertVisibility(vm)" @clear-sending="clearSending(vm)" />
 
-			<div class="flex-1 flex flex-col bg-white dark:bg-neutral-800 w-full max-w-full min-w-0 min-h-full rounded-tl-[3rem] p-6 md:p-12 h-1 overflow-y-scroll">
+			<div class="flex-1 flex flex-col bg-white dark:bg-neutral-800 w-full max-w-full min-w-0 min-h-0 rounded-tl-[3rem] p-6 md:p-12 overflow-y-auto">
 				<ContentStatus :vm="vm" @outbound-payload="(el: OutboundPayload) => outboundPayload = el" @discovery-running="discoveryRunning = true;" />
 
 				<div
-					v-for="item in displayedItems" :key="item.id" class="w-full rounded-3xl flex flex-row gap-6 p-4 mb-4 bg-green-100 dark:bg-neutral-700"
+					v-for="item in displayedItems" :key="item.id" class="w-full shrink-0 rounded-3xl flex flex-row gap-6 p-4 mb-4 bg-green-100 dark:bg-neutral-700"
 					:class="{'cursor-pointer': item.endpoint}" @click="item.endpoint && sendInfo(vm, item.id)">
 					<!-- Loader and image of the device type & pin_code -->
 					<ItemSide :item="item" />
@@ -31,7 +31,7 @@
 						</p>
 
 						<div v-if="item.state === 'WaitingForUserConsent'" class="flex-1 flex flex-col justify-between">
-							<p class="mt-4">
+							<p class="mt-4 max-h-40 overflow-y-auto">
 								{{ t('wants_to_share', { what: item.files?.join(', ') ?? item.text_description ?? t('some_files') }) }}
 							</p>
 							<label class="flex items-center gap-2 mt-2 text-xs opacity-70 cursor-pointer select-none" @click.stop>
@@ -59,9 +59,11 @@
 							<p class="mt-2" v-else>
 								{{ t('receiving') }}
 							</p>
-							<p v-for="f in item.files ?? []" :key="f" class="overflow-hidden whitespace-nowrap text-ellipsis">
-								{{ f }}
-							</p>
+							<div v-if="item.files?.length" class="max-h-40 overflow-y-auto">
+								<p v-for="f in item.files" :key="f" class="overflow-hidden whitespace-nowrap text-ellipsis">
+									{{ f }}
+								</p>
+							</div>
 							<p v-if="item.total_bytes" class="text-xs opacity-60 mt-1">
 								{{ t('progress_of', { done: fmtBytes(item.ack_bytes ?? 0), total: fmtBytes(item.total_bytes) }) }}<span
 									v-if="rates[item.id] && rates[item.id].speed > 1024"> · {{ t('progress_speed', {
@@ -83,9 +85,11 @@
 							</p>
 
 							<!-- If files -->
-							<p v-for="f in item.files ?? []" :key="f" class="overflow-hidden whitespace-nowrap text-ellipsis">
-								{{ f }}
-							</p>
+							<div v-if="item.files?.length" class="max-h-40 overflow-y-auto">
+								<p v-for="f in item.files" :key="f" class="overflow-hidden whitespace-nowrap text-ellipsis">
+									{{ f }}
+								</p>
+							</div>
 							<p v-if="item.files && !item.outbound && item.destination" class="mt-2 overflow-hidden whitespace-nowrap text-ellipsis">
 								{{ t('saved_to', { path: item.destination }) }}
 							</p>

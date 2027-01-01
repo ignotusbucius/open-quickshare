@@ -49,7 +49,6 @@
   "copy_error": "Erro desconhecido ao copiar o texto",
   "opening": "Abrindo…",
   "open_error": "Não foi possível abrir",
-  "nothing_to_retry": "Nada para tentar de novo: cole ou solte os arquivos outra vez",
 
   "ready_receive": "Pronto para receber",
   "ready_receive_send": "Pronto para receber / enviar",
@@ -98,6 +97,8 @@
   "fm_added": "Adicionado aos menus dos gerenciadores de arquivos",
   "fm_removed": "Removido dos menus dos gerenciadores de arquivos",
   "fm_error": "Não foi possível atualizar os menus dos gerenciadores de arquivos",
+  "force_wifi_direct": "Sempre usar Wi-Fi Direct",
+  "force_wifi_direct_hint": "Envia e recebe arquivos grandes por uma conexão direta, mesmo em uma rede compartilhada. Este computador sai da rede Wi-Fi durante a transferência. Dispositivos sem Bluetooth e computadores com Bluetooth anterior ao 5.0 podem não encontrá-lo mais. Para dispositivos sem Bluetooth, o envio é feito pela rede",
   "keep_history": "Manter histórico de transferências",
   "keep_history_hint": "Guarda neste computador as transferências concluídas, inclusive o texto recebido",
   "download_folder": "Alterar a pasta de downloads",

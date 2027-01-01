@@ -49,7 +49,6 @@
   "copy_error": "Unbekannter Fehler beim Kopieren",
   "opening": "Wird geöffnet…",
   "open_error": "Konnte nicht geöffnet werden",
-  "nothing_to_retry": "Nichts zum Wiederholen – Dateien erneut einfügen oder ablegen",
 
   "ready_receive": "Bereit zum Empfangen",
   "ready_receive_send": "Bereit zum Empfangen / Senden",
@@ -98,6 +97,8 @@
   "fm_added": "Zu den Menüs der Dateimanager hinzugefügt",
   "fm_removed": "Aus den Menüs der Dateimanager entfernt",
   "fm_error": "Die Menüs der Dateimanager konnten nicht geändert werden",
+  "force_wifi_direct": "Immer Wi-Fi Direct verwenden",
+  "force_wifi_direct_hint": "Sendet und empfängt große Dateien über eine direkte Verbindung, auch im selben Netzwerk. Dieser Computer verlässt während der Übertragung sein WLAN. Geräte ohne Bluetooth und Computer mit Bluetooth älter als 5.0 finden ihn eventuell nicht mehr. An Geräte ohne Bluetooth wird über das Netzwerk gesendet",
   "keep_history": "Übertragungsverlauf führen",
   "keep_history_hint": "Merkt sich abgeschlossene Übertragungen, auch empfangenen Text, auf diesem Computer",
   "download_folder": "Download-Ordner ändern",

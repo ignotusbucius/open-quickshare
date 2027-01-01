@@ -55,7 +55,6 @@
   "copy_error": "Nežinoma klaida kopijuojant tekstą",
   "opening": "Atveriama…",
   "open_error": "Nepavyko atverti",
-  "nothing_to_retry": "Nėra ko kartoti – įdėkite arba numeskite failus iš naujo",
 
   "ready_receive": "Pasirengta gauti",
   "ready_receive_send": "Pasirengta gauti / siųsti",
@@ -106,6 +105,8 @@
   "fm_added": "Pridėta į failų tvarkytuvių meniu",
   "fm_removed": "Pašalinta iš failų tvarkytuvių meniu",
   "fm_error": "Nepavyko atnaujinti failų tvarkytuvių meniu",
+  "force_wifi_direct": "Visada naudoti „Wi-Fi Direct“",
+  "force_wifi_direct_hint": "Dideli failai siunčiami ir gaunami tiesioginiu ryšiu, net ir esant bendram tinklui. Perdavimo metu šis kompiuteris atsijungia nuo savo „Wi-Fi“. Įrenginiai be „Bluetooth“ ir kompiuteriai, kurių „Bluetooth“ senesnė nei 5.0, gali jo neberasti. Į įrenginius be „Bluetooth“ siunčiama per tinklą",
   "keep_history": "Saugoti perdavimų istoriją",
   "keep_history_hint": "Šiame kompiuteryje įsimenami baigti perdavimai, taip pat ir gautas tekstas",
   "download_folder": "Keisti atsisiuntimų aplanką",

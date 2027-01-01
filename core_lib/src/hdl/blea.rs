@@ -12,7 +12,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::hdl::{BleScanSuppressor, Visibility, scanning_suppressed};
+use crate::hdl::{BleAdapter, BleReach, BleScanSuppressor, Visibility, scanning_suppressed};
 
 /// Rings when a connection has consumed the receiver advertisement and the
 /// link is gone, so [`ReceiverAdvertiser`] should put a fresh one on the air.
@@ -438,8 +438,8 @@ fn header_without_extended_bit(header: &[u8]) -> Vec<u8> {
 }
 
 #[derive(Debug, Clone)]
-pub struct ReceiverAdvertiser {
-    adapter: Arc<bluer::Adapter>,
+pub struct ReceiverAdvertiser<A = bluer::Adapter> {
+    adapter: Arc<A>,
     /// The advertising instances to keep on the air: `(label, service_data)`.
     /// In the default `dual` mode this is Google's own layout -- the full
     /// advertisement as an extended instance for modern phones (parsed straight
@@ -450,6 +450,8 @@ pub struct ReceiverAdvertiser {
     slot0_len: usize,
     /// "dual", "header" or "full"; for logging only.
     mode: &'static str,
+    /// Asks for a fresh advertisement; [`ADV_CYCLE`] outside tests.
+    cycle: &'static Notify,
 }
 
 impl ReceiverAdvertiser {
@@ -497,9 +499,52 @@ impl ReceiverAdvertiser {
             payloads,
             slot0_len: full_advert.len(),
             mode,
+            cycle: &ADV_CYCLE,
         })
     }
 
+    pub async fn run(
+        &self,
+        visibility: watch::Receiver<Visibility>,
+        reach: Arc<BleReach>,
+        ctk: CancellationToken,
+    ) -> Result<(), anyhow::Error> {
+        info!(
+            "{RX_INNER_NAME}: advertising QuickShare receiver (0x{QS_SERVICE_UUID:04X}, mode={}, instances=[{}], {}-byte slot-0 advertisement) on adapter {} ({})",
+            self.mode,
+            self.payloads
+                .iter()
+                .map(|(name, data)| format!("{name}:{}B", data.len()))
+                .collect::<Vec<_>>()
+                .join(", "),
+            self.slot0_len,
+            self.adapter.name(),
+            self.adapter.address().await?
+        );
+        let result = self.keep_advertised(visibility, &reach, ctk).await;
+        reach.not_advertised();
+        result
+    }
+}
+
+/// Wait for `asked`, unless we have to take the advertisement off the air first.
+async fn while_shown<T>(
+    visibility: &watch::Receiver<Visibility>,
+    ctk: &CancellationToken,
+    asked: impl Future<Output = T>,
+) -> Option<T> {
+    // A copy: the change is still news to whoever waits for it on this one.
+    let mut visibility = visibility.clone();
+    tokio::select! {
+        biased;
+        _ = ctk.cancelled() => None,
+        _ = visibility.wait_for(|v| *v == Visibility::Invisible) => None,
+        answer = asked => Some(answer),
+    }
+}
+
+#[allow(private_bounds)]
+impl<A: BleAdapter> ReceiverAdvertiser<A> {
     /// Backstop re-registration while idle. The event hooks (weave session
     /// end, slot-0 fetch end) cover the real consumption cases, and every
     /// refresh costs a sub-second off-air gap plus an on-lost flicker on
@@ -520,24 +565,13 @@ impl ReceiverAdvertiser {
     /// session once raced the whole process into a silent lockup.
     const CYCLE_GRACE: Duration = Duration::from_millis(1500);
 
-    pub async fn run(
+    async fn keep_advertised(
         &self,
         mut visibility: watch::Receiver<Visibility>,
+        reach: &Arc<BleReach>,
         ctk: CancellationToken,
     ) -> Result<(), anyhow::Error> {
-        info!(
-            "{RX_INNER_NAME}: advertising QuickShare receiver (0x{QS_SERVICE_UUID:04X}, mode={}, instances=[{}], {}-byte slot-0 advertisement) on adapter {} ({})",
-            self.mode,
-            self.payloads
-                .iter()
-                .map(|(name, data)| format!("{name}:{}B", data.len()))
-                .collect::<Vec<_>>()
-                .join(", "),
-            self.slot0_len,
-            self.adapter.name(),
-            self.adapter.address().await?
-        );
-
+        let mut forced = reach.forced();
         loop {
             // Honour the visibility toggle. While "Hidden from everyone"
             // (Invisible), keep no advertisement on the air -- the same way
@@ -547,6 +581,7 @@ impl ReceiverAdvertiser {
             // advertised until visibility flips.
             while *visibility.borrow_and_update() == Visibility::Invisible {
                 info!("{RX_INNER_NAME}: visibility is Invisible; advertisement off");
+                reach.not_advertised();
                 tokio::select! {
                     _ = ctk.cancelled() => {
                         info!("{RX_INNER_NAME}: tracker cancelled, returning");
@@ -564,10 +599,27 @@ impl ReceiverAdvertiser {
             // Register, retrying failures (some controllers refuse a new
             // connectable set while a previous LE connection is still winding
             // down).
-            let handles = loop {
+            let (handles, both) = loop {
+                let generation = reach.registering();
                 match self.register_all().await {
-                    Ok(handles) => break handles,
+                    Ok(handles) => {
+                        // Another Open QuickShare can't decode the header alone,
+                        // and older phones never see the full one.
+                        let both = self.payloads.len() == 2 && handles.len() == 2;
+                        let adapter = both.then(|| self.adapter.adapter_name().to_owned());
+                        // Asked afterwards: these can already be with another
+                        // bluetoothd than the one that serves GATT.
+                        let daemon = match generation {
+                            Some(_) => while_shown(&visibility, &ctk, self.adapter.daemon())
+                                .await
+                                .flatten(),
+                            None => None,
+                        };
+                        reach.registered(generation, adapter, daemon);
+                        break (handles, both);
+                    }
                     Err(e) => {
+                        reach.not_advertised();
                         warn!("{RX_INNER_NAME}: advertise failed ({e}); retrying");
                         tokio::select! {
                             _ = ctk.cancelled() => {
@@ -580,16 +632,38 @@ impl ReceiverAdvertiser {
                 }
             };
 
+            let warn_of_lan = |forced: bool| {
+                if forced && !both {
+                    warn!(
+                        "{RX_INNER_NAME}: only one kind of advertisement is on the air; some senders need mDNS to find us and may use the LAN"
+                    );
+                }
+            };
+            warn_of_lan(*forced.borrow());
+
             // Hold the registration until there's a reason to replace it.
             let held_since = tokio::time::Instant::now();
             loop {
                 tokio::select! {
+                    biased;
                     _ = ctk.cancelled() => {
                         info!("{RX_INNER_NAME}: tracker cancelled, returning");
                         return Ok(());
                     }
-                    _ = ADV_CYCLE.notified() => {
+                    // Before what it can set off below: taken in after that, it
+                    // would cost another registration.
+                    Ok(()) = forced.changed() => {
+                        reach.forced_changed();
+                        warn_of_lan(*forced.borrow());
+                        let look = reach.find_connections(&self.adapter, &ctk);
+                        while_shown(&visibility, &ctk, look).await;
+                    }
+                    _ = self.cycle.notified() => {
                         debug!("{RX_INNER_NAME}: advertisement consumed by a connection; cycling");
+                        break;
+                    }
+                    _ = reach.advertisement_outdated() => {
+                        debug!("{RX_INNER_NAME}: the advertisement may be off the air; cycling");
                         break;
                     }
                     changed = visibility.changed() => {
@@ -605,13 +679,29 @@ impl ReceiverAdvertiser {
                         // Watchdog: instances vanishing under us (a bluetoothd
                         // restart, a Release we never saw) would otherwise go
                         // unnoticed -- the handles we hold don't know.
-                        let live = self.adapter.active_advertising_instances().await.unwrap_or(0);
-                        if (live as usize) < handles.len() {
+                        let live = self.adapter.registered().await;
+                        if live < handles.len() {
                             warn!(
                                 "{RX_INNER_NAME}: only {live} advertising instance(s) on the adapter, expected {}; re-registering",
                                 handles.len()
                             );
                             break;
+                        }
+                        let is_forced = *forced.borrow();
+                        if is_forced {
+                            let asked = self.adapter.daemon();
+                            let Some(daemon) = while_shown(&visibility, &ctk, asked).await else {
+                                continue;
+                            };
+                            if reach.is_other_daemon(daemon) {
+                                warn!("{RX_INNER_NAME}: bluetoothd was restarted; re-registering");
+                                reach.not_advertised();
+                                break;
+                            }
+                            let look = reach.find_connections(&self.adapter, &ctk);
+                            if while_shown(&visibility, &ctk, look).await.is_none() {
+                                continue;
+                            }
                         }
                         // Leave the registration alone while a session or an
                         // outgoing share has the radio -- swapping it out from
@@ -645,7 +735,7 @@ impl ReceiverAdvertiser {
 
     /// Registers every payload as its own advertising instance. Partial
     /// success is fine (logged); only zero instances is an error.
-    async fn register_all(&self) -> Result<Vec<bluer::adv::AdvertisementHandle>, anyhow::Error> {
+    async fn register_all(&self) -> Result<Vec<A::Handle>, anyhow::Error> {
         let mut handles = Vec::with_capacity(self.payloads.len());
         // Whether the extended `full` instance is missing from the air. An
         // adapter without LE extended advertising (Bluetooth 4.x) refuses it,
@@ -682,10 +772,7 @@ impl ReceiverAdvertiser {
         Ok(handles)
     }
 
-    async fn register(
-        &self,
-        data: &[u8],
-    ) -> Result<bluer::adv::AdvertisementHandle, anyhow::Error> {
+    async fn register(&self, data: &[u8]) -> Result<A::Handle, anyhow::Error> {
         let uuid = Uuid::from_u16(QS_SERVICE_UUID);
         let build = |fast: bool| Advertisement {
             // Connectable, matching how the phone advertises as a receiver.
@@ -716,12 +803,9 @@ impl ReceiverAdvertiser {
     /// `Adapter::advertise` with a hard deadline: dropping the timed-out
     /// future abandons the D-Bus call, so a wedged bluetoothd round-trip
     /// costs one retry instead of parking the advertiser forever.
-    async fn advertise_bounded(
-        &self,
-        adv: Advertisement,
-    ) -> Result<bluer::adv::AdvertisementHandle, anyhow::Error> {
-        match tokio::time::timeout(Self::REGISTER_TIMEOUT, self.adapter.advertise(adv)).await {
-            Ok(result) => Ok(result?),
+    async fn advertise_bounded(&self, adv: Advertisement) -> Result<A::Handle, anyhow::Error> {
+        match tokio::time::timeout(Self::REGISTER_TIMEOUT, self.adapter.register(adv)).await {
+            Ok(result) => result,
             Err(_) => Err(anyhow::anyhow!(
                 "RegisterAdvertisement didn't answer within {:?}",
                 Self::REGISTER_TIMEOUT
@@ -733,6 +817,7 @@ impl ReceiverAdvertiser {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hdl::reach::testing::*;
 
     // Golden vectors produced by compiling the canonical smhasher
     // MurmurHash3_x64_128 together with Nearby's exact GetHashes/BloomFilter
@@ -825,5 +910,334 @@ mod tests {
         let sd = receiver_service_data(eid, 2, "Linux PC", Some(128));
         assert_eq!(endpoint_id_from_service_data(&sd), Some(eid));
         assert_eq!(endpoint_id_from_service_data(&sd[..10]), None);
+    }
+
+    /// An advertiser on a stand-in adapter that keeps both advertisements up,
+    /// with the other Bluetooth services running as well.
+    struct Setup {
+        adapter: Arc<FakeAdapter>,
+        reach: Arc<BleReach>,
+        forced: watch::Sender<bool>,
+        cycle: &'static Notify,
+        ctk: CancellationToken,
+        visibility: watch::Sender<Visibility>,
+        _services: [crate::hdl::Offered; 2],
+    }
+
+    async fn setup(forced: bool, prepare: impl FnOnce(&FakeAdapter)) -> Setup {
+        let adapter = Arc::new(FakeAdapter::default());
+        prepare(&adapter);
+        let forced = watch::Sender::new(forced);
+        let reach = BleReach::new(forced.subscribe());
+        reach.gatt_served_by(Some(":1.0".to_owned()));
+        let services = [
+            reach.offer(|s| &mut s.l2cap, "hci0"),
+            reach.offer(|s| &mut s.gatt, "hci0"),
+        ];
+        reach.set_powered(true);
+        let cycle: &'static Notify = Box::leak(Box::default());
+        let advertiser = ReceiverAdvertiser {
+            adapter: adapter.clone(),
+            payloads: vec![("full", vec![1; 60]), ("header", vec![2; 15])],
+            slot0_len: 60,
+            mode: "dual",
+            cycle,
+        };
+        let visibility = watch::Sender::new(Visibility::Visible);
+        let ctk = CancellationToken::new();
+        let (seen, reached, stop) = (visibility.subscribe(), reach.clone(), ctk.clone());
+        tokio::spawn(async move { advertiser.keep_advertised(seen, &reached, stop).await });
+        seconds(1).await;
+        Setup {
+            adapter,
+            reach,
+            forced,
+            cycle,
+            ctk,
+            visibility,
+            _services: services,
+        }
+    }
+
+    impl Setup {
+        /// Whether all senders with Bluetooth can find us.
+        fn found(&self) -> bool {
+            self.reach.status().borrow().is_complete()
+        }
+
+        /// A phone connects, and does what tells us so.
+        fn connect(&self) {
+            self.adapter.set(|s| s.connected = vec![PHONE]);
+            self.reach.connected(&self.adapter, PHONE.peer, &self.ctk);
+        }
+
+        fn disconnect(&self) {
+            self.adapter.set(|s| s.connected.clear());
+        }
+    }
+
+    async fn seconds(n: u64) {
+        tokio::time::sleep(Duration::from_secs(n)).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_that_lasts_hides_us_until_it_is_gone() {
+        let s = setup(true, |_| {}).await;
+        assert!(s.found());
+        assert_eq!(s.adapter.registrations(), 2);
+
+        // A short one doesn't count, nor does the advertisement being renewed.
+        s.connect();
+        seconds(20).await;
+        s.cycle.notify_one();
+        seconds(1).await; // in the gap between the two registrations
+        assert!(s.found());
+        seconds(8).await;
+        assert!(s.found());
+        assert_eq!(s.adapter.registrations(), 4);
+        // That was while the link was open, so it takes another one.
+        s.disconnect();
+        for _ in 0..10 {
+            seconds(1).await;
+            assert!(s.found());
+        }
+        assert_eq!(s.adapter.registrations(), 6);
+
+        s.connect();
+        seconds(29).await;
+        assert!(s.found());
+        seconds(2).await;
+        assert!(!s.found());
+        // Registering while the link is open may never get on the air.
+        s.cycle.notify_one();
+        seconds(5).await;
+        assert_eq!(s.adapter.registrations(), 8);
+        assert!(!s.found());
+        // Nor does the end of the link bring back what it used up.
+        s.disconnect();
+        seconds(1).await;
+        assert!(!s.found());
+        seconds(2).await;
+        assert_eq!(s.adapter.registrations(), 10);
+        assert!(s.found());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_short_connection_costs_one_new_advertisement() {
+        // Found at the regular check, and gone before it counts.
+        let s = setup(true, |_| {}).await;
+        s.adapter.set(|a| a.connected = vec![PHONE]);
+        seconds(30).await;
+        assert_eq!(s.adapter.registrations(), 2);
+        s.disconnect();
+        for _ in 0..10 {
+            seconds(1).await;
+            assert!(s.found());
+        }
+        assert_eq!(s.adapter.registrations(), 4);
+
+        // Not a second one if the end of a session has asked for it already.
+        let s = setup(true, |_| {}).await;
+        s.connect();
+        seconds(5).await;
+        s.disconnect();
+        seconds(2).await;
+        s.cycle.notify_one();
+        seconds(15).await;
+        assert_eq!(s.adapter.registrations(), 4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn half_a_registration_does_not_bring_us_back() {
+        let s = setup(true, |_| {}).await;
+        s.connect();
+        seconds(31).await;
+        s.adapter.set(|a| a.refused = vec![60]);
+        s.disconnect();
+        seconds(5).await;
+        assert_eq!(s.adapter.registrations(), 3);
+        assert!(!s.found());
+        s.adapter.set(|a| a.refused.clear());
+        s.cycle.notify_one();
+        seconds(5).await;
+        assert!(s.found());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_kind_of_advertisement_is_not_enough() {
+        for refused in [60, 15] {
+            let s = setup(true, |a| a.set(|a| a.refused = vec![refused])).await;
+            assert!(!s.found());
+            // And asks for no further registration by itself.
+            seconds(60).await;
+            assert_eq!(s.adapter.registrations(), 1);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_adapter_that_was_off_needs_a_new_advertisement() {
+        let s = setup(true, |_| {}).await;
+        s.reach.set_powered(false);
+        assert!(!s.found());
+        seconds(60).await;
+        assert_eq!(s.adapter.registrations(), 2);
+        s.reach.set_powered(true);
+        assert!(!s.found());
+        seconds(3).await;
+        assert_eq!(s.adapter.registrations(), 4);
+        assert!(s.found());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_phone_that_connects_and_stalls_is_found() {
+        // At the regular check, then 30 s later it counts.
+        let s = setup(true, |_| {}).await;
+        s.adapter.set(|a| a.connected = vec![PHONE]);
+        seconds(45).await;
+        assert!(s.found());
+        seconds(8).await;
+        assert!(!s.found());
+
+        // The peer of a send of our own passes for one; others don't. BlueZ may
+        // know better.
+        for (peer, own_send, found) in [
+            (PHONE, true, true),
+            (MOUSE, false, true),
+            (KEYBOARD, false, true),
+            (PAIRED_PHONE, false, false),
+            (PAIRED_PHONE, true, false),
+            (PHONE_WE_CALLED, false, true),
+        ] {
+            let s = setup(true, |_| {}).await;
+            let _own_send = own_send.then(|| s.reach.own_send());
+            s.adapter.set(|a| a.connected = vec![peer]);
+            seconds(120).await;
+            assert_eq!(s.found(), found, "{peer:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_restart_of_bluetoothd_takes_gatt_away_for_good() {
+        // Found at the regular check, as the advertisements are gone as well.
+        let s = setup(true, |_| {}).await;
+        s.adapter.set(|a| (a.vanished, a.restarts) = (true, 1));
+        seconds(20).await;
+        s.adapter.set(|a| a.vanished = false);
+        seconds(5).await;
+        assert_eq!(s.adapter.registrations(), 4);
+        assert!(!s.found());
+
+        // Other programs may have as many up by then.
+        let s = setup(true, |_| {}).await;
+        s.adapter.set(|a| a.restarts = 1);
+        seconds(20).await;
+        assert!(!s.found());
+        // Once is enough.
+        seconds(100).await;
+        assert_eq!(s.adapter.registrations(), 4);
+        assert!(!s.found());
+
+        // Whatever else had them renewed before that.
+        let renewed: [fn(&Setup); 2] = [|s| s.cycle.notify_one(), |_| {}];
+        for renew in renewed {
+            let s = setup(false, |_| {}).await;
+            s.adapter.set(|a| a.restarts = 1);
+            renew(&s);
+            seconds(5).await;
+            s.forced.send_replace(true);
+            seconds(30).await;
+            assert!(!s.found());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_registration_only_matters_until_the_next() {
+        for restarts in [0, 1] {
+            let s = setup(false, |a| a.set(|a| a.refused = vec![60, 15])).await;
+            seconds(60).await;
+            s.adapter
+                .set(|a| (a.refused, a.restarts) = (vec![], restarts));
+            s.forced.send_replace(true);
+            seconds(10).await;
+            assert_eq!(s.found(), restarts == 0);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_question_without_an_answer_does_not_keep_us_on_the_air() {
+        for quit in [false, true] {
+            // Right after registering, at the regular check, or when direct
+            // links get forced.
+            for (question, asked_after) in [("daemon", 0), ("daemon", 21), ("connections", 21)] {
+                let s = setup(true, |a| {
+                    a.set(|a| a.stalled = if asked_after == 0 { question } else { "" })
+                })
+                .await;
+                s.adapter.set(|a| a.stalled = question);
+                seconds(asked_after).await;
+                assert_eq!(s.adapter.registered().await, 2);
+                if quit {
+                    s.ctk.cancel();
+                } else {
+                    s.visibility.send_replace(Visibility::Invisible);
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                assert_eq!(s.adapter.registered().await, 0, "{question}");
+            }
+            let s = setup(false, |a| a.set(|a| a.stalled = "connections")).await;
+            s.forced.send_replace(true);
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            if quit {
+                s.ctk.cancel();
+            } else {
+                s.visibility.send_replace(Visibility::Invisible);
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            assert_eq!(s.adapter.registered().await, 0);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nothing_extra_happens_unless_direct_links_are_forced() {
+        let s = setup(false, |_| {}).await;
+        s.connect();
+        seconds(60).await;
+        s.reach.set_powered(false);
+        s.reach.set_powered(true);
+        s.disconnect();
+        seconds(60).await;
+        assert_eq!(s.adapter.registrations(), 2);
+        assert_eq!(s.adapter.questions(), 0);
+
+        // What was missed is made up for once they are.
+        s.adapter.set(|a| a.connected = vec![PHONE]);
+        assert!(!s.found());
+        s.forced.send_replace(true);
+        seconds(5).await;
+        assert_eq!(s.adapter.registrations(), 4);
+        assert!(s.found());
+        seconds(60).await;
+        assert!(!s.found());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_advertisement_from_before_direct_links_were_forced_is_renewed() {
+        // A phone may have used it up, and nobody has watched.
+        let s = setup(false, |_| {}).await;
+        for registrations in [4, 6] {
+            s.forced.send_replace(true);
+            assert!(!s.found());
+            seconds(1).await;
+            assert!(!s.found());
+            seconds(1).await;
+            assert!(s.found());
+            seconds(60).await;
+            assert!(s.found());
+            assert_eq!(s.adapter.registrations(), registrations);
+
+            s.forced.send_replace(false);
+            seconds(60).await;
+            assert_eq!(s.adapter.registrations(), registrations);
+        }
     }
 }

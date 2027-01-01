@@ -3,13 +3,11 @@ use std::time::Duration;
 
 use bluer::l2cap::{Security, SecurityLevel, Socket, SocketAddr, Stream};
 use bluer::{Adapter, AddressType};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::broadcast::Sender;
-use tokio_util::sync::CancellationToken;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::channel::ChannelMessage;
-use crate::errors::AppError;
-use crate::hdl::{BleScanSuppressor, InboundRequest, cycle_advert_when_peer_gone};
+use crate::hdl::{
+    BleReceives, BleScanSuppressor, OpenReceive, ble_session_id, cycle_advert_when_peer_gone,
+};
 
 const INNER_NAME: &str = "L2capServer";
 
@@ -119,6 +117,8 @@ const RECV_MTU: u16 = 4096;
 pub struct L2capServer {
     listener: bluer::l2cap::StreamListener,
     adapter: Arc<Adapter>,
+    /// The address of the adapter that the listener is bound to.
+    address: bluer::Address,
 }
 
 impl L2capServer {
@@ -136,8 +136,9 @@ impl L2capServer {
             key_size: 0,
         })?;
         socket.set_recv_mtu(RECV_MTU)?;
+        let address = adapter.address().await?;
         socket.bind(SocketAddr::new(
-            adapter.address().await?,
+            address,
             AddressType::LePublic,
             0, // let the kernel pick a dynamic PSM
         ))?;
@@ -148,19 +149,23 @@ impl L2capServer {
             Self {
                 listener,
                 adapter: Arc::new(adapter),
+                address,
             },
             psm,
         ))
     }
 
-    pub async fn run(
-        self,
-        advert: Vec<u8>,
-        sender: Sender<ChannelMessage>,
-        tcp_port: u16,
-        ctk: CancellationToken,
-    ) {
+    pub async fn run(self, advert: Vec<u8>, receives: BleReceives) {
+        let ctk = receives.ctk.clone();
         info!("{INNER_NAME}: accepting Quick Share connections");
+        let reach = receives.reach.clone();
+        let _offered = reach.offer(|s| &mut s.l2cap, self.adapter.name());
+        // Of this adapter, as a sender dials the listener on it.
+        let (power, adapter, stop) = (reach.clone(), self.adapter.clone(), ctk.clone());
+        receives.tracker.spawn(async move {
+            stop.run_until_cancelled(power.follow_power(&adapter, self.address))
+                .await;
+        });
         loop {
             tokio::select! {
                 _ = ctk.cancelled() => {
@@ -171,17 +176,20 @@ impl L2capServer {
                     Ok((stream, peer)) => {
                         info!("{INNER_NAME}: connection from {}", peer.addr);
                         let advert = advert.clone();
-                        let sender = sender.clone();
+                        let receives = receives.clone();
                         let adapter = self.adapter.clone();
+                        // Before anything else gets to run: a send to this
+                        // peer that starts now must see it.
+                        let open = OpenReceive::from(peer.addr);
+                        reach.connected(&adapter, peer.addr, &ctk);
                         tokio::spawn(async move {
                             // Scanning steals airtime from the link, exactly
                             // as it does from GATT sessions.
                             let _suppressor = BleScanSuppressor::new();
-                            if let Err(e) =
-                                serve_connection(stream, &advert, sender, tcp_port).await
-                            {
+                            if let Err(e) = serve_connection(stream, &advert, &receives).await {
                                 debug!("{INNER_NAME}: connection from {} ended: {e}", peer.addr);
                             }
+                            drop(open);
                             // The LE connection carrying this socket consumed
                             // a connectable advertising instance, same as any
                             // other connection.
@@ -221,8 +229,7 @@ async fn read_exact_lo(
 async fn serve_connection(
     mut stream: Stream,
     advert: &[u8],
-    sender: Sender<ChannelMessage>,
-    tcp_port: u16,
+    receives: &BleReceives,
 ) -> Result<(), anyhow::Error> {
     // Sniff the dialect from the first four bytes (see the type-level docs).
     let mut head = [0u8; 4];
@@ -233,14 +240,14 @@ async fn serve_connection(
     if head[0] == 0x00 && head[1] == 0x00 {
         // u32-BE frame lengths: the GmsCore BLE-socket stream.
         debug!("{INNER_NAME}: client speaks u32-framed packets");
-        serve_ble_socket(stream, leftover, advert, sender, tcp_port).await
+        serve_ble_socket(stream, leftover, advert, receives).await
     } else if head[0] == 0x00 {
         // u16-BE packet lengths around the command protocol.
         debug!("{INNER_NAME}: client speaks length-prefixed command packets");
-        serve_commands(stream, leftover, true, advert, sender, tcp_port).await
+        serve_commands(stream, leftover, true, advert, receives).await
     } else {
         debug!("{INNER_NAME}: client speaks bare command packets");
-        serve_commands(stream, leftover, false, advert, sender, tcp_port).await
+        serve_commands(stream, leftover, false, advert, receives).await
     }
 }
 
@@ -255,8 +262,7 @@ async fn serve_ble_socket(
     mut stream: Stream,
     mut leftover: Vec<u8>,
     advert: &[u8],
-    sender: Sender<ChannelMessage>,
-    tcp_port: u16,
+    receives: &BleReceives,
 ) -> Result<(), anyhow::Error> {
     loop {
         let Some(msg) = read_frame(&mut stream, &mut leftover).await? else {
@@ -270,8 +276,7 @@ async fn serve_ble_socket(
         // Weave-style messages: [00 00 00|service_hash][data].
         if msg.len() >= 3 && (msg[..3] == [0, 0, 0] || msg[..3] == SVC_HASH) {
             let local_eid = crate::hdl::blea::endpoint_id_from_service_data(advert);
-            return serve_weave_messages(stream, leftover, Some(msg), sender, tcp_port, local_eid)
-                .await;
+            return serve_weave_messages(stream, leftover, Some(msg), receives, local_eid).await;
         }
 
         // Otherwise: a u32-framed BleL2capPacket command.
@@ -307,8 +312,7 @@ async fn serve_ble_socket(
                 // service-hash-tagged entries) -- not the bare endpoint
                 // channel.
                 let local_eid = crate::hdl::blea::endpoint_id_from_service_data(advert);
-                return serve_weave_messages(stream, leftover, None, sender, tcp_port, local_eid)
-                    .await;
+                return serve_weave_messages(stream, leftover, None, receives, local_eid).await;
             }
             other => anyhow::bail!("unsupported framed command {other:?}"),
         }
@@ -316,7 +320,10 @@ async fn serve_ble_socket(
 }
 
 /// Sends one `[u32 BE length][packet]` frame.
-pub(crate) async fn send_frame(stream: &mut Stream, packet: &[u8]) -> Result<(), anyhow::Error> {
+pub(crate) async fn send_frame<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    packet: &[u8],
+) -> Result<(), anyhow::Error> {
     let mut framed = Vec::with_capacity(4 + packet.len());
     framed.extend_from_slice(&(packet.len() as u32).to_be_bytes());
     framed.extend_from_slice(packet);
@@ -326,22 +333,29 @@ pub(crate) async fn send_frame(stream: &mut Stream, packet: &[u8]) -> Result<(),
 
 /// Weave-style messages over u32 frames, bridged to the inbound handshake
 /// through an in-memory duplex exactly like the GATT weave socket.
-async fn serve_weave_messages(
-    mut stream: Stream,
-    mut leftover: Vec<u8>,
+async fn serve_weave_messages<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    leftover: Vec<u8>,
     first_msg: Option<Vec<u8>>,
-    sender: Sender<ChannelMessage>,
-    tcp_port: u16,
+    receives: &BleReceives,
     local_eid: Option<[u8; 4]>,
 ) -> Result<(), anyhow::Error> {
     let (inbound_side, local) = tokio::io::duplex(64 * 1024);
-    let (mut local_rd, mut local_wr) = tokio::io::split(local);
-    tokio::spawn(run_inbound(
+    receives.start(
         crate::hdl::MigratableStream::Ble(inbound_side),
-        sender,
-        tcp_port,
+        ble_session_id("ble-l2cap"),
         local_eid,
-    ));
+    );
+    bridge_weave_messages(stream, leftover, first_msg, local).await
+}
+
+async fn bridge_weave_messages<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    mut leftover: Vec<u8>,
+    first_msg: Option<Vec<u8>>,
+    local: tokio::io::DuplexStream,
+) -> Result<(), anyhow::Error> {
+    let (mut local_rd, mut local_wr) = tokio::io::split(local);
 
     // Introduce ourselves right away; the phone waits ~4s for this.
     stream.write_all(&build_intro_frame()).await?;
@@ -421,28 +435,42 @@ async fn serve_weave_messages(
 }
 
 /// Reads one `[u32 BE length][payload]` frame; `Ok(None)` on clean EOF.
-pub(crate) async fn read_frame(
-    stream: &mut Stream,
+///
+/// Cancel-safe: the bridges drop this whenever we have something to send, and a
+/// frame that is only partly there stays in `leftover` until the next call.
+pub(crate) async fn read_frame<S: AsyncRead + Unpin>(
+    stream: &mut S,
     leftover: &mut Vec<u8>,
 ) -> Result<Option<Vec<u8>>, anyhow::Error> {
-    let mut len_bytes = [0u8; 4];
-    if leftover.is_empty() {
-        // Distinguish clean EOF from a mid-frame error.
-        match stream.read_exact(&mut len_bytes).await {
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-            Err(e) => return Err(e.into()),
+    loop {
+        let mut want = 4;
+        if let Some(len_bytes) = leftover.first_chunk::<4>() {
+            let len = u32::from_be_bytes(*len_bytes) as usize;
+            if len == 0 || len > 1 << 20 {
+                anyhow::bail!("implausible frame length {len}");
+            }
+            want += len;
+            if leftover.len() >= want {
+                let msg = leftover[4..want].to_vec();
+                leftover.drain(..want);
+                return Ok(Some(msg));
+            }
         }
-    } else {
-        read_exact_lo(stream, leftover, &mut len_bytes).await?;
+        let missing = want - leftover.len();
+        leftover.reserve(missing);
+        if (&mut *stream)
+            .take(missing as u64)
+            .read_buf(leftover)
+            .await?
+            == 0
+        {
+            // Distinguish clean EOF from a mid-frame error.
+            if leftover.is_empty() {
+                return Ok(None);
+            }
+            return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+        }
     }
-    let len = u32::from_be_bytes(len_bytes) as usize;
-    if len == 0 || len > 1 << 20 {
-        anyhow::bail!("implausible frame length {len}");
-    }
-    let mut msg = vec![0u8; len];
-    read_exact_lo(stream, leftover, &mut msg).await?;
-    Ok(Some(msg))
 }
 
 /// The C++ dialect: BleL2capPacket commands, bare or u16-length-prefixed.
@@ -451,8 +479,7 @@ async fn serve_commands(
     mut leftover: Vec<u8>,
     length_prefixed: bool,
     advert: &[u8],
-    sender: Sender<ChannelMessage>,
-    tcp_port: u16,
+    receives: &BleReceives,
 ) -> Result<(), anyhow::Error> {
     loop {
         let packet: Vec<u8> = if length_prefixed {
@@ -532,13 +559,12 @@ async fn serve_commands(
                     );
                 }
                 let local_eid = crate::hdl::blea::endpoint_id_from_service_data(advert);
-                run_inbound(
+                let receive = receives.start(
                     crate::hdl::MigratableStream::L2cap(stream),
-                    sender,
-                    tcp_port,
+                    ble_session_id("ble-l2cap"),
                     local_eid,
-                )
-                .await;
+                );
+                let _ = receive.await;
                 return Ok(());
             }
             other => anyhow::bail!("unsupported command {other}"),
@@ -562,30 +588,62 @@ async fn send_packet(
     Ok(())
 }
 
-/// Runs the transport-generic inbound handshake; the Wi-Fi bandwidth upgrade
-/// works the same as from the GATT weave path.
-async fn run_inbound(
-    socket: crate::hdl::MigratableStream,
-    sender: Sender<ChannelMessage>,
-    tcp_port: u16,
-    local_eid: Option<[u8; 4]>,
-) {
-    let mut ir = InboundRequest::new(socket, "ble-l2cap".to_string(), sender);
-    ir.set_bwu_tcp_port(tcp_port);
-    if let Some(eid) = local_eid {
-        ir.set_local_endpoint_id(eid);
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One message of the phone, as it goes over the link.
+    fn framed(entry: &[u8]) -> Vec<u8> {
+        let mut frame = ((3 + entry.len()) as u32).to_be_bytes().to_vec();
+        frame.extend_from_slice(&SVC_HASH);
+        frame.extend_from_slice(entry);
+        frame
     }
-    loop {
-        if let Err(e) = ir.handle().await {
-            if !matches!(e.downcast_ref(), Some(AppError::NotAnError)) {
-                debug!("{INNER_NAME}: inbound ended: {e}");
+
+    #[tokio::test(start_paused = true)]
+    async fn a_frame_in_pieces_survives_our_own_writes() {
+        // What we receive over, and what we send over.
+        for sending in [false, true] {
+            let (link, mut phone) = tokio::io::duplex(4096);
+            let (local, mut session) = tokio::io::duplex(4096);
+            tokio::spawn(async move {
+                if sending {
+                    crate::hdl::ble_client::bridge(link, local, Vec::new()).await;
+                } else {
+                    let _ = bridge_weave_messages(link, Vec::new(), None, local).await;
+                }
+            });
+            let entry = b"\x00\x00\x00\x05hello";
+            let frame = framed(entry);
+            // Cut inside the length, and inside the message.
+            for cut in [2, 9] {
+                let (first, second) = frame.split_at(cut);
+                phone.write_all(first).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                session.write_all(b"\x00\x00\x00\x02ok").await.unwrap();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                phone.write_all(second).await.unwrap();
+                let mut got = [0u8; 9];
+                tokio::time::timeout(Duration::from_secs(5), session.read_exact(&mut got))
+                    .await
+                    .expect("the frame is lost")
+                    .unwrap();
+                assert_eq!(&got, entry);
             }
-            break;
         }
-        if ir.take_bwu_pending() || ir.bwu_retry_due() {
-            if let Err(e) = ir.do_bwu().await {
-                warn!("{INNER_NAME}: BWU failed, staying on L2CAP: {e}");
-            }
-        }
+    }
+
+    #[tokio::test]
+    async fn tells_the_end_from_a_broken_off_frame() {
+        let mut leftover = b"\x00\x00\x00\x02ok\x00".to_vec();
+        let mut end = &[][..];
+        let frame = read_frame(&mut end, &mut leftover).await.unwrap();
+        assert_eq!(frame.as_deref(), Some(&b"ok"[..]));
+        assert!(read_frame(&mut end, &mut leftover).await.is_err());
+        leftover.clear();
+        assert!(read_frame(&mut end, &mut leftover).await.unwrap().is_none());
+        // Over 1 MiB, before a byte of it is read.
+        let mut leftover = vec![0, 0x10, 0, 1];
+        assert!(read_frame(&mut end, &mut leftover).await.is_err());
     }
 }

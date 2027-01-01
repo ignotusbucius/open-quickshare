@@ -74,6 +74,16 @@ pub(crate) fn scanning_suppressed() -> bool {
     SCAN_SUPPRESSORS.load(Ordering::SeqCst) > 0
 }
 
+/// Whether an LE address is one of a phone.
+///
+/// Phones use resolvable private addresses: type Random with the top two
+/// bits of the most significant octet reading 0b01. Static-random gadgets
+/// (mice, pads) read 0b11 there and public-address devices are excluded by
+/// the type, so neither passes while idle-connected.
+pub(crate) fn is_phone_address(random: bool, address: [u8; 6]) -> bool {
+    random && address[0] & 0xC0 == 0x40
+}
+
 pub struct BleListener {
     adapter: Adapter,
     sender: Sender<()>,
@@ -221,11 +231,6 @@ impl BleListener {
     }
 
     /// Is a phone currently connected to us over LE?
-    ///
-    /// Phones use resolvable private addresses: type Random with the top two
-    /// bits of the most significant octet reading 0b01. Static-random gadgets
-    /// (mice, pads) read 0b11 there and public-address devices are excluded by
-    /// the type, so neither keeps this true while idle-connected.
     async fn phone_connected(&self) -> bool {
         // Bounded as a whole: on a wedged D-Bus round-trip, "no phone" and a
         // normal scan window beat freezing the listener loop forever.
@@ -245,9 +250,8 @@ impl BleListener {
             let Ok(Some(props)) = peripheral.properties().await else {
                 continue;
             };
-            if props.address_type == Some(AddressType::Random)
-                && props.address.into_inner()[0] & 0xC0 == 0x40
-            {
+            let random = props.address_type == Some(AddressType::Random);
+            if is_phone_address(random, props.address.into_inner()) {
                 return true;
             }
         }

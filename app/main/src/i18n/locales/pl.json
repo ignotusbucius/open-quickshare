@@ -55,7 +55,6 @@
   "copy_error": "Nieznany błąd podczas kopiowania tekstu",
   "opening": "Otwieranie…",
   "open_error": "Nie udało się otworzyć",
-  "nothing_to_retry": "Nie ma czego ponawiać – wklej lub upuść pliki ponownie",
 
   "ready_receive": "Gotowe do odbierania",
   "ready_receive_send": "Gotowe do odbierania / wysyłania",
@@ -106,6 +105,8 @@
   "fm_added": "Dodano do menu menedżerów plików",
   "fm_removed": "Usunięto z menu menedżerów plików",
   "fm_error": "Nie udało się zaktualizować menu menedżerów plików",
+  "force_wifi_direct": "Zawsze używaj Wi-Fi Direct",
+  "force_wifi_direct_hint": "Wysyła i odbiera duże pliki przez bezpośrednie połączenie, nawet we wspólnej sieci. Na czas przesyłania ten komputer opuszcza swoją sieć Wi-Fi. Urządzenia bez Bluetootha i komputery z Bluetoothem starszym niż 5.0 mogą go już nie znaleźć. Do urządzeń bez Bluetootha pliki są wysyłane przez sieć",
   "keep_history": "Zachowuj historię przesyłań",
   "keep_history_hint": "Zapamiętuje na tym komputerze zakończone przesyłania, także odebrany tekst",
   "download_folder": "Zmień folder pobierania",

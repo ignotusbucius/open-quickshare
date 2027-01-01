@@ -34,6 +34,10 @@ pub fn init_default(app_handle: &AppHandle) {
     if !store.has("filemanager_menu") {
         store.set("filemanager_menu", true);
     }
+
+    if !store.has("force_wifi_direct") {
+        store.set("force_wifi_direct", false);
+    }
 }
 
 pub fn get_file_manager_menu(app_handle: &AppHandle) -> bool {
@@ -45,6 +49,19 @@ pub fn get_file_manager_menu(app_handle: &AppHandle) -> bool {
 
 pub fn set_file_manager_menu(app_handle: &AppHandle, enabled: bool) {
     _get_store(app_handle).set("filemanager_menu", enabled);
+}
+
+/// Nothing on systems other than Linux, where the library has no direct links.
+pub fn get_force_wifi_direct(app_handle: &AppHandle) -> Option<bool> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let stored = _get_store(app_handle).get("force_wifi_direct");
+    Some(stored.and_then(|json| json.as_bool()).unwrap_or_default())
+}
+
+pub fn set_force_wifi_direct(app_handle: &AppHandle, enabled: bool) {
+    _get_store(app_handle).set("force_wifi_direct", enabled);
 }
 
 pub fn get_realclose(app_handle: &AppHandle) -> bool {

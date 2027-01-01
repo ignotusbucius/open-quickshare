@@ -3,6 +3,7 @@
 //   tx_send <file> [<file> ...]
 //   TARGET_ADDR=AA:BB:CC:DD:EE:FF tx_send <file>     pick a specific phone
 //   PACKET_SEND_MEDIUMS=10,5 tx_send <file>          override advertised mediums
+//   PACKET_FORCE_DIRECT=on tx_send <file>            over 1 MB, a direct link only
 //
 // Scans 0xFEF3 for a receiver (phone on its "Everyone" screen), opens the LE
 // CoC to its PSM, and drives the real `OutboundRequest` handshake over that
@@ -13,9 +14,29 @@ extern crate log;
 use std::time::Duration;
 
 use rqs_lib::channel::{ChannelMessage, Message};
-use rqs_lib::hdl::{OutboundPayload, OutboundRequest, TransferState, dial, scan_once};
+use rqs_lib::errors::AppError;
+use rqs_lib::hdl::{
+    MigratableStream, OutboundPayload, OutboundRequest, TransferState, dial, scan_once,
+};
 use tokio::sync::broadcast;
 use tracing_subscriber::EnvFilter;
+
+/// Runs the transfer to its end and returns the state it ended in. Takes the
+/// request, so that a direct link of its own is on its way down afterwards.
+async fn transfer(
+    mut or: OutboundRequest<MigratableStream>,
+) -> Result<TransferState, anyhow::Error> {
+    or.send_connection_request().await?;
+    or.send_ukey2_client_init().await?;
+    loop {
+        if let Err(e) = or.handle().await {
+            return match e.downcast_ref() {
+                Some(AppError::NotAnError) => Ok(or.state.state.clone()),
+                None => Err(e.context(format!("send failed in state {:?}", or.state.state))),
+            };
+        }
+    }
+}
 
 #[tokio::main]
 async fn main() -> Result<(), anyhow::Error> {
@@ -43,11 +64,12 @@ async fn main() -> Result<(), anyhow::Error> {
     // TARGET_NAME picks a specific phone by its device name (needed when several
     // phones are in receive mode at once).
     let target_name = std::env::var("TARGET_NAME").ok();
-    // WIFI_LAN(5) + BLE_L2CAP(10): advertise Wi-Fi so the phone can offer an upgrade.
-    let mediums: Vec<i32> = std::env::var("PACKET_SEND_MEDIUMS")
-        .ok()
-        .map(|s| s.split(',').filter_map(|x| x.trim().parse().ok()).collect())
-        .unwrap_or_else(|| vec![5, 10]);
+    let bytes: u64 = files
+        .iter()
+        .filter_map(|f| std::fs::metadata(f).ok().map(|m| m.len()))
+        .sum();
+    let force_direct = bytes > 1024 * 1024
+        && std::env::var("PACKET_FORCE_DIRECT").is_ok_and(|v| v.eq_ignore_ascii_case("on"));
 
     let session = bluer::Session::new().await?;
     let adapter = session.default_adapter().await?;
@@ -88,8 +110,18 @@ async fn main() -> Result<(), anyhow::Error> {
         "sending to {} ({:?}) over Bluetooth (psm={:?}, bt_mac={:?})",
         target.addr, target.rdi.name, target.psm, target.bt_mac
     );
+    // WIFI_LAN(5) + BLE_L2CAP(10): advertise Wi-Fi so the phone can offer an upgrade.
+    // Without WIFI_LAN it needs WIFI_DIRECT(8) or WIFI_HOTSPOT(3) for that.
+    let mediums: Vec<i32> = std::env::var("PACKET_SEND_MEDIUMS")
+        .ok()
+        .map(|s| s.split(',').filter_map(|x| x.trim().parse().ok()).collect())
+        .unwrap_or_else(|| match target.psm {
+            _ if !force_direct => vec![5, 10],
+            Some(_) => vec![8, 3, 10],
+            None => vec![8, 3, 2],
+        });
 
-    let stream = dial(&adapter, &target).await?;
+    let stream = dial(&adapter, &target, false).await?;
 
     let (sender, mut watch) = broadcast::channel::<ChannelMessage>(50);
     let id = target.addr.to_string();
@@ -118,30 +150,16 @@ async fn main() -> Result<(), anyhow::Error> {
         target.rdi.clone(),
     );
     or.set_mediums(mediums);
+    or.set_force_direct(force_direct);
 
-    or.send_connection_request().await?;
-    or.send_ukey2_client_init().await?;
-
-    loop {
-        match or.handle().await {
-            Ok(()) => {
-                if matches!(
-                    or.state.state,
-                    TransferState::Finished | TransferState::Cancelled | TransferState::Rejected
-                ) {
-                    break;
-                }
-            }
-            Err(e) => {
-                if e.to_string().contains("NotAnError") {
-                    break;
-                }
-                error!("send failed in state {:?}: {e}", or.state.state);
-                std::process::exit(1);
-            }
+    let ended = transfer(or).await;
+    // Exiting earlier would leave this machine on the phone's network.
+    rqs_lib::wait_for_radio().await;
+    match ended? {
+        TransferState::Finished => {
+            info!("done");
+            Ok(())
         }
+        state => anyhow::bail!("not sent: {state:?}"),
     }
-
-    info!("done: final state {:?}", or.state.state);
-    Ok(())
 }

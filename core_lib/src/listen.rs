@@ -251,6 +251,11 @@ impl Drop for Listeners {
     }
 }
 
+/// For tests that change the bind list, which is process-global, or that need it
+/// to stay as it is.
+#[cfg(test)]
+pub(crate) static BIND_LIST: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -297,6 +302,7 @@ mod tests {
     // The bind list is process-global, so both modes run in one test.
     #[tokio::test]
     async fn scoped_listeners_bind_only_selected_addresses() {
+        let _alone = BIND_LIST.write().await;
         set_bind_spec(&["127.0.0.1"]);
         let mut listeners = Listeners::bind(0).await.unwrap();
         let port = listeners.port();

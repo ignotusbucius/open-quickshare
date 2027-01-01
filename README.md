@@ -132,6 +132,9 @@ Beyond the transport stack, the desktop app covers the everyday details:
   has a *Copy* button.
 - **Trusted devices** — tick *"Always accept from this device"* on an incoming request and
   future transfers from it are accepted automatically (manage the list in Settings).
+- **Always use Wi‑Fi Direct** — a switch in Settings (Linux only, off by default) that sends
+  and receives files over 1 MB over a direct link even when both devices share a network, for
+  example because the router is slow or keeps devices apart. See Limitations for what it costs.
 - **Transfer history** — the clock button lists past transfers with *Open folder*, *Copy*
   and *Open* for what was received; one entry or all of it can be removed, and Settings
   can turn it off.
@@ -189,8 +192,19 @@ Limitations
   (the PC joins the phone's hotspot, or hosts one); NetworkManager restores the previous
   connection when the transfer ends. Payloads of 1 MB or less stay on Bluetooth and leave
   Wi‑Fi alone. Wired machines are unaffected throughout.
+- ***Always use Wi‑Fi Direct*** has a price. Every direct transfer takes the PC off its
+  Wi‑Fi while it lasts, and there is no fallback to the shared network once a transfer has
+  started over Bluetooth: if no direct link comes about, a send is refused, and a receive goes
+  on over Bluetooth. To keep phones from connecting over the network, the PC is no longer
+  announced there while its own Bluetooth is fully up. Devices without Bluetooth, and other
+  Open QuickShare computers whose Bluetooth can't scan extended advertisements (mostly
+  4.x), then can't find it. If the PC's own Bluetooth is off or can't send those
+  advertisements, it stays announced, and a sender on the same network may use that. A
+  device that isn't found over Bluetooth within a few seconds is sent to over the network.
+  The setting is new and has not been tried on real devices yet: reports are welcome.
 - Environment toggles: `PACKET_BLE_SEND=off` disables BLE sending, `PACKET_PREFER_BLE=on`
   forces BLE‑only discovery (testing), `PACKET_BLE_L2CAP=off` disables the L2CAP listener.
+  `PACKET_FORCE_DIRECT=on` is *Always use Wi‑Fi Direct* for the diagnostic tools below.
 - Diagnostic tools live in `core_lib/examples/`: `app_send` (drives the full app engine —
   discovery, dial ladder, upgrades — from the command line), `rx_service` (headless
   auto‑accepting receiver), `tx_probe` (scan/decode/dial a receiver) and `tx_send`

@@ -24,8 +24,8 @@ use tokio::sync::{broadcast, mpsc, watch};
 use crate::logger::set_up_logging;
 use crate::notification::{send_request_notification, send_temporarily_notification};
 use crate::store::{
-    get_bind, get_device_name, get_download_path, get_port, get_realclose, get_visibility,
-    init_default, set_visibility,
+    get_bind, get_device_name, get_download_path, get_force_wifi_direct, get_port, get_realclose,
+    get_visibility, init_default, set_visibility,
 };
 
 #[cfg(target_os = "linux")]
@@ -114,6 +114,8 @@ async fn run() -> Result<(), anyhow::Error> {
             cmds::open_path,
             cmds::get_device_name,
             cmds::set_device_name,
+            cmds::get_force_wifi_direct,
+            cmds::set_force_wifi_direct,
             cmds::resolve_paste,
             cmds::send_payload,
             cmds::send_to_rs,
@@ -210,6 +212,7 @@ async fn run() -> Result<(), anyhow::Error> {
             let bind = get_bind(app.app_handle());
             let download_path = get_download_path(app.app_handle());
             let device_name = get_device_name(app.app_handle());
+            let force_wifi_direct = get_force_wifi_direct(app.app_handle()).unwrap_or_default();
 
             let app_handle = app.app_handle().clone();
             // This is not optimal, but until I find a better way to init log
@@ -221,6 +224,7 @@ async fn run() -> Result<(), anyhow::Error> {
                     // Start the Quick Share service
                     let mut rqs = RQS::new(visibility, port_number, download_path, device_name);
                     rqs.set_bind(&bind);
+                    rqs.set_force_wifi_direct(force_wifi_direct);
                     let (sender_file, ble_receiver) = rqs.run().await.unwrap();
 
                     // Define state for tauri app
@@ -299,32 +303,39 @@ fn spawn_receiver_tasks(app_handle: &AppHandle) {
     let capp_handle = app_handle.clone();
     tauri::async_runtime::spawn(async move {
         let state: tauri::State<'_, AppState> = capp_handle.state();
-        let mut receiver = state.message_sender.subscribe();
+        let receiver = state.message_sender.subscribe();
 
-        loop {
-            let rinfo = receiver.recv().await;
+        forward_messages(receiver, |info| {
+            if FrontChannelMessage::lib_state(&info) == Some(TransferState::WaitingForUserConsent) {
+                let name = FrontChannelMessage::lib_source_name(&info)
+                    .unwrap_or_else(|| i18n::tr(&capp_handle, "unknown_device", &[]));
+                send_request_notification(name, info.id.clone(), &capp_handle);
+            }
+            rs2js_channelmessage(info, &capp_handle);
+        })
+        .await;
+    });
 
-            match rinfo {
-                Ok(info) => {
-                    if FrontChannelMessage::lib_state(&info)
-                        == Some(TransferState::WaitingForUserConsent)
-                    {
-                        let name = FrontChannelMessage::lib_source_name(&info)
-                            .unwrap_or_else(|| i18n::tr(&capp_handle, "unknown_device", &[]));
-                        send_request_notification(name, info.id.clone(), &capp_handle);
+    #[cfg(target_os = "linux")]
+    {
+        let capp_handle = app_handle.clone();
+        tauri::async_runtime::spawn(async move {
+            let state: tauri::State<'_, AppState> = capp_handle.state();
+            let mut receiver = state.message_sender.subscribe();
+
+            loop {
+                match receiver.recv().await {
+                    Ok(info) => {
+                        if let Some(front) = FrontChannelMessage::from_lib(info) {
+                            dbus::transfer_changed(&capp_handle, &front).await;
+                        }
                     }
-                    #[cfg(target_os = "linux")]
-                    if let Some(front) = FrontChannelMessage::from_lib(info.clone()) {
-                        dbus::transfer_changed(&capp_handle, &front).await;
-                    }
-                    rs2js_channelmessage(info, &capp_handle);
-                }
-                Err(e) => {
-                    error!("RecvError: message_sender: {e}");
+                    Err(broadcast::error::RecvError::Closed) => return,
+                    Err(e) => warn!("dbus: signals lost: {e}"),
                 }
             }
-        }
-    });
+        });
+    }
 
     let capp_handle = app_handle.clone();
     tauri::async_runtime::spawn(async move {
@@ -397,6 +408,23 @@ fn spawn_receiver_tasks(app_handle: &AppHandle) {
     });
 }
 
+/// Hand every message to the window. Takes a plain function on purpose: the
+/// channel holds only a few messages, so waiting for anything else here, like a
+/// session bus that stalls, would lose the end of a transfer. The window then
+/// keeps that transfer open and allows no other send.
+async fn forward_messages(
+    mut receiver: broadcast::Receiver<ChannelMessage>,
+    mut show: impl FnMut(ChannelMessage),
+) {
+    loop {
+        match receiver.recv().await {
+            Ok(info) => show(info),
+            Err(broadcast::error::RecvError::Closed) => return,
+            Err(e) => error!("RecvError: message_sender: {e}"),
+        }
+    }
+}
+
 fn handle_window_event(w: &Window, event: &WindowEvent) {
     if let tauri::WindowEvent::CloseRequested { api, .. } = event {
         if get_realclose(w.app_handle()) {
@@ -447,4 +475,47 @@ fn kill_app(app_handle: &AppHandle) {
     });
 
     app_handle.exit(-1);
+}
+
+#[cfg(test)]
+mod tests {
+    use rqs_lib::channel::{Message, MessageClient, TransferKind};
+
+    use super::*;
+
+    fn message(id: &str, state: TransferState) -> ChannelMessage {
+        ChannelMessage {
+            id: id.to_owned(),
+            msg: Message::Client(MessageClient {
+                kind: TransferKind::Outbound,
+                state: Some(state),
+                metadata: None,
+                over_bluetooth: false,
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stalled_session_bus_costs_the_window_no_event() {
+        // As many as the library's channel holds.
+        let (sender, _) = broadcast::channel(50);
+        // The signals' own task, stuck in its first one for good.
+        let mut signals = sender.subscribe();
+        tokio::spawn(async move {
+            let _ = signals.recv().await;
+            std::future::pending::<()>().await;
+        });
+        let mut shown = Vec::new();
+        let forward = forward_messages(sender.subscribe(), |m| shown.push(m));
+        let transfers = async move {
+            let _ = sender.send(message("ble://phone", TransferState::Disconnected));
+            for _ in 0..100 {
+                let _ = sender.send(message("another", TransferState::ReceivingFiles));
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::join!(forward, transfers);
+        assert_eq!(shown.len(), 101);
+        assert_eq!(shown[0].id, "ble://phone");
+    }
 }

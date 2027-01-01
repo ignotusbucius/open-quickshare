@@ -53,6 +53,24 @@ static CUSTOM_DOWNLOAD: Lazy<RwLock<Option<PathBuf>>> = Lazy::new(|| RwLock::new
 static DEVICE_NAME: Lazy<RwLock<String>> =
     Lazy::new(|| RwLock::new(sys_metrics::host::get_hostname().unwrap_or("Unknown device".into())));
 
+/// Whether large files are only received over a direct link. A send doesn't look
+/// at this: it carries the choice made when the user picked the device.
+static FORCE_WIFI_DIRECT: Lazy<watch::Sender<bool>> = Lazy::new(|| watch::Sender::new(false));
+
+/// Whether sends may use Bluetooth: `PACKET_BLE_SEND=off` rules it out.
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+pub(crate) fn ble_send_enabled() -> bool {
+    !std::env::var("PACKET_BLE_SEND").is_ok_and(|v| v.eq_ignore_ascii_case("off"))
+}
+
+/// Wait until this machine has left every network it joined or hosted for a
+/// transfer, 30 s at most. A process that exits before leaves the temporary
+/// network behind.
+pub async fn wait_for_radio() {
+    #[cfg(all(feature = "experimental", target_os = "linux"))]
+    crate::hdl::Radio::shared().free_or_give_up().await;
+}
+
 #[derive(Debug)]
 pub struct RQS {
     tracker: Option<TaskTracker>,
@@ -135,6 +153,8 @@ impl RQS {
         let ctoken = CancellationToken::new();
         self.tracker = Some(tracker.clone());
         self.ctoken = Some(ctoken.clone());
+        #[cfg(all(feature = "experimental", target_os = "linux"))]
+        crate::hdl::Radio::shared().open();
 
         let endpoint_id: Vec<u8> = rand::rng()
             .sample_iter(Alphanumeric)
@@ -149,6 +169,13 @@ impl RQS {
         // .stop() and .run() will reuse the port number instead of generating a new one.
         self.port_number = Some(binded_port as u32);
 
+        #[cfg(all(feature = "experimental", target_os = "linux"))]
+        let reach = crate::hdl::BleReach::new(FORCE_WIFI_DIRECT.subscribe());
+        #[cfg(all(feature = "experimental", target_os = "linux"))]
+        let ble_status = reach.status();
+        #[cfg(not(all(feature = "experimental", target_os = "linux")))]
+        let ble_status = watch::channel(crate::hdl::BleStatus::default()).1;
+
         // MPSC for the TcpServer
         let send_channel = mpsc::channel(10);
         // Start TcpServer in own "task"
@@ -157,6 +184,8 @@ impl RQS {
             listeners,
             self.message_sender.clone(),
             send_channel.1,
+            #[cfg(all(feature = "experimental", target_os = "linux"))]
+            reach.clone(),
         )?;
         let ctk = ctoken.clone();
         tracker.spawn(async move { server.run(ctk).await });
@@ -179,6 +208,8 @@ impl RQS {
             self.ble_sender.subscribe(),
             self.visibility_sender.clone(),
             self.visibility_receiver.clone(),
+            FORCE_WIFI_DIRECT.subscribe(),
+            ble_status,
         )?;
         let ctk = ctoken.clone();
         tracker.spawn(async move { mdns.run(ctk).await });
@@ -230,15 +261,19 @@ impl RQS {
                     l2cap_psm,
                 );
 
+                let receives = crate::hdl::BleReceives {
+                    sender: self.message_sender.clone(),
+                    tcp_port: binded_port,
+                    tracker: tracker.clone(),
+                    ctk: ctoken.clone(),
+                    reach: reach.clone(),
+                };
+
                 if let Some((server, _)) = l2cap {
                     let l2cap_advert = advert.clone();
-                    let l2cap_sender = self.message_sender.clone();
-                    let l2cap_tcp_port = binded_port;
-                    let lctk = ctoken.clone();
+                    let l2cap_receives = receives.clone();
                     tracker.spawn(async move {
-                        server
-                            .run(l2cap_advert, l2cap_sender, l2cap_tcp_port, lctk)
-                            .await;
+                        server.run(l2cap_advert, l2cap_receives).await;
                     });
                 }
 
@@ -246,19 +281,10 @@ impl RQS {
                 // reads slot 0 for our advertisement, then drives the weave data
                 // socket which we bridge to the inbound handshake.
                 let gatt_advert = advert.clone();
-                let gatt_sender = self.message_sender.clone();
-                let gatt_tcp_port = binded_port;
-                let gctk = ctoken.clone();
                 tracker.spawn(async move {
-                    match crate::hdl::ReceiverGattServer::new(
-                        gatt_advert,
-                        gatt_sender,
-                        gatt_tcp_port,
-                    )
-                    .await
-                    {
+                    match crate::hdl::ReceiverGattServer::new(gatt_advert, receives).await {
                         Ok(srv) => {
-                            if let Err(e) = srv.run(gctk).await {
+                            if let Err(e) = srv.run().await {
                                 error!("ReceiverGattServer: {}", e);
                             }
                         }
@@ -279,7 +305,7 @@ impl RQS {
                     .await
                     {
                         Ok(adv) => {
-                            if let Err(e) = adv.run(adv_vis, ctk).await {
+                            if let Err(e) = adv.run(adv_vis, reach, ctk).await {
                                 error!("ReceiverAdvertiser: {}", e);
                             }
                         }
@@ -326,10 +352,7 @@ impl RQS {
             // Discover phones on their Quick Share receive screen over BLE, so
             // they can be sent to without both devices being on the same Wi-Fi.
             // `PACKET_BLE_SEND=off` disables it.
-            if std::env::var("PACKET_BLE_SEND")
-                .map(|v| v.eq_ignore_ascii_case("off"))
-                .unwrap_or(false)
-            {
+            if !ble_send_enabled() {
                 info!("BLE recipient discovery: disabled by PACKET_BLE_SEND=off");
             } else {
                 let ble_sender = sender.clone();
@@ -376,6 +399,9 @@ impl RQS {
         if let Some(ctoken) = &self.ctoken {
             ctoken.cancel();
         }
+        // No direct link may be set up any more, or it would outlive us.
+        #[cfg(all(feature = "experimental", target_os = "linux"))]
+        crate::hdl::Radio::shared().close();
 
         if let Some(tracker) = &self.tracker {
             // Inorder for TaskTracker::wait to return, close() must be called
@@ -385,6 +411,7 @@ impl RQS {
             tracker.close();
             tracker.wait().await;
         }
+        wait_for_radio().await;
 
         self.ctoken = None;
         self.tracker = None;
@@ -395,6 +422,14 @@ impl RQS {
         debug!("Setting the download path to {:?}", p);
         let mut guard = CUSTOM_DOWNLOAD.write().unwrap();
         *guard = p;
+    }
+
+    /// Receive files over 1 MB over a direct link only, even from a device on
+    /// the same network. Takes effect at once, except on a receive that has
+    /// already started. For sends, see [`SendInfo::force_direct`].
+    pub fn set_force_wifi_direct(&self, enabled: bool) {
+        debug!("Setting force Wi-Fi Direct to {enabled}");
+        FORCE_WIFI_DIRECT.send_if_modified(|on| std::mem::replace(on, enabled) != enabled);
     }
 
     /// For this to properly take effect,
@@ -409,5 +444,39 @@ impl RQS {
 
     pub fn get_device_name(&self) -> String {
         DEVICE_NAME.read().unwrap().clone()
+    }
+}
+
+#[cfg(all(test, feature = "experimental", target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_returns_once_the_radio_is_free() {
+        use tokio::time::{Duration, Instant, sleep};
+
+        // The download path is shared by the process, other tests included.
+        let downloads = Some(std::env::temp_dir());
+        let mut rqs = RQS::new(Visibility::Invisible, None, downloads, None);
+        let (tracker, ctoken) = (TaskTracker::new(), CancellationToken::new());
+        rqs.tracker = Some(tracker.clone());
+        rqs.ctoken = Some(ctoken.clone());
+        let radio = hdl::Radio::shared();
+        let lease = radio.lease().unwrap();
+        // A receive that notices the stop, and whose link takes 5 s to go.
+        tracker.spawn(async move {
+            ctoken.cancelled().await;
+            assert!(hdl::Radio::shared().lease().is_none());
+            tokio::spawn(async move {
+                sleep(Duration::from_secs(5)).await;
+                drop(lease);
+            });
+        });
+        let start = Instant::now();
+        rqs.stop().await;
+        assert_eq!(start.elapsed(), Duration::from_secs(5));
+        assert!(radio.lease().is_none(), "a stopped service takes no radio");
+        radio.open();
+        assert!(radio.lease().is_some());
     }
 }

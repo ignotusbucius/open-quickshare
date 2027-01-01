@@ -10,6 +10,8 @@ mod device_name;
 pub use device_name::*;
 mod discovery;
 pub use discovery::*;
+mod force_wifi_direct;
+pub use force_wifi_direct::*;
 mod get_hostname;
 pub use get_hostname::*;
 mod open_path;

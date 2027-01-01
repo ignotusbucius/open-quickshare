@@ -9,14 +9,13 @@ use bluer::gatt::local::{
 use bluer::{Adapter, Address, Uuid, UuidExt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Mutex;
-use tokio::sync::broadcast::Sender;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::channel::ChannelMessage;
-use crate::errors::AppError;
-use crate::hdl::{BleScanSuppressor, InboundRequest, request_advert_cycle};
+use crate::hdl::{
+    BleAdapter, BleReceives, BleScanSuppressor, OpenReceive, ble_session_id, request_advert_cycle,
+};
 
 const INNER_NAME: &str = "ReceiverGattServer";
 
@@ -93,16 +92,11 @@ impl WeaveChannel {
 pub struct ReceiverGattServer {
     adapter: Arc<Adapter>,
     advertisement: Vec<u8>,
-    sender: Sender<ChannelMessage>,
-    tcp_port: u16,
+    receives: BleReceives,
 }
 
 impl ReceiverGattServer {
-    pub async fn new(
-        advertisement: Vec<u8>,
-        sender: Sender<ChannelMessage>,
-        tcp_port: u16,
-    ) -> Result<Self, anyhow::Error> {
+    pub async fn new(advertisement: Vec<u8>, receives: BleReceives) -> Result<Self, anyhow::Error> {
         let session = bluer::Session::new().await?;
         let adapter = session.default_adapter().await?;
         adapter.set_powered(true).await?;
@@ -110,12 +104,11 @@ impl ReceiverGattServer {
         Ok(Self {
             adapter: Arc::new(adapter),
             advertisement,
-            sender,
-            tcp_port,
+            receives,
         })
     }
 
-    pub async fn run(&self, ctk: CancellationToken) -> Result<(), anyhow::Error> {
+    pub async fn run(&self) -> Result<(), anyhow::Error> {
         let service_uuid = Uuid::from_u16(QS_GATT_SERVICE);
         let slot0: Uuid = QS_ADV_SLOT0_UUID.parse()?;
         let weave_write: Uuid = QS_WEAVE_TO_PERIPHERAL.parse()?;
@@ -127,10 +120,10 @@ impl ReceiverGattServer {
         // task (which owns the notifier needed to reply on 0102).
         let chan = Arc::new(Mutex::new(WeaveChannel::new()));
         let write_chan = chan.clone();
-        let sender = self.sender.clone();
-        let tcp_port = self.tcp_port;
+        let receives = self.receives.clone();
         let adapter = self.adapter.clone();
         let slot0_adapter = self.adapter.clone();
+        let slot0_receives = self.receives.clone();
         // Devices whose slot-0 connection we're already waiting out (a long
         // read arrives as several chunked requests; one waiter is enough).
         let slot0_pending: Arc<std::sync::Mutex<std::collections::HashSet<Address>>> =
@@ -149,6 +142,7 @@ impl ReceiverGattServer {
                                 let advert = advert.clone();
                                 let adapter = slot0_adapter.clone();
                                 let pending = slot0_pending.clone();
+                                let receives = slot0_receives.clone();
                                 Box::pin(async move {
                                     let addr = req.device_address;
                                     debug!(
@@ -161,6 +155,7 @@ impl ReceiverGattServer {
                                     // transfer starts with such a fetch, so without this
                                     // hook we'd be off the air at the precise moment the
                                     // phone comes back to connect for the transfer.
+                                    receives.reach.connected(&adapter, addr, &receives.ctk);
                                     let fresh = pending.lock().unwrap().insert(addr);
                                     if fresh {
                                         let pending = pending.clone();
@@ -208,13 +203,11 @@ impl ReceiverGattServer {
                             indicate: true,
                             method: CharacteristicNotifyMethod::Fun(Box::new(move |notifier| {
                                 let chan = chan.clone();
-                                let sender = sender.clone();
+                                let receives = receives.clone();
                                 let adapter = adapter.clone();
                                 Box::pin(async move {
-                                    weave_session(
-                                        notifier, chan, sender, tcp_port, adapter, local_eid,
-                                    )
-                                    .await;
+                                    weave_session(notifier, chan, receives, adapter, local_eid)
+                                        .await;
                                 })
                             })),
                             ..Default::default()
@@ -231,8 +224,15 @@ impl ReceiverGattServer {
             "{INNER_NAME}: registering GATT service 0x{QS_GATT_SERVICE:04X} (slot0 {} bytes + weave socket)",
             self.advertisement.len()
         );
+        let reach = &self.receives.reach;
+        let ctk = &self.receives.ctk;
+        let Some(daemon) = ctk.run_until_cancelled(self.adapter.daemon()).await else {
+            return Ok(());
+        };
+        reach.gatt_served_by(daemon);
         let handle = self.adapter.serve_gatt_application(app).await?;
-        ctk.cancelled().await;
+        let _offered = reach.offer(|s| &mut s.gatt, self.adapter.name());
+        self.receives.ctk.cancelled().await;
         info!("{INNER_NAME}: tracker cancelled, returning");
         drop(handle);
 
@@ -246,8 +246,7 @@ impl ReceiverGattServer {
 async fn weave_session(
     notifier: CharacteristicNotifier,
     chan: Arc<Mutex<WeaveChannel>>,
-    sender: Sender<ChannelMessage>,
-    tcp_port: u16,
+    receives: BleReceives,
     adapter: Arc<Adapter>,
     local_eid: Option<[u8; 4]>,
 ) {
@@ -285,7 +284,7 @@ async fn weave_session(
     // pauses our advertisement outright.
     let _suppressor = BleScanSuppressor::new();
 
-    let peer = weave_session_inner(notifier, &mut rx, ctk, sender, tcp_port, local_eid).await;
+    let peer = weave_session_inner(notifier, &mut rx, ctk, &receives, &adapter, local_eid).await;
 
     // Hand a fresh channel back, dropping anything this connection left queued
     // along with the old one.
@@ -341,8 +340,8 @@ async fn weave_session_inner(
     mut notifier: CharacteristicNotifier,
     rx: &mut UnboundedReceiver<(Address, Vec<u8>)>,
     ctk: CancellationToken,
-    sender: Sender<ChannelMessage>,
-    tcp_port: u16,
+    receives: &BleReceives,
+    adapter: &Arc<Adapter>,
     local_eid: Option<[u8; 4]>,
 ) -> Option<Address> {
     info!("{INNER_NAME}: weave: notify session open");
@@ -377,6 +376,8 @@ async fn weave_session_inner(
             },
         }
     };
+    let _open = OpenReceive::from(peer);
+    receives.reach.connected(adapter, peer, &receives.ctk);
     let confirm = vec![
         WEAVE_CONTROL | WEAVE_CMD_CONN_CONFIRM,
         (WEAVE_PROTOCOL_VERSION >> 8) as u8,
@@ -419,32 +420,11 @@ async fn weave_session_inner(
     // handshake that hasn't upgraded to give up.
     let (inbound_side, weave_side) = tokio::io::duplex(64 * 1024);
     let (mut weave_rd, mut weave_wr) = tokio::io::split(weave_side);
-    let isender = sender.clone();
-    tokio::spawn(async move {
-        let mut ir = InboundRequest::new(
-            crate::hdl::MigratableStream::Ble(inbound_side),
-            "ble-weave".to_string(),
-            isender,
-        );
-        ir.set_bwu_tcp_port(tcp_port);
-        if let Some(eid) = local_eid {
-            ir.set_local_endpoint_id(eid);
-        }
-        loop {
-            if let Err(e) = ir.handle().await {
-                if !matches!(e.downcast_ref(), Some(AppError::NotAnError)) {
-                    debug!("{INNER_NAME}: weave inbound ended: {e}");
-                }
-                break;
-            }
-            // Once the encrypted connection is up, upgrade the payload to Wi-Fi.
-            if ir.take_bwu_pending() || ir.bwu_retry_due() {
-                if let Err(e) = ir.do_bwu().await {
-                    warn!("{INNER_NAME}: BWU failed, staying on BLE: {e}");
-                }
-            }
-        }
-    });
+    receives.start(
+        crate::hdl::MigratableStream::Ble(inbound_side),
+        ble_session_id("ble-weave"),
+        local_eid,
+    );
 
     // 3. Shuttle loop.
     let mut reasm: Vec<u8> = Vec::new(); // reassembles fragmented weave messages
